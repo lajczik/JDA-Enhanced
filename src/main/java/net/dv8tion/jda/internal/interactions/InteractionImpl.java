@@ -32,6 +32,7 @@ import net.dv8tion.jda.internal.JDAImpl;
 import net.dv8tion.jda.internal.entities.InteractionEntityBuilder;
 import net.dv8tion.jda.internal.entities.MemberImpl;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import javax.annotation.Nonnull;
@@ -114,9 +115,21 @@ public class InteractionImpl implements Interaction {
                     "Failed to create channel instance for interaction! Channel Type: " + channelJson.getInt("type"));
         }
 
-        this.entitlements = data.optArray("entitlements").orElseGet(DataArray::empty).stream(DataArray::getObject)
-                .map(jda.getEntityBuilder()::createEntitlement)
-                .toList();
+        if (data.isNull("entitlements")) {
+            this.entitlements = List.of();
+        } else {
+            DataArray entitlementArr = data.getArray("entitlements");
+            int count = entitlementArr.length();
+            if (count == 0) {
+                this.entitlements = List.of();
+            } else {
+                List<Entitlement> parsed = new ArrayList<>(count);
+                for (int i = 0; i < count; i++) {
+                    parsed.add(jda.getEntityBuilder().createEntitlement(entitlementArr.getObject(i)));
+                }
+                this.entitlements = List.copyOf(parsed);
+            }
+        }
     }
 
     // Used to allow interaction hook to send messages after acknowledgements

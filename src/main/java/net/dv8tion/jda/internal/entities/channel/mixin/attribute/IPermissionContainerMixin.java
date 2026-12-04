@@ -42,14 +42,17 @@ public interface IPermissionContainerMixin<T extends IPermissionContainerMixin<T
                 permissionHolder.getGuild().equals(getGuild()),
                 "Provided permission holder is not from the same guild as this channel!");
 
-        Long2ObjectMap<PermissionOverride> overrides = getPermissionOverrideMap();
+        Long2ObjectMap<PermissionOverride> overrides = getPermissionOverrideMapReadOnly();
         return overrides.get(permissionHolder.getIdLong());
     }
 
     @Nonnull
     @Override
     default List<PermissionOverride> getPermissionOverrides() {
-        Long2ObjectMap<PermissionOverride> overrides = getPermissionOverrideMap();
+        Long2ObjectMap<PermissionOverride> overrides = getPermissionOverrideMapReadOnly();
+        if (overrides.isEmpty()) {
+            return List.of();
+        }
         return Arrays.asList(overrides.values().toArray(new PermissionOverride[overrides.size()]));
     }
 
@@ -79,4 +82,8 @@ public interface IPermissionContainerMixin<T extends IPermissionContainerMixin<T
 
     // ---- State Accessors ----
     Long2ObjectMap<PermissionOverride> getPermissionOverrideMap();
+
+    default Long2ObjectMap<PermissionOverride> getPermissionOverrideMapReadOnly() {
+        return getPermissionOverrideMap();
+    }
 }

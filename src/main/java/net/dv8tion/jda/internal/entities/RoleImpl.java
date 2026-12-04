@@ -61,15 +61,26 @@ public class RoleImpl implements Role, RoleMixin<RoleImpl> {
     private int secondaryColor = Role.DEFAULT_COLOR_RAW;
     private int tertiaryColor = Role.DEFAULT_COLOR_RAW;
 
-    private int rawPosition;
+    private volatile int rawPosition;
     private int frozenPosition = Integer.MIN_VALUE; // this is used exclusively for delete events
     private RoleIcon icon;
+    private volatile Role[] singletonArray;
 
     public RoleImpl(long id, Guild guild) {
         this.id = id;
         this.api = (JDAImpl) guild.getJDA();
         this.guild = guild;
-        this.tags = api.isCacheFlagSet(CacheFlag.ROLE_TAGS) ? new RoleTagsImpl() : null;
+        this.tags = api.isCacheFlagSet(CacheFlag.ROLE_TAGS) ? RoleTagsImpl.EMPTY_IMPL : null;
+    }
+
+    @Nonnull
+    public Role[] asSingletonArray() {
+        Role[] cached = this.singletonArray;
+        if (cached == null) {
+            cached = new Role[] {this};
+            this.singletonArray = cached;
+        }
+        return cached;
     }
 
     @Override
@@ -184,12 +195,17 @@ public class RoleImpl implements Role, RoleMixin<RoleImpl> {
     @Nonnull
     @Override
     public RoleColors getColors() {
+        if (this.primaryColor == Role.DEFAULT_COLOR_RAW
+                && this.secondaryColor == Role.DEFAULT_COLOR_RAW
+                && this.tertiaryColor == Role.DEFAULT_COLOR_RAW) {
+            return RoleColors.DEFAULT;
+        }
         return new RoleColors(this.primaryColor, this.secondaryColor, this.tertiaryColor);
     }
 
     @Override
     public boolean isPublicRole() {
-        return this.equals(this.getGuild().getPublicRole());
+        return this.id == this.guild.getIdLong();
     }
 
     @Override
@@ -237,7 +253,7 @@ public class RoleImpl implements Role, RoleMixin<RoleImpl> {
         }
 
         Long2ObjectMap<PermissionOverride> existingOverrides =
-                ((IPermissionContainerMixin<?>) targetChannel).getPermissionOverrideMap();
+                ((IPermissionContainerMixin<?>) targetChannel).getPermissionOverrideMapReadOnly();
         for (PermissionOverride override : syncSource.getPermissionOverrides()) {
             PermissionOverride existing = existingOverrides.get(override.getIdLong());
             long allow = override.getAllowedRaw();
@@ -404,10 +420,16 @@ public class RoleImpl implements Role, RoleMixin<RoleImpl> {
 
     @Override
     public RoleImpl setRawPosition(int rawPosition) {
+        if (this.rawPosition == rawPosition) {
+            return this;
+        }
         SortedSnowflakeCacheViewImpl<Role> roleCache =
                 (SortedSnowflakeCacheViewImpl<Role>) getGuild().getRoleCache();
-        roleCache.clearCachedLists();
         this.rawPosition = rawPosition;
+        roleCache.clearCachedLists();
+        if (getGuild() instanceof GuildImpl guildImpl) {
+            guildImpl.bumpRolePositionVersion();
+        }
         return this;
     }
 
@@ -416,7 +438,8 @@ public class RoleImpl implements Role, RoleMixin<RoleImpl> {
     }
 
     public static class RoleTagsImpl implements RoleTags {
-        public static final RoleTags EMPTY = new RoleTagsImpl();
+        static final RoleTagsImpl EMPTY_IMPL = new RoleTagsImpl();
+        public static final RoleTags EMPTY = EMPTY_IMPL;
         private final long botId;
         private final long integrationId;
         private final long subscriptionListingId;

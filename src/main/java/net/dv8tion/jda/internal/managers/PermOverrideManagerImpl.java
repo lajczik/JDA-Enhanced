@@ -71,7 +71,8 @@ public class PermOverrideManagerImpl extends ManagerBase<PermOverrideManager> im
     @Override
     public PermissionOverride getPermissionOverride() {
         IPermissionContainerMixin<?> channel = (IPermissionContainerMixin<?>) override.getChannel();
-        PermissionOverride realOverride = channel.getPermissionOverrideMap().get(override.getIdLong());
+        PermissionOverride realOverride =
+                channel.getPermissionOverrideMapReadOnly().get(override.getIdLong());
         if (realOverride != null) {
             override = realOverride;
         }

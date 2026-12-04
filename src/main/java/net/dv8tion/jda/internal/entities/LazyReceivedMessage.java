@@ -27,7 +27,6 @@ import net.dv8tion.jda.api.entities.sticker.StickerItem;
 import net.dv8tion.jda.api.utils.data.DataObject;
 
 import java.time.OffsetDateTime;
-import java.util.Collections;
 import java.util.List;
 
 import javax.annotation.Nonnull;
@@ -118,14 +117,52 @@ public class LazyReceivedMessage extends ReceivedMessage {
         this.finalReference = finalReference;
     }
 
+    @Override
+    protected boolean hasPrivilegedContent() {
+        if (!content.isEmpty()) {
+            return true;
+        }
+        if (lazyEmbeds != null) {
+            if (!lazyEmbeds.isEmpty()) {
+                return true;
+            }
+        } else if (hasNonEmptyArray("embeds")) {
+            return true;
+        }
+        if (lazyAttachments != null) {
+            if (!lazyAttachments.isEmpty()) {
+                return true;
+            }
+        } else if (hasNonEmptyArray("attachments")) {
+            return true;
+        }
+        if (lazyComponents != null) {
+            if (!lazyComponents.isEmpty()) {
+                return true;
+            }
+        } else if (hasNonEmptyArray("components")) {
+            return true;
+        }
+        if (pollParsed) {
+            return lazyPoll != null;
+        }
+        return !jsonObject.isNull("poll");
+    }
+
+    private boolean hasNonEmptyArray(String key) {
+        Object raw = jsonObject.toMap().get(key);
+        return raw instanceof List<?> l && !l.isEmpty();
+    }
+
     @Nonnull
     @Override
     public List<Attachment> getAttachments() {
+        checkIntent();
         if (this.lazyAttachments == null) {
-            synchronized (mutex) {
+            synchronized (this) {
                 if (this.lazyAttachments == null) {
-                    this.lazyAttachments = Collections.unmodifiableList(
-                            entityBuilder.map(jsonObject, "attachments", entityBuilder::createMessageAttachment));
+                    this.lazyAttachments =
+                            entityBuilder.map(jsonObject, "attachments", entityBuilder::createMessageAttachment);
                 }
             }
         }
@@ -135,11 +172,11 @@ public class LazyReceivedMessage extends ReceivedMessage {
     @Nonnull
     @Override
     public List<MessageEmbed> getEmbeds() {
+        checkIntent();
         if (this.lazyEmbeds == null) {
-            synchronized (mutex) {
+            synchronized (this) {
                 if (this.lazyEmbeds == null) {
-                    this.lazyEmbeds = Collections.unmodifiableList(
-                            entityBuilder.map(jsonObject, "embeds", entityBuilder::createMessageEmbed));
+                    this.lazyEmbeds = entityBuilder.map(jsonObject, "embeds", entityBuilder::createMessageEmbed);
                 }
             }
         }
@@ -150,15 +187,15 @@ public class LazyReceivedMessage extends ReceivedMessage {
     @Override
     public List<MessageReaction> getReactions() {
         if (this.lazyReactions == null) {
-            synchronized (mutex) {
+            synchronized (this) {
                 if (this.lazyReactions == null) {
                     MessageChannel tmpChannel = channel;
                     long tmpChannelId = channelId;
                     long tmpId = id;
-                    this.lazyReactions = Collections.unmodifiableList(entityBuilder.map(
+                    this.lazyReactions = entityBuilder.map(
                             jsonObject,
                             "reactions",
-                            (obj) -> entityBuilder.createMessageReaction(tmpChannel, tmpChannelId, tmpId, obj)));
+                            (obj) -> entityBuilder.createMessageReaction(tmpChannel, tmpChannelId, tmpId, obj));
                 }
             }
         }
@@ -169,10 +206,10 @@ public class LazyReceivedMessage extends ReceivedMessage {
     @Override
     public List<StickerItem> getStickers() {
         if (this.lazyStickers == null) {
-            synchronized (mutex) {
+            synchronized (this) {
                 if (this.lazyStickers == null) {
-                    this.lazyStickers = Collections.unmodifiableList(
-                            entityBuilder.map(jsonObject, "sticker_items", entityBuilder::createStickerItem));
+                    this.lazyStickers =
+                            entityBuilder.map(jsonObject, "sticker_items", entityBuilder::createStickerItem);
                 }
             }
         }
@@ -182,14 +219,15 @@ public class LazyReceivedMessage extends ReceivedMessage {
     @Nonnull
     @Override
     public List<MessageTopLevelComponentUnion> getComponents() {
+        checkIntent();
         if (this.lazyComponents == null) {
-            synchronized (mutex) {
+            synchronized (this) {
                 if (this.lazyComponents == null) {
-                    this.lazyComponents = Collections.unmodifiableList(entityBuilder.map(
+                    this.lazyComponents = entityBuilder.map(
                             jsonObject,
                             "components",
                             (obj) -> EntityBuilder.DEFAULT_COMPONENT_DESERIALIZER.deserializeAs(
-                                    MessageTopLevelComponentUnion.class, obj)));
+                                    MessageTopLevelComponentUnion.class, obj));
                 }
             }
         }
@@ -199,18 +237,16 @@ public class LazyReceivedMessage extends ReceivedMessage {
     @Nonnull
     @Override
     public List<MessageSnapshot> getMessageSnapshots() {
+        if (finalReference == null) {
+            return List.of();
+        }
         if (this.lazySnapshots == null) {
-            synchronized (mutex) {
+            synchronized (this) {
                 if (this.lazySnapshots == null) {
-                    if (finalReference != null) {
-                        this.lazySnapshots = Collections.unmodifiableList(entityBuilder.map(
-                                jsonObject,
-                                "message_snapshots",
-                                (obj) ->
-                                        entityBuilder.createMessageSnapshot(finalReference, obj.getObject("message"))));
-                    } else {
-                        this.lazySnapshots = List.of();
-                    }
+                    this.lazySnapshots = entityBuilder.map(
+                            jsonObject,
+                            "message_snapshots",
+                            (obj) -> entityBuilder.createMessageSnapshot(finalReference, obj.getObject("message")));
                 }
             }
         }
@@ -220,13 +256,13 @@ public class LazyReceivedMessage extends ReceivedMessage {
     @Nullable
     @Override
     public MessagePoll getPoll() {
+        checkIntent();
         if (!this.pollParsed) {
-            synchronized (mutex) {
+            synchronized (this) {
                 if (!this.pollParsed) {
-                    this.lazyPoll = jsonObject
-                            .optObject("poll")
-                            .map(EntityBuilder::createMessagePoll)
-                            .orElse(null);
+                    if (!jsonObject.isNull("poll")) {
+                        this.lazyPoll = EntityBuilder.createMessagePoll(jsonObject.getObject("poll"));
+                    }
                     this.pollParsed = true;
                 }
             }
@@ -238,7 +274,7 @@ public class LazyReceivedMessage extends ReceivedMessage {
     @Override
     public MessageActivity getActivity() {
         if (!this.activityParsed) {
-            synchronized (mutex) {
+            synchronized (this) {
                 if (!this.activityParsed) {
                     if (!jsonObject.isNull("activity")) {
                         this.lazyActivity = EntityBuilder.createMessageActivity(jsonObject);

@@ -17,10 +17,12 @@
 package net.dv8tion.jda.internal.interactions.command;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.dv8tion.jda.api.entities.ISnowflake;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.Role;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.entities.channel.unions.MessageChannelUnion;
 import net.dv8tion.jda.api.interactions.commands.Command;
@@ -37,15 +39,14 @@ import net.dv8tion.jda.internal.interactions.InteractionImpl;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 public class CommandInteractionPayloadImpl extends InteractionImpl implements CommandInteractionPayload {
     private final long commandId;
-    private final List<OptionMapping> options = new ArrayList<>();
-    private final Long2ObjectMap<Object> resolved = new Long2ObjectOpenHashMap<>();
+    private final List<OptionMapping> options;
+    private final Long2ObjectMap<Object> resolved;
     private final String name;
     private final boolean isGuildCommand;
     private final Command.Type commandType;
@@ -63,10 +64,10 @@ public class CommandInteractionPayloadImpl extends InteractionImpl implements Co
         // (same as interaction guild_id)
         this.isGuildCommand = !commandData.isNull("guild_id");
 
-        DataArray options = commandData.optArray("options").orElseGet(DataArray::empty);
-        DataObject resolveJson = commandData.optObject("resolved").orElseGet(DataObject::empty);
+        DataArray options = commandData.isNull("options") ? null : commandData.getArray("options");
+        DataObject resolveJson = commandData.isNull("resolved") ? null : commandData.getObject("resolved");
 
-        if (options.length() == 1) {
+        if (options != null && options.length() == 1) {
             DataObject option = options.getObject(0);
             switch (OptionType.fromKey(option.getInt("type"))) {
                 case SUB_COMMAND_GROUP:
@@ -75,77 +76,92 @@ public class CommandInteractionPayloadImpl extends InteractionImpl implements Co
                     option = options.getObject(0);
                 case SUB_COMMAND:
                     subcommand = option.getString("name");
-                    options = option.optArray("options").orElseGet(DataArray::empty); // Flatten options
+                    options = option.isNull("options") ? null : option.getArray("options"); // Flatten options
                     break;
                 default:
                     break;
             }
         }
 
-        parseResolved(jda, resolveJson);
-        parseOptions(options);
-    }
-
-    private void parseOptions(DataArray options) {
-        options.stream(DataArray::getObject)
-                .map(json -> new OptionMapping(json, resolved, getJDA(), getGuild()))
-                .forEach(this.options::add);
+        if (resolveJson == null) {
+            this.resolved = Long2ObjectMaps.emptyMap();
+        } else {
+            this.resolved = new Long2ObjectOpenHashMap<>();
+            parseResolved(jda, resolveJson);
+        }
+        if (options == null || options.isEmpty()) {
+            this.options = List.of();
+        } else {
+            int count = options.length();
+            List<OptionMapping> list = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                list.add(new OptionMapping(options.getObject(i), resolved, getJDA(), getGuild()));
+            }
+            this.options = List.copyOf(list);
+        }
     }
 
     private void parseResolved(JDAImpl jda, DataObject resolveJson) {
         EntityBuilder entityBuilder = jda.getEntityBuilder();
 
-        resolveJson.optObject("users").ifPresent(users -> users.keys().forEach(userId -> {
-            DataObject userJson = users.getObject(userId);
-            UserImpl userArg = entityBuilder.createUser(userJson);
-            resolved.put(userArg.getIdLong(), userArg);
-        }));
+        DataObject users = resolveJson.isNull("users") ? null : resolveJson.getObject("users");
+        if (users != null) {
+            for (String userId : users.keys()) {
+                DataObject userJson = users.getObject(userId);
+                UserImpl userArg = entityBuilder.createUser(userJson);
+                resolved.put(userArg.getIdLong(), userArg);
+            }
+        }
 
-        resolveJson
-                .optObject("attachments")
-                .ifPresent(attachments -> attachments.keys().forEach(id -> {
-                    DataObject json = attachments.getObject(id);
-                    Message.Attachment file = entityBuilder.createMessageAttachment(json);
-                    resolved.put(file.getIdLong(), file);
-                }));
+        if (!resolveJson.isNull("attachments")) {
+            DataObject attachments = resolveJson.getObject("attachments");
+            for (String id : attachments.keys()) {
+                DataObject json = attachments.getObject(id);
+                Message.Attachment file = entityBuilder.createMessageAttachment(json);
+                resolved.put(file.getIdLong(), file);
+            }
+        }
 
         if (this.guild != null) {
-            resolveJson.optObject("members").ifPresent(members -> {
-                DataObject users = resolveJson.getObject("users");
-                members.keys().forEach(memberId -> {
+            if (!resolveJson.isNull("members") && users != null) {
+                DataObject members = resolveJson.getObject("members");
+                for (String memberId : members.keys()) {
                     DataObject memberJson = members.getObject(memberId);
                     memberJson.put("user", users.getObject(memberId)); // Add user json as well for parsing
                     Member optionMember = interactionEntityBuilder.createMember(guild, memberJson);
-                    if (member instanceof MemberImpl) {
+                    if (optionMember instanceof MemberImpl) {
                         entityBuilder.updateMemberCache((MemberImpl) optionMember);
                     }
                     resolved.put(optionMember.getIdLong(), optionMember); // This basically upgrades user to member
-                });
-            });
-            resolveJson.optObject("roles").ifPresent(roles -> {
-                roles.keys().stream()
-                        .map(roleId -> {
-                            if (!guild.isDetached()) {
-                                return guild.getRoleById(roleId);
-                            }
-                            return interactionEntityBuilder.createRole(guild, roles.getObject(roleId));
-                        })
-                        .filter(Objects::nonNull)
-                        .forEach(role -> resolved.put(role.getIdLong(), role));
-            });
-            resolveJson.optObject("channels").ifPresent(channels -> channels.keys()
-                    .forEach(id -> {
-                        DataObject channelJson = channels.getObject(id);
-                        ChannelType channelType = ChannelType.fromId(channelJson.getInt("type"));
-                        ISnowflake channelObj = channelType.isThread()
-                                ? interactionEntityBuilder.createThreadChannel(guild, channelJson)
-                                : channelType.isGuild()
-                                        ? interactionEntityBuilder.createGuildChannel(guild, channelJson)
-                                        : null;
-                        if (channelObj != null) {
-                            resolved.put(channelObj.getIdLong(), channelObj);
-                        }
-                    }));
+                }
+            }
+            if (!resolveJson.isNull("roles")) {
+                DataObject roles = resolveJson.getObject("roles");
+                boolean detached = guild.isDetached();
+                for (String roleId : roles.keys()) {
+                    Role role = detached
+                            ? interactionEntityBuilder.createRole(guild, roles.getObject(roleId))
+                            : guild.getRoleById(roleId);
+                    if (role != null) {
+                        resolved.put(role.getIdLong(), role);
+                    }
+                }
+            }
+            if (!resolveJson.isNull("channels")) {
+                DataObject channels = resolveJson.getObject("channels");
+                for (String id : channels.keys()) {
+                    DataObject channelJson = channels.getObject(id);
+                    ChannelType channelType = ChannelType.fromId(channelJson.getInt("type"));
+                    ISnowflake channelObj = channelType.isThread()
+                            ? interactionEntityBuilder.createThreadChannel(guild, channelJson)
+                            : channelType.isGuild()
+                                    ? interactionEntityBuilder.createGuildChannel(guild, channelJson)
+                                    : null;
+                    if (channelObj != null) {
+                        resolved.put(channelObj.getIdLong(), channelObj);
+                    }
+                }
+            }
         }
     }
 

@@ -17,6 +17,7 @@
 package net.dv8tion.jda.internal.entities.channel.concrete;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.PermissionOverride;
@@ -42,9 +43,9 @@ import javax.annotation.Nonnull;
 
 public class MediaChannelImpl extends AbstractGuildChannelImpl<MediaChannelImpl>
         implements MediaChannel, GuildChannelUnion, MediaChannelMixin<MediaChannelImpl> {
-    private final Long2ObjectMap<PermissionOverride> overrides = MiscUtil.newLongMap();
     private final SortedSnowflakeCacheViewImpl<ForumTag> tagCache =
-            new SortedSnowflakeCacheViewImpl<>(ForumTag.class, ForumTag::getName, Comparator.naturalOrder());
+            new SortedSnowflakeCacheViewImpl<>(ForumTag.class, ForumTag::getName, Comparator.naturalOrder(), 0);
+    private volatile Long2ObjectMap<PermissionOverride> overrides;
     protected int defaultThreadSlowmode;
     private Emoji defaultReaction;
     private String topic;
@@ -91,7 +92,22 @@ public class MediaChannelImpl extends AbstractGuildChannelImpl<MediaChannelImpl>
 
     @Override
     public Long2ObjectMap<PermissionOverride> getPermissionOverrideMap() {
-        return overrides;
+        Long2ObjectMap<PermissionOverride> map = this.overrides;
+        if (map == null) {
+            synchronized (this) {
+                map = this.overrides;
+                if (map == null) {
+                    this.overrides = map = MiscUtil.newLongMap(2);
+                }
+            }
+        }
+        return map;
+    }
+
+    @Override
+    public Long2ObjectMap<PermissionOverride> getPermissionOverrideMapReadOnly() {
+        Long2ObjectMap<PermissionOverride> map = this.overrides;
+        return map != null ? map : Long2ObjectMaps.emptyMap();
     }
 
     @Override
@@ -193,6 +209,9 @@ public class MediaChannelImpl extends AbstractGuildChannelImpl<MediaChannelImpl>
     @Override
     public MediaChannelImpl setPosition(int position) {
         this.position = position;
+        if (!isDetached()) {
+            getGuild().getChannelView().clearCachedLists();
+        }
         return this;
     }
 }

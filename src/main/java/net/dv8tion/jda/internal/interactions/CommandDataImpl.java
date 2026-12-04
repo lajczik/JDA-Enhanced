@@ -172,7 +172,7 @@ public class CommandDataImpl implements SlashCommandData {
     @Nonnull
     @Override
     public CommandDataImpl setIntegrationTypes(@Nonnull Collection<IntegrationType> integrationTypes) {
-        Checks.notEmpty(contexts, "Contexts");
+        Checks.notEmpty(integrationTypes, "Integration types");
         this.integrationTypes = Helpers.copyEnumSet(IntegrationType.class, integrationTypes);
         return this;
     }

@@ -32,7 +32,6 @@ import net.dv8tion.jda.internal.utils.Checks;
 import net.dv8tion.jda.internal.utils.EntityString;
 
 import java.util.EnumSet;
-import java.util.Objects;
 
 import javax.annotation.Nonnull;
 
@@ -178,7 +177,8 @@ public class PermissionOverrideImpl implements PermissionOverride {
 
     @Override
     public int hashCode() {
-        return Objects.hash(id, channel.getIdLong());
+        int result = 31 + Long.hashCode(id);
+        return 31 * result + Long.hashCode(channel.getIdLong());
     }
 
     @Override

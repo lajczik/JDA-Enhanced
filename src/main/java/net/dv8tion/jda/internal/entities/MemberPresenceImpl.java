@@ -21,12 +21,19 @@ import net.dv8tion.jda.api.entities.Activity;
 import net.dv8tion.jda.api.entities.ClientType;
 
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.List;
 
 public class MemberPresenceImpl {
+    private static final OnlineStatus[] STATUSES = OnlineStatus.values();
+    private static final ClientType[] CLIENT_TYPES = ClientType.values();
+    private static final int OFFLINE_ORD = OnlineStatus.OFFLINE.ordinal();
+    private static final int DEFAULT_STATUS_MASK =
+            OFFLINE_ORD | (OFFLINE_ORD << 3) | (OFFLINE_ORD << 6) | (OFFLINE_ORD << 9) | (OFFLINE_ORD << 12);
+
     private List<Activity> activities = List.of();
-    private EnumMap<ClientType, OnlineStatus> clientStatus;
-    private OnlineStatus status = OnlineStatus.OFFLINE;
+    // Bits 0..2 = overall status, bits 3..14 = 3 bits per ClientType ordinal
+    private volatile int statusMask = DEFAULT_STATUS_MASK;
 
     public List<Activity> getActivities() {
         return activities;
@@ -37,35 +44,54 @@ public class MemberPresenceImpl {
     }
 
     public EnumMap<ClientType, OnlineStatus> getClientStatus() {
-        if (clientStatus == null) {
-            return new EnumMap<>(ClientType.class);
+        EnumMap<ClientType, OnlineStatus> map = new EnumMap<>(ClientType.class);
+        for (ClientType type : CLIENT_TYPES) {
+            OnlineStatus s = getOnlineStatus(type);
+            if (s != OnlineStatus.OFFLINE) {
+                map.put(type, s);
+            }
         }
-        return clientStatus;
+        return map;
     }
 
     public void setClientStatus(EnumMap<ClientType, OnlineStatus> clientStatus) {
-        this.clientStatus = clientStatus;
+        int mask = statusMask & 0x7;
+        for (ClientType type : CLIENT_TYPES) {
+            OnlineStatus s = clientStatus != null ? clientStatus.get(type) : null;
+            int ord = (s != null ? s : OnlineStatus.OFFLINE).ordinal();
+            mask |= (ord << ((type.ordinal() + 1) * 3));
+        }
+        this.statusMask = mask;
     }
 
     public OnlineStatus getOnlineStatus() {
-        return status;
+        return STATUSES[statusMask & 0x7];
     }
 
     public void setOnlineStatus(OnlineStatus status) {
-        this.status = status;
+        int ord = (status != null ? status : OnlineStatus.OFFLINE).ordinal();
+        this.statusMask = (this.statusMask & ~0x7) | ord;
+    }
+
+    public OnlineStatus getOnlineStatus(ClientType type) {
+        int shift = (type.ordinal() + 1) * 3;
+        return STATUSES[(statusMask >>> shift) & 0x7];
+    }
+
+    public EnumSet<ClientType> getActiveClients() {
+        EnumSet<ClientType> clients = EnumSet.noneOf(ClientType.class);
+        for (ClientType type : CLIENT_TYPES) {
+            int shift = (type.ordinal() + 1) * 3;
+            if (((statusMask >>> shift) & 0x7) != OFFLINE_ORD) {
+                clients.add(type);
+            }
+        }
+        return clients;
     }
 
     public void setOnlineStatus(ClientType type, OnlineStatus clientStatus) {
-        if (this.clientStatus == null) {
-            if (clientStatus == null || clientStatus == OnlineStatus.OFFLINE) {
-                return;
-            }
-            this.clientStatus = new EnumMap<>(ClientType.class);
-        }
-        if (clientStatus == OnlineStatus.OFFLINE) {
-            this.clientStatus.remove(type);
-        } else {
-            this.clientStatus.put(type, clientStatus);
-        }
+        int shift = (type.ordinal() + 1) * 3;
+        int ord = (clientStatus != null ? clientStatus : OnlineStatus.OFFLINE).ordinal();
+        this.statusMask = (this.statusMask & ~(0x7 << shift)) | (ord << shift);
     }
 }

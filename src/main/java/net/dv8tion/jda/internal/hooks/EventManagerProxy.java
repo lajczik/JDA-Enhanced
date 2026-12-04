@@ -29,7 +29,7 @@ import javax.annotation.Nonnull;
 
 public class EventManagerProxy implements IEventManager {
     private final ExecutorService executor;
-    private IEventManager subject;
+    private volatile IEventManager subject;
 
     public EventManagerProxy(IEventManager subject, ExecutorService executor) {
         this.subject = subject;

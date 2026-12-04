@@ -35,16 +35,18 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 public class SelectMenuMentions implements Mentions {
+    private static final Message.MentionType[] ALL_MENTION_TYPES = Message.MentionType.values();
+
     private final DataObject resolved;
     private final JDAImpl jda;
     private final InteractionEntityBuilder interactionEntityBuilder;
     private final Guild guild;
     private final List<String> values;
 
-    private List<User> cachedUsers;
-    private List<Member> cachedMembers;
-    private List<Role> cachedRoles;
-    private List<GuildChannel> cachedChannels;
+    private volatile List<User> cachedUsers;
+    private volatile List<Member> cachedMembers;
+    private volatile List<Role> cachedRoles;
+    private volatile List<GuildChannel> cachedChannels;
 
     public SelectMenuMentions(
             JDAImpl jda,
@@ -72,7 +74,7 @@ public class SelectMenuMentions implements Mentions {
 
     @Nonnull
     @Override
-    public List<User> getUsers() {
+    public synchronized List<User> getUsers() {
         if (cachedUsers != null) {
             return cachedUsers;
         }
@@ -95,7 +97,7 @@ public class SelectMenuMentions implements Mentions {
 
     @Nonnull
     @Override
-    public List<GuildChannel> getChannels() {
+    public synchronized List<GuildChannel> getChannels() {
         if (guild == null) {
             return List.of();
         }
@@ -141,7 +143,7 @@ public class SelectMenuMentions implements Mentions {
 
     @Nonnull
     @Override
-    public List<Role> getRoles() {
+    public synchronized List<Role> getRoles() {
         if (guild == null) {
             return List.of();
         }
@@ -196,7 +198,7 @@ public class SelectMenuMentions implements Mentions {
 
     @Nonnull
     @Override
-    public List<Member> getMembers() {
+    public synchronized List<Member> getMembers() {
         if (guild == null) {
             return List.of();
         }
@@ -232,7 +234,7 @@ public class SelectMenuMentions implements Mentions {
     @Override
     public List<IMentionable> getMentions(@Nonnull Message.MentionType... types) {
         if (types.length == 0) {
-            return getMentions(Message.MentionType.values());
+            return getMentions(ALL_MENTION_TYPES);
         }
         List<IMentionable> mentions = new ArrayList<>();
         // Convert to set to avoid duplicates
@@ -266,7 +268,7 @@ public class SelectMenuMentions implements Mentions {
     public boolean isMentioned(@Nonnull IMentionable mentionable, @Nonnull Message.MentionType... types) {
         Checks.notNull(types, "Mention Types");
         if (types.length == 0) {
-            return isMentioned(mentionable, Message.MentionType.values());
+            return isMentioned(mentionable, ALL_MENTION_TYPES);
         }
 
         String id = mentionable.getId();

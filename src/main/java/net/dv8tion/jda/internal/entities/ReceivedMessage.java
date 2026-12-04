@@ -73,14 +73,15 @@ import java.io.UncheckedIOException;
 import java.time.OffsetDateTime;
 import java.util.*;
 import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 public class ReceivedMessage implements Message {
     public static boolean didContentIntentWarning = false;
-    protected final Object mutex = new Object();
+    private static final byte MSG_FLAG_WEBHOOK = 1 << 0;
+    private static final byte MSG_FLAG_PINNED = 1 << 1;
+    private static final byte MSG_FLAG_TTS = 1 << 2;
 
     protected final JDAImpl api;
     protected final long id;
@@ -89,9 +90,7 @@ public class ReceivedMessage implements Message {
     protected final long applicationId;
     protected final int flags;
     protected final int position;
-    protected final boolean fromWebhook;
-    protected final boolean pinned;
-    protected final boolean isTTS;
+    private final byte msgFlags;
     protected final MessageType type;
     protected final MessageChannel channel;
     protected final Guild guild;
@@ -120,10 +119,10 @@ public class ReceivedMessage implements Message {
     protected WebhookClient<Message> webhook;
 
     // LAZY EVALUATED
-    protected String altContent = null;
-    protected String strippedContent = null;
+    protected volatile String altContent = null;
+    protected volatile String strippedContent = null;
 
-    protected List<String> invites = null;
+    protected volatile List<String> invites = null;
 
     @SuppressWarnings("deprecation")
     public ReceivedMessage(
@@ -166,12 +165,14 @@ public class ReceivedMessage implements Message {
         this.messageReference = messageReference;
         this.type = type;
         this.api = (JDAImpl) jda;
-        this.fromWebhook = fromWebhook;
+        byte mf = 0;
+        if (fromWebhook) mf |= MSG_FLAG_WEBHOOK;
+        if (pinned) mf |= MSG_FLAG_PINNED;
+        if (tts) mf |= MSG_FLAG_TTS;
+        this.msgFlags = mf;
         this.applicationId = applicationId;
-        this.pinned = pinned;
         this.content = content;
         this.nonce = nonce;
-        this.isTTS = tts;
         this.author = author;
         this.member = member;
         this.activity = activity;
@@ -204,7 +205,7 @@ public class ReceivedMessage implements Message {
         }
     }
 
-    private void checkIntent() {
+    protected void checkIntent() {
         // Checks whether access to content is limited and the message content intent is not enabled
         if (!didContentIntentWarning && !api.isIntent(GatewayIntent.MESSAGE_CONTENT)) {
             SelfUser selfUser = api.getSelfUser();
@@ -232,7 +233,7 @@ public class ReceivedMessage implements Message {
     /**
      * {@code true} if the message has content that depends on the MESSAGE_CONTENT intent
      */
-    private boolean hasPrivilegedContent() {
+    protected boolean hasPrivilegedContent() {
         return !content.isEmpty()
                 || !embeds.isEmpty()
                 || !attachments.isEmpty()
@@ -259,7 +260,7 @@ public class ReceivedMessage implements Message {
 
     @Override
     public boolean isPinned() {
-        return pinned;
+        return (msgFlags & MSG_FLAG_PINNED) != 0;
     }
 
     @Nonnull
@@ -304,9 +305,15 @@ public class ReceivedMessage implements Message {
         Checks.notNull(emoji, "Emoji");
 
         if (hasChannel()) {
-            boolean missingReaction = reactions.stream()
-                    .map(MessageReaction::getEmoji)
-                    .noneMatch(r -> r.getAsReactionCode().equals(emoji.getAsReactionCode()));
+            boolean missingReaction = true;
+            String code = emoji.getAsReactionCode();
+            List<MessageReaction> currentReactions = getReactions();
+            for (int i = 0, n = currentReactions.size(); i < n; i++) {
+                if (currentReactions.get(i).getEmoji().getAsReactionCode().equals(code)) {
+                    missingReaction = false;
+                    break;
+                }
+            }
 
             if (missingReaction && emoji instanceof RichCustomEmoji) {
                 Checks.check(
@@ -427,10 +434,14 @@ public class ReceivedMessage implements Message {
     public MessageReaction getReaction(@Nonnull Emoji emoji) {
         Checks.notNull(emoji, "Emoji");
         String code = emoji.getAsReactionCode();
-        return this.reactions.stream()
-                .filter(r -> code.equals(r.getEmoji().getAsReactionCode()))
-                .findFirst()
-                .orElse(null);
+        List<MessageReaction> currentReactions = getReactions();
+        for (int i = 0, n = currentReactions.size(); i < n; i++) {
+            MessageReaction reaction = currentReactions.get(i);
+            if (code.equals(reaction.getEmoji().getAsReactionCode())) {
+                return reaction;
+            }
+        }
+        return null;
     }
 
     @Nonnull
@@ -499,7 +510,7 @@ public class ReceivedMessage implements Message {
         if (strippedContent != null) {
             return strippedContent;
         }
-        synchronized (mutex) {
+        synchronized (this) {
             if (strippedContent != null) {
                 return strippedContent;
             }
@@ -514,19 +525,22 @@ public class ReceivedMessage implements Message {
             return altContent;
         }
 
-        synchronized (mutex) {
+        synchronized (this) {
             if (altContent != null) {
                 return altContent;
             }
             String tmp = getContentRaw();
+            boolean hasLegacyMention = tmp.contains("<@!");
+            Guild guild = hasGuild() ? getGuild() : null;
             for (User user : mentions.getUsers()) {
-                String name;
-                if (hasGuild() && getGuild().isMember(user)) {
-                    name = getGuild().getMember(user).getEffectiveName();
-                } else {
-                    name = user.getName();
+                Member m = guild != null ? guild.getMember(user) : null;
+                String name = m != null ? m.getEffectiveName() : user.getName();
+                String id = user.getId();
+                String replacement = '@' + name;
+                tmp = tmp.replace("<@" + id + '>', replacement);
+                if (hasLegacyMention) {
+                    tmp = tmp.replace("<@!" + id + '>', replacement);
                 }
-                tmp = tmp.replaceAll("<@!?" + Pattern.quote(user.getId()) + '>', '@' + Matcher.quoteReplacement(name));
             }
             for (CustomEmoji emoji : mentions.getCustomEmojis()) {
                 tmp = tmp.replace(emoji.getAsMention(), ":" + emoji.getName() + ":");
@@ -554,16 +568,30 @@ public class ReceivedMessage implements Message {
         if (invites != null) {
             return invites;
         }
-        synchronized (mutex) {
+        synchronized (this) {
             if (invites != null) {
                 return invites;
             }
-            invites = new ArrayList<>();
+            List<String> list = null;
+            String single = null;
             Matcher m = INVITE_PATTERN.matcher(getContentRaw());
             while (m.find()) {
-                invites.add(m.group(1));
+                String code = m.group(1);
+                if (single == null && list == null) {
+                    single = code;
+                } else {
+                    if (list == null) {
+                        list = new ArrayList<>(4);
+                        list.add(single);
+                        single = null;
+                    }
+                    list.add(code);
+                }
             }
-            return invites = List.copyOf(invites);
+            if (single != null) {
+                return invites = List.of(single);
+            }
+            return invites = list == null ? List.of() : Collections.unmodifiableList(list);
         }
     }
 
@@ -677,7 +705,7 @@ public class ReceivedMessage implements Message {
     @Override
     public AuditableRestAction<Message> endPoll() {
         checkUser();
-        if (poll == null) {
+        if (getPoll() == null) {
             throw new IllegalStateException("This message does not contain a poll");
         }
         return new AuditableRestActionImpl<>(
@@ -717,7 +745,7 @@ public class ReceivedMessage implements Message {
 
     @Override
     public boolean isWebhookMessage() {
-        return fromWebhook;
+        return (msgFlags & MSG_FLAG_WEBHOOK) != 0;
     }
 
     @Override
@@ -737,7 +765,7 @@ public class ReceivedMessage implements Message {
 
     @Override
     public boolean isTTS() {
-        return isTTS;
+        return (msgFlags & MSG_FLAG_TTS) != 0;
     }
 
     @Nullable
@@ -941,8 +969,11 @@ public class ReceivedMessage implements Message {
 
         if (!hasChannel()) {
             Route.CompiledRoute route = Route.Messages.CROSSPOST_MESSAGE.compile(getChannelId(), getId());
-            return new RestActionImpl<>(api, route, (response, request) -> api.getEntityBuilder()
-                    .createMessageFromWebhook(response.getObject(), guild));
+            return new RestActionImpl<>(
+                    api,
+                    route,
+                    (response, request) ->
+                            api.getEntityBuilder().createMessageFromWebhook(response.getObject(), guild));
         }
 
         MessageChannelUnion channel = getChannel();

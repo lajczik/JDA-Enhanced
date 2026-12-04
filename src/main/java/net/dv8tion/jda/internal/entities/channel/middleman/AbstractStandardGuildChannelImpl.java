@@ -17,6 +17,7 @@
 package net.dv8tion.jda.internal.entities.channel.middleman;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.PermissionOverride;
 import net.dv8tion.jda.api.utils.MiscUtil;
@@ -25,7 +26,7 @@ import net.dv8tion.jda.internal.entities.channel.mixin.middleman.StandardGuildCh
 
 public abstract class AbstractStandardGuildChannelImpl<T extends AbstractStandardGuildChannelImpl<T>>
         extends AbstractGuildChannelImpl<T> implements StandardGuildChannelMixin<T> {
-    protected final Long2ObjectMap<PermissionOverride> overrides = MiscUtil.newLongMap();
+    protected volatile Long2ObjectMap<PermissionOverride> overrides;
 
     protected long parentCategoryId;
     protected int position;
@@ -46,7 +47,22 @@ public abstract class AbstractStandardGuildChannelImpl<T extends AbstractStandar
 
     @Override
     public Long2ObjectMap<PermissionOverride> getPermissionOverrideMap() {
-        return overrides;
+        Long2ObjectMap<PermissionOverride> map = this.overrides;
+        if (map == null) {
+            synchronized (this) {
+                map = this.overrides;
+                if (map == null) {
+                    this.overrides = map = MiscUtil.newLongMap(2);
+                }
+            }
+        }
+        return map;
+    }
+
+    @Override
+    public Long2ObjectMap<PermissionOverride> getPermissionOverrideMapReadOnly() {
+        Long2ObjectMap<PermissionOverride> map = this.overrides;
+        return map != null ? map : Long2ObjectMaps.emptyMap();
     }
 
     @Override
@@ -59,8 +75,8 @@ public abstract class AbstractStandardGuildChannelImpl<T extends AbstractStandar
     @Override
     @SuppressWarnings("unchecked")
     public T setPosition(int position) {
-        onPositionChange();
         this.position = position;
+        onPositionChange();
         return (T) this;
     }
 

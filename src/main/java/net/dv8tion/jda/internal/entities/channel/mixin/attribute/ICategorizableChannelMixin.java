@@ -32,23 +32,25 @@ public interface ICategorizableChannelMixin<T extends ICategorizableChannelMixin
             // Also the case for categories.
             return true;
         }
-        Long2ObjectMap<PermissionOverride> parentOverrides = parent.getPermissionOverrideMap();
-        Long2ObjectMap<PermissionOverride> overrides = getPermissionOverrideMap();
+        Long2ObjectMap<PermissionOverride> parentOverrides = parent.getPermissionOverrideMapReadOnly();
+        Long2ObjectMap<PermissionOverride> overrides = getPermissionOverrideMapReadOnly();
         if (parentOverrides.size() != overrides.size()) {
             return false;
         }
 
         // Check that each override matches with the parent override
-        for (PermissionOverride override : parentOverrides.values()) {
-            PermissionOverride ourOverride = overrides.get(override.getIdLong());
-            // this means we don't have the parent override => not synced
-            if (ourOverride == null) {
-                return false;
-            }
-            // Permissions are different => not synced
-            if (ourOverride.getAllowedRaw() != override.getAllowedRaw()
-                    || ourOverride.getDeniedRaw() != override.getDeniedRaw()) {
-                return false;
+        synchronized (parentOverrides) {
+            for (PermissionOverride override : parentOverrides.values()) {
+                PermissionOverride ourOverride = overrides.get(override.getIdLong());
+                // this means we don't have the parent override => not synced
+                if (ourOverride == null) {
+                    return false;
+                }
+                // Permissions are different => not synced
+                if (ourOverride.getAllowedRaw() != override.getAllowedRaw()
+                        || ourOverride.getDeniedRaw() != override.getDeniedRaw()) {
+                    return false;
+                }
             }
         }
 

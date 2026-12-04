@@ -23,6 +23,7 @@ import net.dv8tion.jda.api.managers.Presence;
 import net.dv8tion.jda.api.utils.data.DataArray;
 import net.dv8tion.jda.api.utils.data.DataObject;
 import net.dv8tion.jda.internal.JDAImpl;
+import net.dv8tion.jda.internal.requests.WebSocketClient;
 import net.dv8tion.jda.internal.requests.WebSocketCode;
 import net.dv8tion.jda.internal.utils.Checks;
 
@@ -36,9 +37,9 @@ import javax.annotation.Nonnull;
  */
 public class PresenceImpl implements Presence {
     private final JDAImpl api;
-    private boolean idle = false;
-    private Activity activity = null;
-    private OnlineStatus status = OnlineStatus.ONLINE;
+    private volatile boolean idle = false;
+    private volatile Activity activity = null;
+    private volatile OnlineStatus status = OnlineStatus.ONLINE;
 
     /**
      * Creates a new Presence representation for the provided JDAImpl instance
@@ -186,6 +187,10 @@ public class PresenceImpl implements Presence {
     /* -- Terminal -- */
 
     protected void update() {
+        WebSocketClient client = api.getClient();
+        if (client == null) {
+            return;
+        }
         DataObject data = getFullPresence();
         JDA.Status status = api.getStatus();
         if (status == JDA.Status.RECONNECT_QUEUED
@@ -193,6 +198,6 @@ public class PresenceImpl implements Presence {
                 || status == JDA.Status.SHUTTING_DOWN) {
             return;
         }
-        api.getClient().send(DataObject.empty().put("d", data).put("op", WebSocketCode.PRESENCE));
+        client.send(DataObject.empty().put("d", data).put("op", WebSocketCode.PRESENCE));
     }
 }

@@ -44,7 +44,7 @@ public class SelfUserImpl extends UserImpl implements SelfUser {
                 .setGlobalName(other.globalName)
                 .setAvatarId(other.avatarId)
                 .setDiscriminator(other.getDiscriminatorInt())
-                .setBot(other.bot);
+                .setBot(other.isBot());
         return selfUser.setVerified(other.verified)
                 .setMfaEnabled(other.mfaEnabled)
                 .setApplicationId(other.applicationId);

@@ -44,22 +44,21 @@ import java.util.Set;
 import javax.annotation.Nonnull;
 
 public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
+    private static final byte FLAG_MANAGED = 1 << 0;
+    private static final byte FLAG_AVAILABLE = 1 << 1;
+    private static final byte FLAG_ANIMATED = 1 << 2;
+
     private final long id;
-    private final JDAImpl api;
-    private final Set<Role> roles;
+    private volatile Set<Role> roles;
 
     private GuildImpl guild;
-    private boolean managed = false;
-    private boolean available = true;
-    private boolean animated = false;
+    private byte flags = FLAG_AVAILABLE;
     private String name;
     private User owner;
 
     public RichCustomEmojiImpl(long id, GuildImpl guild) {
         this.id = id;
-        this.api = guild.getJDA();
         this.guild = guild;
-        this.roles = Collections.synchronizedSet(new HashSet<>());
     }
 
     @Nonnull
@@ -77,13 +76,16 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
     @Nonnull
     @Override
     public DataObject toData() {
-        return DataObject.empty().put("name", name).put("animated", animated).put("id", id);
+        return DataObject.empty()
+                .put("name", name)
+                .put("animated", isAnimated())
+                .put("id", id);
     }
 
     @Nonnull
     @Override
     public GuildImpl getGuild() {
-        GuildImpl realGuild = (GuildImpl) api.getGuildById(guild.getIdLong());
+        GuildImpl realGuild = (GuildImpl) guild.getJDA().getGuildById(guild.getIdLong());
         if (realGuild != null) {
             guild = realGuild;
         }
@@ -93,7 +95,13 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
     @Nonnull
     @Override
     public Set<Role> getRoles() {
-        return Collections.unmodifiableSet(this.roles);
+        Set<Role> set = this.roles;
+        if (set == null || set.isEmpty()) {
+            return Set.of();
+        }
+        synchronized (set) {
+            return Set.copyOf(set);
+        }
     }
 
     @Nonnull
@@ -107,24 +115,31 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
         return this;
     }
 
+    private RichCustomEmojiImpl setFlag(byte mask, boolean value) {
+        if (value) {
+            this.flags |= mask;
+        } else {
+            this.flags &= (byte) ~mask;
+        }
+        return this;
+    }
+
     @Override
     public boolean isManaged() {
-        return managed;
+        return (flags & FLAG_MANAGED) != 0;
     }
 
     public RichCustomEmojiImpl setManaged(boolean val) {
-        this.managed = val;
-        return this;
+        return setFlag(FLAG_MANAGED, val);
     }
 
     @Override
     public boolean isAvailable() {
-        return available;
+        return (flags & FLAG_AVAILABLE) != 0;
     }
 
     public RichCustomEmojiImpl setAvailable(boolean available) {
-        this.available = available;
-        return this;
+        return setFlag(FLAG_AVAILABLE, available);
     }
 
     @Override
@@ -135,7 +150,7 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
     @Nonnull
     @Override
     public JDAImpl getJDA() {
-        return api;
+        return guild.getJDA();
     }
 
     @Override
@@ -159,6 +174,7 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
                     Permission.MANAGE_GUILD_EXPRESSIONS,
                     "Cannot retrieve owner without either MANAGE_GUILD_EXPRESSIONS or CREATE_GUILD_EXPRESSIONS permissions");
         }
+        JDAImpl api = getJDA();
         return new DeferredRestAction<>(api, User.class, this::getOwner, () -> {
             Route.CompiledRoute route = Route.Emojis.GET_EMOJI.compile(guild.getId(), getId());
             return new RestActionImpl<>(api, route, (response, request) -> {
@@ -182,18 +198,17 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
 
     @Override
     public boolean isAnimated() {
-        return animated;
+        return (flags & FLAG_ANIMATED) != 0;
     }
 
     public RichCustomEmojiImpl setAnimated(boolean animated) {
-        this.animated = animated;
-        return this;
+        return setFlag(FLAG_ANIMATED, animated);
     }
 
     @Nonnull
     @Override
     public AuditableRestAction<Void> delete() {
-        if (managed) {
+        if (isManaged()) {
             throw new UnsupportedOperationException("You cannot delete a managed emoji!");
         }
         checkManagePermissions();
@@ -231,8 +246,41 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
 
     // -- Set Getter --
 
+    public boolean hasRoles() {
+        Set<Role> set = this.roles;
+        return set != null && !set.isEmpty();
+    }
+
     public Set<Role> getRoleSet() {
-        return this.roles;
+        Set<Role> set = this.roles;
+        if (set == null) {
+            synchronized (this) {
+                set = this.roles;
+                if (set == null) {
+                    this.roles = set = Collections.synchronizedSet(HashSet.newHashSet(4));
+                }
+            }
+        }
+        return set;
+    }
+
+    public synchronized void clearRoles() {
+        Set<Role> set = this.roles;
+        if (set != null) {
+            synchronized (set) {
+                if (!set.isEmpty()) {
+                    set.clear();
+                }
+            }
+            this.roles = null;
+        }
+    }
+
+    public void removeRole(Role role) {
+        Set<Role> set = this.roles;
+        if (set != null) {
+            set.remove(role);
+        }
     }
 
     // -- Object overrides --
@@ -261,10 +309,18 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
     public RichCustomEmojiImpl copy() {
         RichCustomEmojiImpl copy = new RichCustomEmojiImpl(id, getGuild())
                 .setOwner(owner)
-                .setManaged(managed)
-                .setAnimated(animated)
+                .setManaged(isManaged())
+                .setAnimated(isAnimated())
+                .setAvailable(isAvailable())
                 .setName(name);
-        copy.roles.addAll(roles);
+        Set<Role> set = this.roles;
+        if (set != null && !set.isEmpty()) {
+            synchronized (set) {
+                if (!set.isEmpty()) {
+                    copy.getRoleSet().addAll(set);
+                }
+            }
+        }
         return copy;
     }
 

@@ -150,7 +150,7 @@ public class JDAImpl implements JDA {
     protected Requester requester;
     protected SelfUser selfUser;
     protected ShardInfo shardInfo;
-    protected long responseTotal;
+    protected volatile long responseTotal;
     protected long gatewayPing = -1;
     protected String gatewayUrl;
     protected ChunkingFilter chunkingFilter;
@@ -352,15 +352,22 @@ public class JDAImpl implements JDA {
             contextMap.forEach(MDC::put);
             requester.setContextReady(true);
         }
-        if (validateToken) {
-            verifyToken();
-            LOG.info("Login Successful!");
-        }
+        try {
+            if (validateToken) {
+                verifyToken();
+                LOG.info("Login Successful!");
+            }
 
-        client = new WebSocketClient(this, compression, intents, encoding);
-        // remove our MDC metadata when we exit our code
-        if (previousContext != null) {
-            previousContext.forEach(MDC::put);
+            client = new WebSocketClient(this, compression, intents, encoding);
+        } finally {
+            // Restore caller MDC metadata cleanly even if login fails
+            if (contextMap != null) {
+                if (previousContext != null) {
+                    MDC.setContextMap(previousContext);
+                } else {
+                    contextMap.keySet().forEach(MDC::remove);
+                }
+            }
         }
 
         if (shutdownHook != null) {
@@ -385,8 +392,9 @@ public class JDAImpl implements JDA {
     }
 
     public void setContext() {
-        if (metaConfig.getMdcContextMap() != null) {
-            metaConfig.getMdcContextMap().forEach(MDC::put);
+        ConcurrentMap<String, String> map = metaConfig.getMdcContextMap();
+        if (map != null && !map.isEmpty()) {
+            map.forEach(MDC::put);
         }
     }
 
@@ -493,6 +501,13 @@ public class JDAImpl implements JDA {
     @Override
     public EnumSet<CacheFlag> getCacheFlags() {
         return Helpers.copyEnumSet(CacheFlag.class, metaConfig.getCacheFlags());
+    }
+
+    public boolean hasPresenceCache() {
+        EnumSet<CacheFlag> flags = metaConfig.getCacheFlags();
+        return flags.contains(CacheFlag.ACTIVITY)
+                || flags.contains(CacheFlag.CLIENT_STATUS)
+                || flags.contains(CacheFlag.ONLINE_STATUS);
     }
 
     @Override
@@ -673,6 +688,16 @@ public class JDAImpl implements JDA {
                 .toList();
     }
 
+    public boolean hasAnyMutualGuild(long userId) {
+        List<Guild> guilds = getGuildCache().asList();
+        for (int i = 0, n = guilds.size(); i < n; i++) {
+            if (guilds.get(i).getMemberById(userId) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Nonnull
     @Override
     public CacheRestAction<User> retrieveUserById(long id) {
@@ -687,8 +712,10 @@ public class JDAImpl implements JDA {
                         return new CompletedRestAction<>(this, getSelfUser());
                     }
                     Route.CompiledRoute route = Route.Users.GET_USER.compile(Long.toUnsignedString(id));
-                    return new RestActionImpl<>(this, route, (response, request) -> getEntityBuilder()
-                            .createUser(response.getObject()));
+                    return new RestActionImpl<>(
+                            this,
+                            route,
+                            (response, request) -> getEntityBuilder().createUser(response.getObject()));
                 });
     }
 
@@ -823,11 +850,14 @@ public class JDAImpl implements JDA {
     @Override
     public RestAction<@Unmodifiable List<SoundboardSound>> retrieveDefaultSoundboardSounds() {
         Route.CompiledRoute route = Route.SoundboardSounds.LIST_DEFAULT_SOUNDBOARD_SOUNDS.compile();
-        return new RestActionImpl<>(this, route, (response, request) -> Helpers.mapGracefully(
-                        response.getArray().stream(DataArray::getObject),
-                        entityBuilder::createSoundboardSound,
-                        "Failed to parse soundboard sound")
-                .toList());
+        return new RestActionImpl<>(
+                this,
+                route,
+                (response, request) -> Helpers.mapGracefully(
+                                response.getArray().stream(DataArray::getObject),
+                                entityBuilder::createSoundboardSound,
+                                "Failed to parse soundboard sound")
+                        .toList());
     }
 
     @Nonnull
@@ -945,8 +975,11 @@ public class JDAImpl implements JDA {
                 () -> {
                     Route.CompiledRoute route = Route.Self.CREATE_PRIVATE_CHANNEL.compile();
                     DataObject body = DataObject.empty().put("recipient_id", userId);
-                    return new RestActionImpl<>(this, route, body, (response, request) -> getEntityBuilder()
-                            .createPrivateChannel(response.getObject()));
+                    return new RestActionImpl<>(
+                            this,
+                            route,
+                            body,
+                            (response, request) -> getEntityBuilder().createPrivateChannel(response.getObject()));
                 });
     }
 
@@ -978,7 +1011,9 @@ public class JDAImpl implements JDA {
 
     @Override
     public synchronized void shutdownNow() {
-        requester.stop(true, this::shutdownRequester); // stop all requests
+        if (requester != null) {
+            requester.stop(true, this::shutdownRequester); // stop all requests
+        }
         shutdown();
         threadConfig.shutdownNow();
     }
@@ -1010,7 +1045,11 @@ public class JDAImpl implements JDA {
         guildSetupController.close();
 
         // stop accepting new requests
-        requester.stop(false, this::shutdownRequester);
+        if (requester != null) {
+            requester.stop(false, this::shutdownRequester);
+        } else {
+            shutdownRequester();
+        }
         threadConfig.shutdown();
 
         if (shutdownHook != null) {
@@ -1044,7 +1083,6 @@ public class JDAImpl implements JDA {
         setStatus(Status.SHUTDOWN);
         handleEvent(shutdownEvent.get());
         if (this.shardManager == null) {
-            NettyUtils.disposeHttpClient(this.httpClient);
             FileProxy.resetDefaultHttpClient(this.httpClient);
             FileProxy.resetDefaultScheduler(this.threadConfig.getCallbackScheduler());
             this.nettyConfig.close();
@@ -1136,9 +1174,12 @@ public class JDAImpl implements JDA {
                 .compile(getSelfUser().getApplicationId())
                 .withQueryParams("with_localizations", String.valueOf(withLocalizations));
 
-        return new RestActionImpl<>(this, route, (response, request) -> response.getArray().stream(DataArray::getObject)
-                .<Command>map(json -> new CommandImpl(this, null, json))
-                .toList());
+        return new RestActionImpl<>(
+                this,
+                route,
+                (response, request) -> response.getArray().stream(DataArray::getObject)
+                        .<Command>map(json -> new CommandImpl(this, null, json))
+                        .toList());
     }
 
     @Nonnull
@@ -1189,9 +1230,12 @@ public class JDAImpl implements JDA {
     public RestAction<List<RoleConnectionMetadata>> retrieveRoleConnectionMetadata() {
         Route.CompiledRoute route = Route.Applications.GET_ROLE_CONNECTION_METADATA.compile(
                 getSelfUser().getApplicationId());
-        return new RestActionImpl<>(this, route, (response, request) -> response.getArray().stream(DataArray::getObject)
-                .map(RoleConnectionMetadata::fromData)
-                .toList());
+        return new RestActionImpl<>(
+                this,
+                route,
+                (response, request) -> response.getArray().stream(DataArray::getObject)
+                        .map(RoleConnectionMetadata::fromData)
+                        .toList());
     }
 
     @Nonnull
@@ -1211,7 +1255,10 @@ public class JDAImpl implements JDA {
         RequestBody body = new JsonRequestBody(array.toList());
 
         return new RestActionImpl<>(
-                this, route, body, (response, request) -> response.getArray().stream(DataArray::getObject)
+                this,
+                route,
+                body,
+                (response, request) -> response.getArray().stream(DataArray::getObject)
                         .map(RoleConnectionMetadata::fromData)
                         .toList());
     }
@@ -1252,11 +1299,14 @@ public class JDAImpl implements JDA {
     public RestAction<List<SKU>> retrieveSKUList() {
         Route.CompiledRoute route =
                 Route.Applications.GET_SKUS.compile(getSelfUser().getApplicationId());
-        return new RestActionImpl<>(this, route, (response, request) -> Helpers.mapGracefully(
-                        response.getArray().stream(DataArray::getObject),
-                        EntityBuilder::createSKU,
-                        "Failed to parse SKU")
-                .toList());
+        return new RestActionImpl<>(
+                this,
+                route,
+                (response, request) -> Helpers.mapGracefully(
+                                response.getArray().stream(DataArray::getObject),
+                                EntityBuilder::createSKU,
+                                "Failed to parse SKU")
+                        .toList());
     }
 
     @Nonnull

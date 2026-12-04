@@ -18,6 +18,7 @@ package net.dv8tion.jda.internal.entities.channel.concrete;
 
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
+import it.unimi.dsi.fastutil.longs.LongSets;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.Message;
@@ -57,10 +58,9 @@ import javax.annotation.Nullable;
 public class ThreadChannelImpl extends AbstractGuildChannelImpl<ThreadChannelImpl>
         implements ThreadChannel, ThreadChannelMixin<ThreadChannelImpl> {
     private final ChannelType type;
-    private final CacheView.SimpleCacheView<ThreadMember> threadMembers =
-            new CacheView.SimpleCacheView<>(ThreadMember.class, null);
+    private volatile CacheView.SimpleCacheView<ThreadMember> threadMembers;
 
-    private LongSet appliedTags = new LongOpenHashSet(ForumChannel.MAX_POST_TAGS);
+    private LongSet appliedTags = LongSets.EMPTY_SET;
     private AutoArchiveDuration autoArchiveDuration;
     private IThreadContainerUnion parentChannel;
     private boolean locked;
@@ -155,9 +155,12 @@ public class ThreadChannelImpl extends AbstractGuildChannelImpl<ThreadChannelImp
     @Override
     public boolean canTalk(@Nonnull Member member) {
         Checks.notNull(member, "Member");
-        if (type == ChannelType.GUILD_PRIVATE_THREAD && threadMembers.get(member.getIdLong()) == null) {
-            return member.hasPermission(
-                    getParentChannel(), Permission.MANAGE_THREADS, Permission.MESSAGE_SEND_IN_THREADS);
+        if (type == ChannelType.GUILD_PRIVATE_THREAD) {
+            CacheView.SimpleCacheView<ThreadMember> view = this.threadMembers;
+            if (view == null || view.get(member.getIdLong()) == null) {
+                return member.hasPermission(
+                        getParentChannel(), Permission.MANAGE_THREADS, Permission.MESSAGE_SEND_IN_THREADS);
+            }
         }
         return member.hasPermission(getParentChannel(), Permission.VIEW_CHANNEL, Permission.MESSAGE_SEND_IN_THREADS);
     }
@@ -186,6 +189,9 @@ public class ThreadChannelImpl extends AbstractGuildChannelImpl<ThreadChannelImp
     @Nonnull
     @Override
     public List<ForumTag> getAppliedTags() {
+        if (this.appliedTags.isEmpty()) {
+            return List.of();
+        }
         IThreadContainerUnion parent = getParentChannel();
         if (parent.getType() != ChannelType.FORUM) {
             return List.of();
@@ -195,9 +201,40 @@ public class ThreadChannelImpl extends AbstractGuildChannelImpl<ThreadChannelImp
                 .toList();
     }
 
+    public ThreadChannelImpl setAppliedTags(net.dv8tion.jda.api.utils.data.DataArray array) {
+        int len = array.length();
+        if (len == 0) {
+            this.appliedTags = LongSets.EMPTY_SET;
+            return this;
+        }
+        if (len == 1) {
+            this.appliedTags = LongSets.singleton(array.getUnsignedLong(0));
+            return this;
+        }
+        LongSet set = new LongOpenHashSet(len);
+        for (int i = 0; i < len; i++) {
+            set.add(array.getUnsignedLong(i));
+        }
+        this.appliedTags = set;
+        return this;
+    }
+
     public ThreadChannelImpl setAppliedTags(LongStream tags) {
+        java.util.PrimitiveIterator.OfLong it = tags.iterator();
+        if (!it.hasNext()) {
+            this.appliedTags = LongSets.EMPTY_SET;
+            return this;
+        }
+        long first = it.nextLong();
+        if (!it.hasNext()) {
+            this.appliedTags = LongSets.singleton(first);
+            return this;
+        }
         LongSet set = new LongOpenHashSet(ForumChannel.MAX_POST_TAGS);
-        tags.forEach(set::add);
+        set.add(first);
+        while (it.hasNext()) {
+            set.add(it.nextLong());
+        }
         this.appliedTags = set;
         return this;
     }
@@ -223,13 +260,15 @@ public class ThreadChannelImpl extends AbstractGuildChannelImpl<ThreadChannelImp
     @Nonnull
     @Override
     public List<ThreadMember> getThreadMembers() {
-        return threadMembers.asList();
+        CacheView.SimpleCacheView<ThreadMember> view = this.threadMembers;
+        return view == null ? List.of() : view.asList();
     }
 
     @Nullable
     @Override
     public ThreadMember getThreadMemberById(long id) {
-        return threadMembers.get(id);
+        CacheView.SimpleCacheView<ThreadMember> view = this.threadMembers;
+        return view == null ? null : view.get(id);
     }
 
     @Nonnull
@@ -240,8 +279,10 @@ public class ThreadChannelImpl extends AbstractGuildChannelImpl<ThreadChannelImp
             Route.CompiledRoute route = Route.Channels.GET_THREAD_MEMBER
                     .compile(getId(), Long.toUnsignedString(id))
                     .withQueryParams("with_member", "true");
-            return new RestActionImpl<>(jda, route, (resp, req) -> jda.getEntityBuilder()
-                    .createThreadMember(getGuild(), this, resp.getObject()));
+            return new RestActionImpl<>(
+                    jda,
+                    route,
+                    (resp, req) -> jda.getEntityBuilder().createThreadMember(getGuild(), this, resp.getObject()));
         });
     }
 
@@ -377,7 +418,18 @@ public class ThreadChannelImpl extends AbstractGuildChannelImpl<ThreadChannelImp
     }
 
     public CacheView.SimpleCacheView<ThreadMember> getThreadMemberView() {
-        return threadMembers;
+        CacheView.SimpleCacheView<ThreadMember> view = this.threadMembers;
+        if (view != null) {
+            return view;
+        }
+        synchronized (this) {
+            view = this.threadMembers;
+            if (view == null) {
+                view = new CacheView.SimpleCacheView<>(ThreadMember.class, null, 0);
+                this.threadMembers = view;
+            }
+            return view;
+        }
     }
 
     @Override

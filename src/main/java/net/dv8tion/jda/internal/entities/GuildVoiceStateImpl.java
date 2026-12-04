@@ -38,51 +38,58 @@ import java.time.OffsetDateTime;
 import javax.annotation.Nonnull;
 
 public class GuildVoiceStateImpl implements GuildVoiceState {
-    private final JDA api;
+    private static final byte FLAG_SELF_MUTED = 1 << 0;
+    private static final byte FLAG_SELF_DEAFENED = 1 << 1;
+    private static final byte FLAG_GUILD_MUTED = 1 << 2;
+    private static final byte FLAG_GUILD_DEAFENED = 1 << 3;
+    private static final byte FLAG_SUPPRESSED = 1 << 4;
+    private static final byte FLAG_STREAM = 1 << 5;
+    private static final byte FLAG_VIDEO = 1 << 6;
+
     private Guild guild;
     private Member member;
 
     private AudioChannel connectedChannel;
     private String sessionId;
     private long requestToSpeak;
-    private boolean selfMuted = false;
-    private boolean selfDeafened = false;
-    private boolean guildMuted = false;
-    private boolean guildDeafened = false;
-    private boolean suppressed = false;
-    private boolean stream = false;
-    private boolean video = false;
+    private byte stateFlags;
 
     public GuildVoiceStateImpl(Member member) {
-        this.api = member.getJDA();
         this.guild = member.getGuild();
         this.member = member;
     }
 
+    private GuildVoiceStateImpl setFlag(byte mask, boolean value) {
+        if (value) {
+            this.stateFlags |= mask;
+        } else {
+            this.stateFlags &= (byte) ~mask;
+        }
+        return this;
+    }
+
     @Override
     public boolean isSelfMuted() {
-        return selfMuted;
+        return (stateFlags & FLAG_SELF_MUTED) != 0;
     }
 
     public GuildVoiceStateImpl setSelfMuted(boolean selfMuted) {
-        this.selfMuted = selfMuted;
-        return this;
+        return setFlag(FLAG_SELF_MUTED, selfMuted);
     }
 
     @Override
     public boolean isSelfDeafened() {
-        return selfDeafened;
+        return (stateFlags & FLAG_SELF_DEAFENED) != 0;
     }
 
     public GuildVoiceStateImpl setSelfDeafened(boolean selfDeafened) {
-        this.selfDeafened = selfDeafened;
-        return this;
+        return setFlag(FLAG_SELF_DEAFENED, selfDeafened);
     }
 
     @Nonnull
     @Override
     public JDA getJDA() {
-        return api;
+        return guild.getJDA();
     }
 
     @Override
@@ -123,7 +130,7 @@ public class GuildVoiceStateImpl implements GuildVoiceState {
 
     private RestAction<Void> update(boolean suppress) {
         if (!(connectedChannel instanceof StageChannel) || suppress == isSuppressed()) {
-            return new CompletedRestAction<>(api, null);
+            return new CompletedRestAction<>(getJDA(), null);
         }
 
         Member selfMember = getGuild().getSelfMember();
@@ -142,7 +149,7 @@ public class GuildVoiceStateImpl implements GuildVoiceState {
     @Override
     public RestAction<Void> inviteSpeaker() {
         if (!(connectedChannel instanceof StageChannel)) {
-            return new CompletedRestAction<>(api, null);
+            return new CompletedRestAction<>(getJDA(), null);
         }
         if (!getGuild().getSelfMember().hasPermission(connectedChannel, Permission.VOICE_MUTE_OTHERS)) {
             throw new InsufficientPermissionException(connectedChannel, Permission.VOICE_MUTE_OTHERS);
@@ -158,57 +165,53 @@ public class GuildVoiceStateImpl implements GuildVoiceState {
 
     @Override
     public boolean isMuted() {
-        return isSelfMuted() || isGuildMuted();
+        return (stateFlags & (FLAG_SELF_MUTED | FLAG_GUILD_MUTED)) != 0;
     }
 
     @Override
     public boolean isDeafened() {
-        return isSelfDeafened() || isGuildDeafened();
+        return (stateFlags & (FLAG_SELF_DEAFENED | FLAG_GUILD_DEAFENED)) != 0;
     }
 
     @Override
     public boolean isGuildMuted() {
-        return guildMuted;
+        return (stateFlags & FLAG_GUILD_MUTED) != 0;
     }
 
     public GuildVoiceStateImpl setGuildMuted(boolean guildMuted) {
-        this.guildMuted = guildMuted;
-        return this;
+        return setFlag(FLAG_GUILD_MUTED, guildMuted);
     }
 
     @Override
     public boolean isGuildDeafened() {
-        return guildDeafened;
+        return (stateFlags & FLAG_GUILD_DEAFENED) != 0;
     }
 
     public GuildVoiceStateImpl setGuildDeafened(boolean guildDeafened) {
-        this.guildDeafened = guildDeafened;
-        return this;
+        return setFlag(FLAG_GUILD_DEAFENED, guildDeafened);
     }
 
     @Override
     public boolean isSuppressed() {
-        return suppressed;
+        return (stateFlags & FLAG_SUPPRESSED) != 0;
     }
 
     public GuildVoiceStateImpl setSuppressed(boolean suppressed) {
-        this.suppressed = suppressed;
-        return this;
+        return setFlag(FLAG_SUPPRESSED, suppressed);
     }
 
     @Override
     public boolean isStream() {
-        return stream;
+        return (stateFlags & FLAG_STREAM) != 0;
     }
 
     public GuildVoiceStateImpl setStream(boolean stream) {
-        this.stream = stream;
-        return this;
+        return setFlag(FLAG_STREAM, stream);
     }
 
     @Override
     public boolean isSendingVideo() {
-        return video;
+        return (stateFlags & FLAG_VIDEO) != 0;
     }
 
     // -- Setters --
@@ -221,7 +224,7 @@ public class GuildVoiceStateImpl implements GuildVoiceState {
     @Nonnull
     @Override
     public Guild getGuild() {
-        Guild realGuild = api.getGuildById(guild.getIdLong());
+        Guild realGuild = guild.getJDA().getGuildById(guild.getIdLong());
         if (realGuild != null) {
             guild = realGuild;
         }
@@ -283,7 +286,6 @@ public class GuildVoiceStateImpl implements GuildVoiceState {
     }
 
     public GuildVoiceStateImpl setVideo(boolean video) {
-        this.video = video;
-        return this;
+        return setFlag(FLAG_VIDEO, video);
     }
 }

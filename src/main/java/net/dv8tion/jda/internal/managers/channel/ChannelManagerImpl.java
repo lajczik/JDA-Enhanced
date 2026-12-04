@@ -835,7 +835,7 @@ public class ChannelManagerImpl<T extends GuildChannel, M extends ChannelManager
         Long2ObjectMap<PermOverrideData> data = new Long2ObjectOpenHashMap<>(this.overridesAdd);
 
         IPermissionContainerMixin<?> impl = (IPermissionContainerMixin<?>) getChannel();
-        impl.getPermissionOverrideMap().forEach((id, override) -> {
+        impl.getPermissionOverrideMapReadOnly().forEach((id, override) -> {
             // removed by not adding them here, this data set overrides the existing one
             // we can use remove because it will be reset afterwards either way
             if (!overridesRem.remove(id) && !data.containsKey(id)) {

@@ -44,21 +44,31 @@ public class MessageMentionsImpl extends AbstractMentions {
             DataArray userMentions,
             DataArray roleMentions) {
         super(content, jda, guild, mentionsEveryone);
-        this.userMentionMap = new Long2ObjectOpenHashMap<>(userMentions.length());
-        this.roleMentionMap = new LongOpenHashSet(
-                roleMentions.stream(DataArray::getUnsignedLong).toList());
+        int userLen = userMentions.length();
+        this.userMentionMap = userLen == 0 ? Long2ObjectMaps.emptyMap() : new Long2ObjectOpenHashMap<>(userLen);
+        int roleLen = roleMentions.length();
+        if (roleLen == 0) {
+            this.roleMentionMap = LongSets.emptySet();
+        } else {
+            LongOpenHashSet roles = new LongOpenHashSet(roleLen);
+            for (int i = 0; i < roleLen; i++) {
+                roles.add(roleMentions.getUnsignedLong(i));
+            }
+            this.roleMentionMap = roles;
+        }
 
-        userMentions.stream(DataArray::getObject).forEach(obj -> {
+        for (int i = 0; i < userLen; i++) {
+            DataObject obj = userMentions.getObject(i);
             if (obj.isNull("member")) {
                 this.userMentionMap.put(obj.getUnsignedLong("id"), obj.put("is_member", false));
-                return;
+                continue;
             }
 
             DataObject member = obj.getObject("member");
             obj.remove("member");
             member.put("user", obj).put("is_member", true);
             this.userMentionMap.put(obj.getUnsignedLong("id"), member);
-        });
+        }
 
         // Eager parsing member mentions for caching purposes
         getMembers();
@@ -72,6 +82,9 @@ public class MessageMentionsImpl extends AbstractMentions {
         }
         if (mentionedMembers != null) {
             return mentionedMembers;
+        }
+        if (userMentionMap.isEmpty()) {
+            return mentionedMembers = List.of();
         }
 
         // Parse members from mentions array in order of appearance
@@ -97,7 +110,9 @@ public class MessageMentionsImpl extends AbstractMentions {
         }
 
         // Update member cache
-        members.stream().map(MemberImpl.class::cast).forEach(entityBuilder::updateMemberCache);
+        for (int i = 0; i < members.size(); i++) {
+            entityBuilder.updateMemberCache((MemberImpl) members.get(i));
+        }
 
         return mentionedMembers = List.copyOf(members);
     }
@@ -107,6 +122,9 @@ public class MessageMentionsImpl extends AbstractMentions {
     public synchronized List<User> getUsers() {
         if (mentionedUsers != null) {
             return mentionedUsers;
+        }
+        if (userMentionMap.isEmpty()) {
+            return mentionedUsers = List.of();
         }
 
         // Parse members from mentions array in order of appearance
@@ -134,6 +152,19 @@ public class MessageMentionsImpl extends AbstractMentions {
         }
 
         return mentionedUsers = List.copyOf(users);
+    }
+
+    @Nonnull
+    @Override
+    public synchronized List<Role> getRoles() {
+        if (guild == null || roleMentionMap.isEmpty()) {
+            return mentionedRoles = List.of();
+        }
+        if (mentionedRoles != null) {
+            return mentionedRoles;
+        }
+        return mentionedRoles =
+                processMentions(Message.MentionType.ROLE, true, this::matchRole, Collectors.toUnmodifiableList());
     }
 
     @Override

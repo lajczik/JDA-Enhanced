@@ -41,6 +41,8 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 public abstract class AbstractMentions implements Mentions {
+    private static final Message.MentionType[] ALL_MENTION_TYPES = Message.MentionType.values();
+
     protected final String content;
     protected final JDAImpl jda;
 
@@ -228,7 +230,7 @@ public abstract class AbstractMentions implements Mentions {
     @SuppressWarnings("ConstantConditions")
     public List<IMentionable> getMentions(@Nonnull Message.MentionType... types) {
         if (types == null || types.length == 0) {
-            return getMentions(Message.MentionType.values());
+            return getMentions(ALL_MENTION_TYPES);
         }
         List<IMentionable> mentions = new ArrayList<>();
         // Conversion to set to prevent duplication of types
@@ -275,7 +277,7 @@ public abstract class AbstractMentions implements Mentions {
     public boolean isMentioned(@Nonnull IMentionable mentionable, @Nonnull Message.MentionType... types) {
         Checks.notNull(types, "Mention Types");
         if (types.length == 0) {
-            return isMentioned(mentionable, Message.MentionType.values());
+            return isMentioned(mentionable, ALL_MENTION_TYPES);
         }
         for (Message.MentionType type : types) {
             switch (type) {
@@ -326,6 +328,9 @@ public abstract class AbstractMentions implements Mentions {
             Function<Matcher, ? extends T> mapping,
             Collector<? super T, A, C> collector) {
         A accumulator = collector.supplier().get();
+        if (content.isEmpty() || content.indexOf('<') < 0) {
+            return collector.finisher().apply(accumulator);
+        }
         Matcher matcher = type.getPattern().matcher(content);
         Set<T> unique = distinct ? new HashSet<>() : null;
         while (matcher.find()) {

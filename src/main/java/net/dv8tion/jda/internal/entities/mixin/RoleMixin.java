@@ -20,11 +20,10 @@ import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Role;
 import net.dv8tion.jda.api.entities.RoleIcon;
 import net.dv8tion.jda.api.requests.restaction.RoleAction;
+import net.dv8tion.jda.api.utils.TimeUtil;
 import net.dv8tion.jda.api.utils.data.DataObject;
 import net.dv8tion.jda.internal.entities.detached.mixin.IDetachableEntityMixin;
 import net.dv8tion.jda.internal.utils.Checks;
-
-import java.time.OffsetDateTime;
 
 import javax.annotation.Nonnull;
 
@@ -58,14 +57,12 @@ public interface RoleMixin<T extends RoleMixin<T>> extends Role, IDetachableEnti
             return this.getPositionRaw() - r.getPositionRaw();
         }
 
-        OffsetDateTime thisTime = this.getTimeCreated();
-        OffsetDateTime rTime = r.getTimeCreated();
-
-        // We compare the provided role's time to this's time
+        // We compare the provided role's snowflake timestamp to this's timestamp
         // instead of the reverse as one would expect due to how discord deals with hierarchy.
         // The more recent a role was created,
         // the lower its hierarchy ranking when it shares the same position as another role.
-        return rTime.compareTo(thisTime);
+        return Long.compare(
+                r.getIdLong() >>> TimeUtil.TIMESTAMP_OFFSET, this.getIdLong() >>> TimeUtil.TIMESTAMP_OFFSET);
     }
 
     T setName(String name);

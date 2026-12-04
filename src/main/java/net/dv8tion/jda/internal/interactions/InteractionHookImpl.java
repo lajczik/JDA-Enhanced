@@ -56,7 +56,7 @@ public class InteractionHookImpl extends AbstractWebhookClient<Message> implemen
     private Exception exception;
     private boolean isReady;
     private boolean ephemeral;
-    private InteractionCallbackResponseImpl callbackResponse;
+    private volatile InteractionCallbackResponseImpl callbackResponse;
 
     public InteractionHookImpl(@Nonnull DeferrableInteractionImpl interaction, @Nonnull JDA api) {
         super(api.getSelfUser().getApplicationIdLong(), interaction.getToken(), api);
@@ -89,6 +89,7 @@ public class InteractionHookImpl extends AbstractWebhookClient<Message> implemen
             }
             isReady = true;
             readyCallbacks.forEach(TriggerRestAction::run);
+            readyCallbacks.clear();
         });
     }
 
@@ -106,6 +107,7 @@ public class InteractionHookImpl extends AbstractWebhookClient<Message> implemen
                     }
                     readyCallbacks.forEach(callback -> callback.fail(exception));
                 }
+                readyCallbacks.clear();
             }
         });
     }

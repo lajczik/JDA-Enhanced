@@ -39,18 +39,18 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 public class UserImpl extends UserSnowflakeImpl implements User {
+    private static final int BOT_BIT = 1 << 31;
+    private static final int SYSTEM_BIT = 1 << 30;
+    private static final int PUBLIC_FLAGS_MASK = ~(BOT_BIT | SYSTEM_BIT);
+
     protected final JDAImpl api;
 
     protected short discriminator;
     protected String name;
     protected String globalName;
     protected String avatarId;
-    protected Profile profile;
-    protected long privateChannelId = 0L;
-    protected boolean bot;
-    protected boolean system;
     protected int flags;
-    protected PrimaryGuild primaryGuild;
+    protected volatile Object extra;
 
     public UserImpl(long id, JDAImpl api) {
         super(id);
@@ -65,6 +65,9 @@ public class UserImpl extends UserSnowflakeImpl implements User {
 
     public UserImpl setName(String name) {
         this.name = name;
+        if (name != null && name.equals(this.globalName)) {
+            this.globalName = name;
+        }
         return this;
     }
 
@@ -75,14 +78,30 @@ public class UserImpl extends UserSnowflakeImpl implements User {
     }
 
     public UserImpl setGlobalName(String globalName) {
-        this.globalName = globalName;
+        if (globalName != null && globalName.equals(this.name)) {
+            this.globalName = this.name;
+        } else {
+            this.globalName = globalName;
+        }
         return this;
     }
 
     @Nonnull
     @Override
     public String getDiscriminator() {
-        return discriminator == 0 ? "0000" : Helpers.format("%04d", discriminator);
+        short d = discriminator;
+        if (d == 0) {
+            return "0000";
+        }
+        if (d > 0 && d <= 9999) {
+            return new String(new char[] {
+                (char) ('0' + (d / 1000) % 10),
+                (char) ('0' + (d / 100) % 10),
+                (char) ('0' + (d / 10) % 10),
+                (char) ('0' + (d % 10))
+            });
+        }
+        return Helpers.format("%04d", d);
     }
 
     public UserImpl setDiscriminator(short discriminator) {
@@ -118,12 +137,34 @@ public class UserImpl extends UserSnowflakeImpl implements User {
     }
 
     public Profile getProfile() {
-        return profile;
+        Object e = this.extra;
+        return e instanceof UserExtras ue ? ue.profile : null;
     }
 
-    public UserImpl setProfile(Profile profile) {
-        this.profile = profile;
+    public synchronized UserImpl setProfile(Profile profile) {
+        PrimaryGuild pg = getPrimaryGuild();
+        long pcId = getPrivateChannelIdRaw();
+        if (profile == null && pcId == 0L) {
+            this.extra = pg;
+        } else {
+            this.extra = new UserExtras(pg, profile, pcId);
+        }
         return this;
+    }
+
+    private long getPrivateChannelIdRaw() {
+        Object e = this.extra;
+        return e instanceof UserExtras ue ? ue.privateChannelId : 0L;
+    }
+
+    private synchronized void setPrivateChannelIdRaw(long privateChannelId) {
+        PrimaryGuild pg = getPrimaryGuild();
+        Profile p = getProfile();
+        if (p == null && privateChannelId == 0L) {
+            this.extra = pg;
+        } else {
+            this.extra = new UserExtras(pg, p, privateChannelId);
+        }
     }
 
     @Nonnull
@@ -141,7 +182,7 @@ public class UserImpl extends UserSnowflakeImpl implements User {
 
     @Override
     public boolean hasPrivateChannel() {
-        return privateChannelId != 0;
+        return getPrivateChannelIdRaw() != 0L;
     }
 
     @Nonnull
@@ -149,26 +190,27 @@ public class UserImpl extends UserSnowflakeImpl implements User {
     public CacheRestAction<PrivateChannel> openPrivateChannel() {
         return new DeferredRestAction<>(getJDA(), PrivateChannel.class, this::getPrivateChannel, () -> {
             Route.CompiledRoute route = Route.Self.CREATE_PRIVATE_CHANNEL.compile();
-            DataObject body = DataObject.empty().put("recipient_id", getId());
+            DataObject body = DataObject.empty(4).put("recipient_id", getId());
             return new RestActionImpl<>(getJDA(), route, body, (response, request) -> {
                 PrivateChannel priv = api.getEntityBuilder().createPrivateChannel(response.getObject(), this);
-                UserImpl.this.privateChannelId = priv.getIdLong();
+                UserImpl.this.setPrivateChannelIdRaw(priv.getIdLong());
                 return priv;
             });
         });
     }
 
     public PrivateChannel getPrivateChannel() {
-        if (!hasPrivateChannel()) {
+        long pcId = getPrivateChannelIdRaw();
+        if (pcId == 0L) {
             return null;
         }
-        PrivateChannel channel = getJDA().getPrivateChannelById(privateChannelId);
-        return channel != null ? channel : new PrivateChannelImpl(getJDA(), privateChannelId, this);
+        PrivateChannel channel = getJDA().getPrivateChannelById(pcId);
+        return channel != null ? channel : new PrivateChannelImpl(getJDA(), pcId, this);
     }
 
     public UserImpl setPrivateChannel(PrivateChannel privateChannel) {
         if (privateChannel != null) {
-            this.privateChannelId = privateChannel.getIdLong();
+            setPrivateChannelIdRaw(privateChannel.getIdLong());
         }
         return this;
     }
@@ -181,23 +223,31 @@ public class UserImpl extends UserSnowflakeImpl implements User {
 
     @Override
     public boolean isBot() {
-        return bot;
+        return (this.flags & BOT_BIT) != 0;
     }
 
     // -- Setters --
 
     public UserImpl setBot(boolean bot) {
-        this.bot = bot;
+        if (bot) {
+            this.flags |= BOT_BIT;
+        } else {
+            this.flags &= ~BOT_BIT;
+        }
         return this;
     }
 
     @Override
     public boolean isSystem() {
-        return system;
+        return (this.flags & SYSTEM_BIT) != 0;
     }
 
     public UserImpl setSystem(boolean system) {
-        this.system = system;
+        if (system) {
+            this.flags |= SYSTEM_BIT;
+        } else {
+            this.flags &= ~SYSTEM_BIT;
+        }
         return this;
     }
 
@@ -210,28 +260,56 @@ public class UserImpl extends UserSnowflakeImpl implements User {
     @Nonnull
     @Override
     public EnumSet<UserFlag> getFlags() {
-        return UserFlag.getFlags(flags);
+        return UserFlag.getFlags(getFlagsRaw());
     }
 
     public UserImpl setFlags(int flags) {
-        this.flags = flags;
+        this.flags = (this.flags & ~PUBLIC_FLAGS_MASK) | (flags & PUBLIC_FLAGS_MASK);
         return this;
     }
 
     @Override
     public int getFlagsRaw() {
-        return flags;
+        return this.flags & PUBLIC_FLAGS_MASK;
     }
 
     @Nullable
     @Override
     public PrimaryGuild getPrimaryGuild() {
-        return primaryGuild;
+        Object e = this.extra;
+        if (e instanceof PrimaryGuild pg) {
+            return pg;
+        }
+        if (e instanceof UserExtras ue) {
+            return ue.primaryGuild;
+        }
+        return null;
     }
 
-    public UserImpl setPrimaryGuild(PrimaryGuild primaryGuild) {
-        this.primaryGuild = primaryGuild;
+    public synchronized UserImpl setPrimaryGuild(PrimaryGuild primaryGuild) {
+        Object e = this.extra;
+        if (e instanceof UserExtras ue) {
+            if (ue.profile == null && ue.privateChannelId == 0L) {
+                this.extra = primaryGuild;
+            } else {
+                this.extra = new UserExtras(primaryGuild, ue.profile, ue.privateChannelId);
+            }
+        } else {
+            this.extra = primaryGuild;
+        }
         return this;
+    }
+
+    private static final class UserExtras {
+        final PrimaryGuild primaryGuild;
+        final Profile profile;
+        final long privateChannelId;
+
+        UserExtras(PrimaryGuild primaryGuild, Profile profile, long privateChannelId) {
+            this.primaryGuild = primaryGuild;
+            this.profile = profile;
+            this.privateChannelId = privateChannelId;
+        }
     }
 
     @Override

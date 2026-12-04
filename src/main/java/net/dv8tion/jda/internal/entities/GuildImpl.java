@@ -93,6 +93,7 @@ import java.time.temporal.TemporalAccessor;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -103,25 +104,31 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 public class GuildImpl implements Guild {
+    private static final AtomicIntegerFieldUpdater<GuildImpl> ROLE_POS_VERSION_UPDATER =
+            AtomicIntegerFieldUpdater.newUpdater(GuildImpl.class, "rolePositionVersion");
+
     private final long id;
     private final JDAImpl api;
-
+    private final Object roleArrayCacheLock = new Object();
     private final SortedSnowflakeCacheViewImpl<ScheduledEvent> scheduledEventCache = new SortedSnowflakeCacheViewImpl<>(
-            ScheduledEvent.class, ScheduledEvent::getName, Comparator.naturalOrder());
+            ScheduledEvent.class, ScheduledEvent::getName, Comparator.naturalOrder(), 0);
+    private final SortedSnowflakeCacheViewImpl<Role> roleCache =
+            new SortedSnowflakeCacheViewImpl<>(Role.class, Role::getName, Comparator.reverseOrder(), 4);
+    private final SnowflakeCacheViewImpl<RichCustomEmoji> emojicache =
+            new SnowflakeCacheViewImpl<>(RichCustomEmoji.class, RichCustomEmoji::getName, 0);
     private final SortedChannelCacheViewImpl<GuildChannel> channelCache =
             new SortedChannelCacheViewImpl<>(GuildChannel.class);
-    private final SortedSnowflakeCacheViewImpl<Role> roleCache =
-            new SortedSnowflakeCacheViewImpl<>(Role.class, Role::getName, Comparator.reverseOrder());
-    private final SnowflakeCacheViewImpl<RichCustomEmoji> emojicache =
-            new SnowflakeCacheViewImpl<>(RichCustomEmoji.class, RichCustomEmoji::getName);
     private final SnowflakeCacheViewImpl<GuildSticker> stickerCache =
-            new SnowflakeCacheViewImpl<>(GuildSticker.class, GuildSticker::getName);
+            new SnowflakeCacheViewImpl<>(GuildSticker.class, GuildSticker::getName, 0);
     private final SnowflakeCacheViewImpl<SoundboardSound> soundboardCache =
-            new SnowflakeCacheViewImpl<>(SoundboardSound.class, SoundboardSound::getName);
+            new SnowflakeCacheViewImpl<>(SoundboardSound.class, SoundboardSound::getName, 0);
+    private final boolean cacheVoiceStates;
+    private final SnowflakeCacheViewImpl<GuildVoiceStateImpl> voiceStateCache = new SnowflakeCacheViewImpl<>(
+            GuildVoiceStateImpl.class, state -> state.getMember().getEffectiveName(), 0);
     private final MemberCacheViewImpl memberCache = new MemberCacheViewImpl();
     private final CacheView.SimpleCacheView<MemberPresenceImpl> memberPresences;
-    private final SnowflakeCacheViewImpl<GuildVoiceStateImpl> voiceStateCache = new SnowflakeCacheViewImpl<>(
-            GuildVoiceStateImpl.class, state -> state.getMember().getEffectiveName());
+    private volatile int rolePositionVersion;
+    private volatile Role[][] roleArrayCache;
 
     private CompletableFuture<Void> pendingRequestToSpeak;
 
@@ -158,16 +165,43 @@ public class GuildImpl implements Guild {
     public GuildImpl(JDAImpl api, long id) {
         this.id = id;
         this.api = api;
-        if (api.getCacheFlags().stream().anyMatch(CacheFlag::isPresence)) {
-            memberPresences = new CacheView.SimpleCacheView<>(MemberPresenceImpl.class, null);
+        if (hasPresenceFlags(api)) {
+            memberPresences = new CacheView.SimpleCacheView<>(MemberPresenceImpl.class, null, 0);
         } else {
             memberPresences = null;
         }
+        this.cacheVoiceStates =
+                api.isCacheFlagSet(CacheFlag.VOICE_STATE) || api.getCacheFlags().contains(CacheFlag.VOICE_STATE);
+    }
+
+    private static boolean hasPresenceFlags(JDAImpl api) {
+        if (api.hasPresenceCache()) {
+            return true;
+        }
+        for (CacheFlag flag : api.getCacheFlags()) {
+            if (flag.isPresence()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
     public boolean isDetached() {
         return detached;
+    }
+
+    @SuppressWarnings("ReferenceEquality")
+    private static boolean sameRoleArray(@Nullable Role[] a, @Nonnull Role[] b) {
+        if (a == null || a.length != b.length) {
+            return false;
+        }
+        for (int i = 0; i < a.length; i++) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public void resetForReload() {
@@ -181,6 +215,8 @@ public class GuildImpl implements Guild {
         this.channelCache.clear();
         this.memberCache.clear();
         this.roleCache.clear();
+        invalidateRoleArrayCache();
+        bumpRolePositionVersion();
         this.emojicache.clear();
         this.stickerCache.clear();
         this.soundboardCache.clear();
@@ -218,39 +254,6 @@ public class GuildImpl implements Guild {
         this.boostProgressBarEnabled = false;
         this.features = Set.of();
         this.detached = false;
-    }
-
-    public void detach() {
-        if (detached) {
-            return;
-        }
-        this.detached = true;
-
-        // Uncache channels from global cache
-        ChannelCacheViewImpl<Channel> channelsView = getJDA().getChannelsView();
-        try (UnlockHook hook = channelsView.writeLock()) {
-            this.channelCache.forEachUnordered(channel -> channelsView.remove(channel.getType(), channel.getIdLong()));
-        }
-
-        // Clear internal caches to release large memory footprint
-        this.channelCache.clear();
-        this.memberCache.clear();
-        this.roleCache.clear();
-        this.emojicache.clear();
-        this.stickerCache.clear();
-        this.soundboardCache.clear();
-        this.voiceStateCache.clear();
-        this.scheduledEventCache.clear();
-        if (this.memberPresences != null) {
-            this.memberPresences.clear();
-        }
-        this.owner = null;
-        this.afkChannel = null;
-        this.systemChannel = null;
-        this.rulesChannel = null;
-        this.communityUpdatesChannel = null;
-        this.safetyAlertsChannel = null;
-        this.publicRole = null;
     }
 
     public void invalidate() {
@@ -323,17 +326,39 @@ public class GuildImpl implements Guild {
         }
     }
 
-    @Nonnull
-    @Override
-    public RestAction<List<Command>> retrieveCommands(boolean withLocalizations) {
-        Route.CompiledRoute route = Route.Interactions.GET_GUILD_COMMANDS
-                .compile(getJDA().getSelfUser().getApplicationId(), getId())
-                .withQueryParams("with_localizations", String.valueOf(withLocalizations));
+    public void detach() {
+        if (detached) {
+            return;
+        }
+        this.detached = true;
 
-        return new RestActionImpl<>(
-                getJDA(), route, (response, request) -> response.getArray().stream(DataArray::getObject)
-                        .map(json -> (Command) new CommandImpl(getJDA(), this, json))
-                        .toList());
+        // Uncache channels from global cache
+        ChannelCacheViewImpl<Channel> channelsView = getJDA().getChannelsView();
+        try (UnlockHook hook = channelsView.writeLock()) {
+            this.channelCache.forEachUnordered(channel -> channelsView.remove(channel.getType(), channel.getIdLong()));
+        }
+
+        // Clear internal caches to release large memory footprint
+        this.channelCache.clear();
+        this.memberCache.clear();
+        this.roleCache.clear();
+        invalidateRoleArrayCache();
+        bumpRolePositionVersion();
+        this.emojicache.clear();
+        this.stickerCache.clear();
+        this.soundboardCache.clear();
+        this.voiceStateCache.clear();
+        this.scheduledEventCache.clear();
+        if (this.memberPresences != null) {
+            this.memberPresences.clear();
+        }
+        this.owner = null;
+        this.afkChannel = null;
+        this.systemChannel = null;
+        this.rulesChannel = null;
+        this.communityUpdatesChannel = null;
+        this.safetyAlertsChannel = null;
+        this.publicRole = null;
     }
 
     @Nonnull
@@ -514,13 +539,19 @@ public class GuildImpl implements Guild {
                 && (long) getMemberCount() <= getMemberCache().size();
     }
 
+    @Nonnull
     @Override
-    public void pruneMemberCache() {
-        try (UnlockHook h = memberCache.writeLock()) {
-            EntityBuilder builder = getJDA().getEntityBuilder();
-            Set<Member> members = memberCache.asSet();
-            members.forEach(m -> builder.updateMemberCache((MemberImpl) m));
-        }
+    public RestAction<List<Command>> retrieveCommands(boolean withLocalizations) {
+        Route.CompiledRoute route = Route.Interactions.GET_GUILD_COMMANDS
+                .compile(getJDA().getSelfUser().getApplicationId(), getId())
+                .withQueryParams("with_localizations", String.valueOf(withLocalizations));
+
+        return new RestActionImpl<>(
+                getJDA(),
+                route,
+                (response, request) -> response.getArray().stream(DataArray::getObject)
+                        .map(json -> (Command) new CommandImpl(getJDA(), this, json))
+                        .toList());
     }
 
     @Override
@@ -573,9 +604,16 @@ public class GuildImpl implements Guild {
         return features;
     }
 
-    public GuildImpl setFeatures(Set<String> features) {
-        this.features = Collections.unmodifiableSet(features);
-        return this;
+    @Override
+    public void pruneMemberCache() {
+        Member[] members;
+        try (UnlockHook h = memberCache.writeLock()) {
+            members = memberCache.getMap().values().toArray(new Member[0]);
+        }
+        EntityBuilder builder = getJDA().getEntityBuilder();
+        for (Member m : members) {
+            builder.updateMemberCache((MemberImpl) m);
+        }
     }
 
     @Override
@@ -666,13 +704,9 @@ public class GuildImpl implements Guild {
         return this;
     }
 
-    @Nonnull
-    @Override
-    @SuppressWarnings("ConstantConditions") // can't be null here
-    public List<Member> getBoosters() {
-        return memberCache.applyStream((members) -> members.filter(m -> m.getTimeBoosted() != null)
-                .sorted(Comparator.comparing(Member::getTimeBoosted))
-                .toList());
+    public GuildImpl setFeatures(Set<String> features) {
+        this.features = features.isEmpty() ? Set.of() : Collections.unmodifiableSet(features);
+        return this;
     }
 
     @Override
@@ -744,28 +778,43 @@ public class GuildImpl implements Guild {
 
     @Nonnull
     @Override
+    public List<Member> getBoosters() {
+        List<Member> boosters = new ArrayList<>();
+        memberCache.forEach(m -> {
+            if (m.isBoosting()) {
+                boosters.add(m);
+            }
+        });
+        if (boosters.isEmpty()) {
+            return List.of();
+        }
+        if (boosters.size() > 1) {
+            boosters.sort((a, b) -> {
+                if (a instanceof MemberImpl ma && b instanceof MemberImpl mb) {
+                    return Long.compare(ma.getBoostDateRaw(), mb.getBoostDateRaw());
+                }
+                return Objects.requireNonNull(a.getTimeBoosted()).compareTo(Objects.requireNonNull(b.getTimeBoosted()));
+            });
+        }
+        return Collections.unmodifiableList(boosters);
+    }
+
+    @Nonnull
+    @Override
     public RestAction<List<ScheduledEvent>> retrieveScheduledEvents(boolean includeUserCount) {
         Route.CompiledRoute route = Route.Guilds.GET_SCHEDULED_EVENTS
                 .compile(getId())
                 .withQueryParams("with_user_count", String.valueOf(includeUserCount));
 
         EntityBuilder entityBuilder = getJDA().getEntityBuilder();
-        return new RestActionImpl<>(getJDA(), route, (response, request) -> Helpers.mapGracefully(
-                        response.getArray().stream(DataArray::getObject),
-                        data -> entityBuilder.createScheduledEvent(this, data),
-                        "Failed to parse scheduled event")
-                .toList());
-    }
-
-    @Nonnull
-    @Override
-    public CacheRestAction<ScheduledEvent> retrieveScheduledEventById(@Nonnull String id) {
-        Checks.isSnowflake(id);
-        return new DeferredRestAction<>(getJDA(), ScheduledEvent.class, () -> getScheduledEventById(id), () -> {
-            Route.CompiledRoute route = Route.Guilds.GET_SCHEDULED_EVENT.compile(getId(), id);
-            return new RestActionImpl<>(getJDA(), route, (response, request) -> api.getEntityBuilder()
-                    .createScheduledEvent(this, response.getObject()));
-        });
+        return new RestActionImpl<>(
+                getJDA(),
+                route,
+                (response, request) -> Helpers.mapGracefully(
+                                response.getArray().stream(DataArray::getObject),
+                                data -> entityBuilder.createScheduledEvent(this, data),
+                                "Failed to parse scheduled event")
+                        .toList());
     }
 
     @Nonnull
@@ -1251,14 +1300,17 @@ public class GuildImpl implements Guild {
         return this;
     }
 
-    @Nullable
+    @Nonnull
     @Override
-    public DefaultGuildChannelUnion getDefaultChannel() {
-        Role role = getPublicRole();
-        return (DefaultGuildChannelUnion) Stream.concat(getTextChannelCache().stream(), getNewsChannelCache().stream())
-                .filter(c -> role.hasPermission(c, Permission.VIEW_CHANNEL))
-                .min(Comparator.naturalOrder())
-                .orElse(null);
+    public CacheRestAction<ScheduledEvent> retrieveScheduledEventById(@Nonnull String id) {
+        Checks.isSnowflake(id);
+        return new DeferredRestAction<>(getJDA(), ScheduledEvent.class, () -> getScheduledEventById(id), () -> {
+            Route.CompiledRoute route = Route.Guilds.GET_SCHEDULED_EVENT.compile(getId(), id);
+            return new RestActionImpl<>(
+                    getJDA(),
+                    route,
+                    (response, request) -> api.getEntityBuilder().createScheduledEvent(this, response.getObject()));
+        });
     }
 
     @Nonnull
@@ -1649,55 +1701,22 @@ public class GuildImpl implements Guild {
         });
     }
 
-    @Nonnull
+    @Nullable
     @Override
-    public RestAction<Void> moveVoiceMember(@Nonnull UserSnowflake user, @Nullable AudioChannel audioChannel) {
-        Checks.notNull(user, "User");
-        Member member = user instanceof Member ? (Member) user : getMember(user);
-        if (member != null) {
-            checkGuild(member.getGuild(), "Member");
-        }
-        if (audioChannel != null) {
-            checkGuild(audioChannel.getGuild(), "AudioChannel");
-        }
-
-        if (!getJDA().isCacheFlagSet(CacheFlag.VOICE_STATE)) {
-            throw new IllegalStateException("Cannot move a Member with disabled CacheFlag.VOICE_STATE");
-        }
-        GuildVoiceState vState = voiceStateCache.getElementById(user.getIdLong());
-        if (vState == null) {
-            throw new IllegalStateException("You cannot move a Member who isn't in an AudioChannel!");
-        }
-        // A cached voice state means that the member is connected to a channel,
-        // but we'll check just in case
-        AudioChannel channel = vState.getChannel();
-        if (channel == null) {
-            throw new IllegalStateException("You cannot move a Member who isn't in an AudioChannel!");
-        }
-
-        Member selfMember = getSelfMember();
-        if (!selfMember.hasPermission(channel, Permission.VOICE_MOVE_OTHERS)) {
-            throw new InsufficientPermissionException(
-                    channel,
-                    Permission.VOICE_MOVE_OTHERS,
-                    "This account does not have Permission to MOVE_OTHERS out of the channel that the Member is currently in.");
-        }
-
-        if (member != null) {
-            if (audioChannel != null
-                    && !selfMember.hasPermission(audioChannel, Permission.VOICE_CONNECT)
-                    && !member.hasPermission(audioChannel, Permission.VOICE_CONNECT)) {
-                throw new InsufficientPermissionException(
-                        audioChannel,
-                        Permission.VOICE_CONNECT,
-                        "Neither this account nor the Member that is attempting to be moved have the VOICE_CONNECT permission "
-                                + "for the destination AudioChannel, so the move cannot be done.");
+    public DefaultGuildChannelUnion getDefaultChannel() {
+        Role role = getPublicRole();
+        DefaultGuildChannelUnion[] best = new DefaultGuildChannelUnion[1];
+        getTextChannelCache().forEachUnordered(c -> {
+            if ((best[0] == null || c.compareTo(best[0]) < 0) && role.hasPermission(c, Permission.VIEW_CHANNEL)) {
+                best[0] = (DefaultGuildChannelUnion) c;
             }
-        }
-
-        DataObject body = DataObject.empty().put("channel_id", audioChannel == null ? null : audioChannel.getId());
-        Route.CompiledRoute route = Route.Guilds.MODIFY_MEMBER.compile(getId(), user.getId());
-        return new RestActionImpl<>(getJDA(), route, body);
+        });
+        getNewsChannelCache().forEachUnordered(c -> {
+            if ((best[0] == null || c.compareTo(best[0]) < 0) && role.hasPermission(c, Permission.VIEW_CHANNEL)) {
+                best[0] = (DefaultGuildChannelUnion) c;
+            }
+        });
+        return best[0];
     }
 
     @Nonnull
@@ -1738,27 +1757,53 @@ public class GuildImpl implements Guild {
 
     @Nonnull
     @Override
-    public AuditableRestAction<Integer> prune(int days, boolean wait, @Nonnull Role... roles) {
-        checkPrunePermissions();
-
-        Checks.check(days >= 1 && days <= 30, "Provided %d days must be between 1 and 30.", days);
-        Checks.notNull(roles, "Roles");
-
-        Route.CompiledRoute route = Route.Guilds.PRUNE_MEMBERS.compile(getId());
-        DataObject body = DataObject.empty();
-        body.put("days", days);
-        if (!wait) {
-            body.put("compute_prune_count", false);
+    public RestAction<Void> moveVoiceMember(@Nonnull UserSnowflake user, @Nullable AudioChannel audioChannel) {
+        Checks.notNull(user, "User");
+        Member member = user instanceof Member ? (Member) user : getMember(user);
+        if (member != null) {
+            checkGuild(member.getGuild(), "Member");
         }
-        if (roles.length != 0) {
-            for (Role role : roles) {
-                Checks.notNull(role, "Role");
-                Checks.check(role.getGuild().equals(this), "Role is not from the same guild!");
+        if (audioChannel != null) {
+            checkGuild(audioChannel.getGuild(), "AudioChannel");
+        }
+
+        if (!this.cacheVoiceStates && !getJDA().isCacheFlagSet(CacheFlag.VOICE_STATE)) {
+            throw new IllegalStateException("Cannot move a Member with disabled CacheFlag.VOICE_STATE");
+        }
+        GuildVoiceState vState = voiceStateCache.getElementById(user.getIdLong());
+        if (vState == null) {
+            throw new IllegalStateException("You cannot move a Member who isn't in an AudioChannel!");
+        }
+        // A cached voice state means that the member is connected to a channel,
+        // but we'll check just in case
+        AudioChannel channel = vState.getChannel();
+        if (channel == null) {
+            throw new IllegalStateException("You cannot move a Member who isn't in an AudioChannel!");
+        }
+
+        Member selfMember = getSelfMember();
+        if (!selfMember.hasPermission(channel, Permission.VOICE_MOVE_OTHERS)) {
+            throw new InsufficientPermissionException(
+                    channel,
+                    Permission.VOICE_MOVE_OTHERS,
+                    "This account does not have Permission to MOVE_OTHERS out of the channel that the Member is currently in.");
+        }
+
+        if (member != null) {
+            if (audioChannel != null
+                    && !selfMember.hasPermission(audioChannel, Permission.VOICE_CONNECT)
+                    && !member.hasPermission(audioChannel, Permission.VOICE_CONNECT)) {
+                throw new InsufficientPermissionException(
+                        audioChannel,
+                        Permission.VOICE_CONNECT,
+                        "Neither this account nor the Member that is attempting to be moved have the VOICE_CONNECT permission "
+                                + "for the destination AudioChannel, so the move cannot be done.");
             }
-            body.put("include_roles", Arrays.stream(roles).map(Role::getId).toList());
         }
-        return new AuditableRestActionImpl<>(getJDA(), route, body, (response, request) -> response.getObject()
-                .getInt("pruned", 0));
+
+        DataObject body = DataObject.empty().put("channel_id", audioChannel == null ? null : audioChannel.getId());
+        Route.CompiledRoute route = Route.Guilds.MODIFY_MEMBER.compile(getId(), user.getId());
+        return new RestActionImpl<>(getJDA(), route, body);
     }
 
     private void checkPrunePermissions() {
@@ -1976,13 +2021,40 @@ public class GuildImpl implements Guild {
 
     @Nonnull
     @Override
+    public AuditableRestAction<Integer> prune(int days, boolean wait, @Nonnull Role... roles) {
+        checkPrunePermissions();
+
+        Checks.check(days >= 1 && days <= 30, "Provided %d days must be between 1 and 30.", days);
+        Checks.notNull(roles, "Roles");
+
+        Route.CompiledRoute route = Route.Guilds.PRUNE_MEMBERS.compile(getId());
+        DataObject body = DataObject.empty();
+        body.put("days", days);
+        if (!wait) {
+            body.put("compute_prune_count", false);
+        }
+        if (roles.length != 0) {
+            for (Role role : roles) {
+                Checks.notNull(role, "Role");
+                Checks.check(role.getGuild().equals(this), "Role is not from the same guild!");
+            }
+            body.put("include_roles", Arrays.stream(roles).map(Role::getId).toList());
+        }
+        return new AuditableRestActionImpl<>(
+                getJDA(),
+                route,
+                body,
+                (response, request) -> response.getObject().getInt("pruned", 0));
+    }
+
+    @Nonnull
+    @Override
     public AuditableRestAction<Void> modifyMemberRoles(
             @Nonnull Member member, Collection<Role> rolesToAdd, Collection<Role> rolesToRemove) {
         Checks.notNull(member, "Member");
         checkGuild(member.getGuild(), "Member");
         checkPermission(Permission.MANAGE_ROLES);
-        Set<Role> currentRoles =
-                new HashSet<>(((MemberImpl) member).getRoleMap().values());
+        Set<Role> currentRoles = new HashSet<>(Arrays.asList(((MemberImpl) member).getRolesArray()));
         if (rolesToAdd != null) {
             checkRoles(rolesToAdd, "add", "to");
             currentRoles.addAll(rolesToAdd);
@@ -1994,53 +2066,6 @@ public class GuildImpl implements Guild {
         }
 
         return modifyMemberRoles(member, currentRoles);
-    }
-
-    @Nonnull
-    @Override
-    public AuditableRestAction<Void> modifyMemberRoles(@Nonnull Member member, @Nonnull Collection<Role> roles) {
-        Checks.notNull(member, "Member");
-        Checks.notNull(roles, "Roles");
-        checkGuild(member.getGuild(), "Member");
-        roles.forEach(role -> {
-            Checks.notNull(role, "Role in collection");
-            checkGuild(role.getGuild(), "Role: " + role);
-        });
-
-        Checks.check(
-                !roles.contains(getPublicRole()),
-                "Cannot add the PublicRole of a Guild to a Member. All members have this role by default!");
-
-        // Return an empty rest action if there were no changes
-        Collection<Role> memberRoles = member instanceof MemberImpl memberImpl
-                ? memberImpl.getRoleMap().values()
-                : member.getUnsortedRoles();
-        if (Helpers.deepEqualsUnordered(roles, memberRoles)) {
-            return new CompletedRestAction<>(getJDA(), null);
-        }
-
-        // Check removed roles
-        for (Role r : memberRoles) {
-            if (!roles.contains(r)) {
-                checkPosition(r);
-                Checks.check(!r.isManaged(), "Cannot remove managed role from member. Role: %s", r);
-            }
-        }
-
-        // Check added roles
-        for (Role r : roles) {
-            if (!member.hasRole(r)) {
-                checkPosition(r);
-                Checks.check(!r.isManaged(), "Cannot add managed role to member. Role: %s", r);
-            }
-        }
-
-        DataObject body =
-                DataObject.empty().put("roles", roles.stream().map(Role::getId).collect(Collectors.toSet()));
-        Route.CompiledRoute route =
-                Route.Guilds.MODIFY_MEMBER.compile(getId(), member.getUser().getId());
-
-        return new AuditableRestActionImpl<>(getJDA(), route, body);
     }
 
     @Nonnull
@@ -2459,8 +2484,49 @@ public class GuildImpl implements Guild {
 
     // -- Voice State Cache Handling --
 
-    public boolean shouldCacheVoiceState(long userId) {
-        return userId == api.getSelfUser().getIdLong() || api.getCacheFlags().contains(CacheFlag.VOICE_STATE);
+    @Nonnull
+    @Override
+    public AuditableRestAction<Void> modifyMemberRoles(@Nonnull Member member, @Nonnull Collection<Role> roles) {
+        Checks.notNull(member, "Member");
+        Checks.notNull(roles, "Roles");
+        checkGuild(member.getGuild(), "Member");
+        roles.forEach(role -> {
+            Checks.notNull(role, "Role in collection");
+            checkGuild(role.getGuild(), "Role: " + role);
+        });
+
+        Checks.check(
+                !roles.contains(getPublicRole()),
+                "Cannot add the PublicRole of a Guild to a Member. All members have this role by default!");
+
+        // Return an empty rest action if there were no changes
+        Collection<Role> memberRoles = member.getUnsortedRoles();
+        if (Helpers.deepEqualsUnordered(roles, memberRoles)) {
+            return new CompletedRestAction<>(getJDA(), null);
+        }
+
+        // Check removed roles
+        for (Role r : memberRoles) {
+            if (!roles.contains(r)) {
+                checkPosition(r);
+                Checks.check(!r.isManaged(), "Cannot remove managed role from member. Role: %s", r);
+            }
+        }
+
+        // Check added roles
+        for (Role r : roles) {
+            if (!member.hasRole(r)) {
+                checkPosition(r);
+                Checks.check(!r.isManaged(), "Cannot add managed role to member. Role: %s", r);
+            }
+        }
+
+        DataObject body =
+                DataObject.empty().put("roles", roles.stream().map(Role::getId).collect(Collectors.toSet()));
+        Route.CompiledRoute route =
+                Route.Guilds.MODIFY_MEMBER.compile(getId(), member.getUser().getId());
+
+        return new AuditableRestActionImpl<>(getJDA(), route, body);
     }
 
     public GuildVoiceStateImpl getVoiceState(Member member) {
@@ -2474,13 +2540,26 @@ public class GuildImpl implements Guild {
         return null;
     }
 
+    public boolean shouldCacheVoiceState(long userId) {
+        return cacheVoiceStates || userId == api.getSelfUser().getIdLong();
+    }
+
+    @SuppressWarnings("ReferenceEquality")
     public void updateCacheVoiceStateMember(MemberImpl member) {
-        if (!shouldCacheVoiceState(member.getIdLong())) {
+        if (this.voiceStateCache.isEmptyFast()) {
+            return;
+        }
+        long userId = member.getIdLong();
+        if (!shouldCacheVoiceState(userId)) {
+            return;
+        }
+        GuildVoiceStateImpl current = this.voiceStateCache.getElementById(userId);
+        if (current == null || current.getMember() == member) {
             return;
         }
 
         try (UnlockHook hook = this.voiceStateCache.writeLock()) {
-            GuildVoiceStateImpl voiceState = this.voiceStateCache.get(member.getIdLong());
+            GuildVoiceStateImpl voiceState = this.voiceStateCache.getMap().get(userId);
             if (voiceState != null) {
                 voiceState.setMember(member);
             }
@@ -2492,20 +2571,91 @@ public class GuildImpl implements Guild {
             return;
         }
 
-        try (UnlockHook hook = this.voiceStateCache.writeLock()) {
-            if (voiceState.getChannel() != null) {
+        if (voiceState.getChannel() != null) {
+            try (UnlockHook hook = this.voiceStateCache.writeLock()) {
                 this.voiceStateCache.getMap().put(voiceState.getIdLong(), voiceState);
-            } else {
-                this.voiceStateCache.getMap().remove(voiceState.getIdLong());
             }
+        } else {
+            this.voiceStateCache.remove(voiceState.getIdLong());
         }
     }
 
     public List<Member> getConnectedMembers(GuildChannel channel) {
-        return this.voiceStateCache.applyStream(stream -> stream.filter(state -> channel.equals(state.getChannel()))
-                .map(GuildVoiceStateImpl::getMember)
-                .filter(Objects::nonNull) // sanity filter
-                .toList());
+        if (this.voiceStateCache.isEmptyFast()) {
+            return List.of();
+        }
+        List<Member> members = new ArrayList<>(4);
+        this.voiceStateCache.forEachUnordered(state -> {
+            if (channel.equals(state.getChannel())) {
+                Member member = state.getMember();
+                if (member != null) {
+                    members.add(member);
+                }
+            }
+        });
+        return members.isEmpty() ? List.of() : Collections.unmodifiableList(members);
+    }
+
+    public int getRolePositionVersion() {
+        return rolePositionVersion;
+    }
+
+    public void bumpRolePositionVersion() {
+        ROLE_POS_VERSION_UPDATER.incrementAndGet(this);
+        invalidateRoleArrayCache();
+    }
+
+    public void invalidateRoleArrayCache() {
+        synchronized (roleArrayCacheLock) {
+            this.roleArrayCache = null;
+        }
+    }
+
+    /**
+     * Returns a canonical reference for an identical sorted {@link Role} array within this guild
+     * using a synchronized 2-way MRU cache scaled by cached member count.
+     */
+    @Nonnull
+    public Role[] internRoles(@Nonnull Role[] sortedRoles) {
+        if (sortedRoles.length == 0) {
+            return sortedRoles;
+        }
+        if (sortedRoles.length == 1) {
+            return sortedRoles[0] instanceof RoleImpl impl ? impl.asSingletonArray() : sortedRoles;
+        }
+        long memberCount = memberCache.sizeFast();
+        if (memberCount < 8L && this.roleArrayCache == null) {
+            return sortedRoles;
+        }
+        int targetBuckets = memberCount >= 4096L ? 4096 : (memberCount >= 512L ? 1024 : 256);
+        int targetSlots = targetBuckets << 1;
+        int hash = 1;
+        for (int i = 0, len = sortedRoles.length; i < len; i++) {
+            long roleId = sortedRoles[i].getIdLong();
+            hash = 31 * hash + (int) (roleId ^ (roleId >>> 32));
+        }
+        synchronized (roleArrayCacheLock) {
+            Role[][] table = this.roleArrayCache;
+            if (table == null || table.length < targetSlots) {
+                table = new Role[targetSlots][];
+                this.roleArrayCache = table;
+            }
+            int bucketMask = (table.length >>> 1) - 1;
+            int idx = ((hash ^ (hash >>> 16)) & bucketMask) << 1;
+            Role[] slot0 = table[idx];
+            if (sameRoleArray(slot0, sortedRoles)) {
+                return slot0;
+            }
+            Role[] slot1 = table[idx + 1];
+            if (sameRoleArray(slot1, sortedRoles)) {
+                table[idx + 1] = slot0;
+                table[idx] = slot1;
+                return slot1;
+            }
+            table[idx + 1] = slot0;
+            table[idx] = sortedRoles;
+            return sortedRoles;
+        }
     }
 
     // -- Object overrides --

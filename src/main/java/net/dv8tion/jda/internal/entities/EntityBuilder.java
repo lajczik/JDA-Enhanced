@@ -64,6 +64,7 @@ import net.dv8tion.jda.api.utils.cache.CacheFlag;
 import net.dv8tion.jda.api.utils.cache.CacheView;
 import net.dv8tion.jda.api.utils.data.DataArray;
 import net.dv8tion.jda.api.utils.data.DataObject;
+import net.dv8tion.jda.api.utils.data.SerializableArray;
 import net.dv8tion.jda.internal.JDAImpl;
 import net.dv8tion.jda.internal.entities.channel.concrete.*;
 import net.dv8tion.jda.internal.entities.channel.mixin.attribute.IPermissionContainerMixin;
@@ -80,18 +81,15 @@ import net.dv8tion.jda.internal.utils.JDALogger;
 import net.dv8tion.jda.internal.utils.UnlockHook;
 import net.dv8tion.jda.internal.utils.cache.ChannelCacheViewImpl;
 import net.dv8tion.jda.internal.utils.cache.MemberCacheViewImpl;
+import net.dv8tion.jda.internal.utils.cache.PrimaryGuildInterner;
 import net.dv8tion.jda.internal.utils.cache.SnowflakeCacheViewImpl;
 import org.slf4j.Logger;
 
-import java.time.Instant;
 import java.time.OffsetDateTime;
-import java.time.format.DateTimeFormatter;
-import java.time.temporal.TemporalAccessor;
 import java.util.*;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -154,13 +152,17 @@ public class EntityBuilder extends AbstractEntityBuilder {
         String name = String.valueOf(gameJson.get("name"));
         String url = gameJson.isNull("url") ? null : String.valueOf(gameJson.get("url"));
         Activity.ActivityType type;
-        try {
-            type = gameJson.isNull("type")
-                    ? Activity.ActivityType.PLAYING
-                    : Activity.ActivityType.fromKey(
-                            Integer.parseInt(gameJson.get("type").toString()));
-        } catch (NumberFormatException e) {
+        Object rawType = gameJson.isNull("type") ? null : gameJson.get("type");
+        if (rawType == null) {
             type = Activity.ActivityType.PLAYING;
+        } else if (rawType instanceof Number n) {
+            type = Activity.ActivityType.fromKey(n.intValue());
+        } else {
+            try {
+                type = Activity.ActivityType.fromKey(Integer.parseInt(rawType.toString()));
+            } catch (NumberFormatException e) {
+                type = Activity.ActivityType.PLAYING;
+            }
         }
 
         Activity.Timestamps timestamps = null;
@@ -503,6 +505,87 @@ public class EntityBuilder extends AbstractEntityBuilder {
                 timeRaidDetected == null ? 0 : Helpers.toTimestamp(timeRaidDetected));
     }
 
+    private static boolean rolesMatchUnchanged(DataArray roleArray, int roleCount, Role[] currentRoles) {
+        if (roleCount > 16) {
+            return false;
+        }
+        boolean positional = true;
+        for (int i = 0; i < roleCount; i++) {
+            if (currentRoles[i].getIdLong() != roleArray.getUnsignedLong(i)) {
+                positional = false;
+                break;
+            }
+        }
+        if (positional) {
+            return true;
+        }
+        for (int j = 0; j < roleCount; j++) {
+            long curId = currentRoles[j].getIdLong();
+            boolean found = false;
+            for (int i = 0; i < roleCount; i++) {
+                if (roleArray.getUnsignedLong(i) == curId) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public GuildChannel createGuildChannel(GuildImpl guildObj, DataObject channelData) {
+        ChannelType channelType = ChannelType.fromId(channelData.getInt("type"));
+        switch (channelType) {
+            case TEXT:
+                return createTextChannel(guildObj, channelData, guildObj.getIdLong());
+            case NEWS:
+                return createNewsChannel(guildObj, channelData, guildObj.getIdLong());
+            case STAGE:
+                return createStageChannel(guildObj, channelData, guildObj.getIdLong());
+            case VOICE:
+                return createVoiceChannel(guildObj, channelData, guildObj.getIdLong());
+            case CATEGORY:
+                return createCategory(guildObj, channelData, guildObj.getIdLong());
+            case FORUM:
+                return createForumChannel(guildObj, channelData, guildObj.getIdLong());
+            case MEDIA:
+                return createMediaChannel(guildObj, channelData, guildObj.getIdLong());
+            default:
+                LOG.debug("Cannot create channel for type " + channelData.getInt("type"));
+                return null;
+        }
+    }
+
+    private static Set<String> parseCommaTags(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Set.of();
+        }
+        if (raw.indexOf(',') == -1) {
+            return Set.of(raw.trim());
+        }
+        Set<String> tags = HashSet.newHashSet(4);
+        int start = 0;
+        int len = raw.length();
+        for (int i = 0; i <= len; i++) {
+            if (i == len || raw.charAt(i) == ',') {
+                while (start < i && raw.charAt(start) <= ' ') {
+                    start++;
+                }
+                int end = i;
+                while (end > start && raw.charAt(end - 1) <= ' ') {
+                    end--;
+                }
+                if (end > start || i < len) {
+                    tags.add(raw.substring(start, end));
+                }
+                start = i + 1;
+            }
+        }
+        return Set.copyOf(tags);
+    }
+
     public GuildImpl createGuild(
             long guildId, DataObject guildJson, Long2ObjectMap<DataObject> members, int memberCount) {
         GuildImpl cached = getJDA().getGuildSetupController().takeCachedGuild(guildId);
@@ -525,24 +608,22 @@ public class EntityBuilder extends AbstractEntityBuilder {
         String vanityCode = guildJson.getString("vanity_url_code", null);
         String bannerId = guildJson.getString("banner", null);
         String locale = guildJson.getString("preferred_locale", "en-US");
-        SecurityIncidentActions securityIncidentActions = guildJson
-                .optObject("incidents_data")
-                .map(this::createSecurityIncidentsActions)
-                .orElse(null);
-        SecurityIncidentDetections securityIncidentDetections = guildJson
-                .optObject("incidents_data")
-                .map(this::createSecurityIncidentsDetections)
-                .orElse(null);
+        DataObject incidentsData = guildJson.isNull("incidents_data") ? null : guildJson.getObject("incidents_data");
+        SecurityIncidentActions securityIncidentActions =
+                incidentsData != null ? createSecurityIncidentsActions(incidentsData) : null;
+        SecurityIncidentDetections securityIncidentDetections =
+                incidentsData != null ? createSecurityIncidentsDetections(incidentsData) : null;
         DataArray roleArray = guildJson.getArray("roles");
         DataArray channelArray = guildJson.getArray("channels");
         DataArray threadArray = guildJson.getArray("threads");
         DataArray scheduledEventsArray = guildJson.getArray("guild_scheduled_events");
         DataArray emojisArray = guildJson.getArray("emojis");
         DataArray voiceStateArray = guildJson.getArray("voice_states");
-        Optional<DataArray> stickersArray = guildJson.optArray("stickers");
-        Optional<DataArray> soundboardSoundsArray = guildJson.optArray("soundboard_sounds");
-        Optional<DataArray> featuresArray = guildJson.optArray("features");
-        Optional<DataArray> presencesArray = guildJson.optArray("presences");
+        DataArray stickersArray = guildJson.isNull("stickers") ? null : guildJson.getArray("stickers");
+        DataArray soundboardSoundsArray =
+                guildJson.isNull("soundboard_sounds") ? null : guildJson.getArray("soundboard_sounds");
+        DataArray featuresArray = guildJson.isNull("features") ? null : guildJson.getArray("features");
+        DataArray presencesArray = guildJson.isNull("presences") ? null : guildJson.getArray("presences");
         long ownerId = guildJson.getUnsignedLong("owner_id", 0L);
         long afkChannelId = guildJson.getUnsignedLong("afk_channel_id", 0L);
         long systemChannelId = guildJson.getUnsignedLong("system_channel_id", 0L);
@@ -591,9 +672,21 @@ public class EntityBuilder extends AbstractEntityBuilder {
             guildView.getMap().put(guildId, guildObj);
         }
 
-        Set<String> features = featuresArray
-                .map(array -> array.stream(DataArray::getString).collect(Collectors.toSet()))
-                .orElse(Set.of());
+        Set<String> features;
+        if (featuresArray == null || featuresArray.isEmpty()) {
+            features = Set.of();
+        } else {
+            int fLen = featuresArray.length();
+            if (fLen == 1) {
+                features = Set.of(featuresArray.getString(0));
+            } else {
+                Set<String> tmp = HashSet.newHashSet(fLen);
+                for (int i = 0; i < fLen; i++) {
+                    tmp.add(featuresArray.getString(i));
+                }
+                features = Set.copyOf(tmp);
+            }
+        }
         guildObj.setFeatures(features);
 
         SnowflakeCacheViewImpl<Role> roleView = guildObj.getRolesView();
@@ -616,10 +709,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
 
         Long2ObjectMap<DataObject> voiceStates =
                 Helpers.convertToMap((o) -> o.getUnsignedLong("user_id", 0L), voiceStateArray);
-        Long2ObjectMap<DataObject> presences = presencesArray
-                .<Long2ObjectMap<DataObject>>map(
-                        o1 -> Helpers.convertToMap(o2 -> o2.getObject("user").getUnsignedLong("id"), o1))
-                .orElse(Long2ObjectMaps.emptyMap());
+        Long2ObjectMap<DataObject> presences = presencesArray == null
+                ? Long2ObjectMaps.emptyMap()
+                : Helpers.convertToMap(o2 -> o2.getObject("user").getUnsignedLong("id"), presencesArray);
         try (UnlockHook h1 = guildObj.getMembersView().writeLock();
                 UnlockHook h2 = getJDA().getUsersView().writeLock()) {
             // Add members to cache when subscriptions are disabled when they appear here
@@ -636,7 +728,7 @@ public class EntityBuilder extends AbstractEntityBuilder {
             LOG.debug(
                     "Finished setup for guild with a null owner. GuildId: {} OwnerId: {}",
                     guildId,
-                    guildJson.opt("owner_id").orElse(null));
+                    ownerId == 0L ? null : ownerId);
         }
         if (guildObj.getMember(api.getSelfUser()) == null) {
             LOG.error("Guild is missing a SelfMember. GuildId: {}", guildId);
@@ -669,85 +761,77 @@ public class EntityBuilder extends AbstractEntityBuilder {
 
         createScheduledEventPass(guildObj, scheduledEventsArray);
         createGuildEmojiPass(guildObj, emojisArray);
-        stickersArray.ifPresent(stickers -> createGuildStickerPass(guildObj, stickers));
-        soundboardSoundsArray.ifPresent(sound -> createGuildSoundboardSoundPass(guildObj, sound));
-        guildJson
-                .optArray("stage_instances")
-                .map(arr -> arr.stream(DataArray::getObject))
-                .ifPresent(list -> list.forEach(it -> createStageInstance(guildObj, it)));
+        if (stickersArray != null) {
+            createGuildStickerPass(guildObj, stickersArray);
+        }
+        if (soundboardSoundsArray != null) {
+            createGuildSoundboardSoundPass(guildObj, soundboardSoundsArray);
+        }
+        if (!guildJson.isNull("stage_instances")) {
+            DataArray stageArr = guildJson.getArray("stage_instances");
+            for (int i = 0; i < stageArr.length(); i++) {
+                createStageInstance(guildObj, stageArr.getObject(i));
+            }
+        }
 
-        guildObj.setAfkChannel(guildObj.getVoiceChannelById(afkChannelId))
-                .setSystemChannel(guildObj.getTextChannelById(systemChannelId))
-                .setRulesChannel(guildObj.getTextChannelById(rulesChannelId))
-                .setCommunityUpdatesChannel(guildObj.getTextChannelById(communityUpdatesChannelId))
-                .setSafetyAlertsChannel(guildObj.getTextChannelById(safetyAlertsChannelId));
+        guildObj.setAfkChannel(afkChannelId == 0L ? null : guildObj.getVoiceChannelById(afkChannelId))
+                .setSystemChannel(systemChannelId == 0L ? null : guildObj.getTextChannelById(systemChannelId))
+                .setRulesChannel(rulesChannelId == 0L ? null : guildObj.getTextChannelById(rulesChannelId))
+                .setCommunityUpdatesChannel(
+                        communityUpdatesChannelId == 0L ? null : guildObj.getTextChannelById(communityUpdatesChannelId))
+                .setSafetyAlertsChannel(
+                        safetyAlertsChannelId == 0L ? null : guildObj.getTextChannelById(safetyAlertsChannelId));
 
         return guildObj;
     }
 
-    public GuildChannel createGuildChannel(GuildImpl guildObj, DataObject channelData) {
-        ChannelType channelType = ChannelType.fromId(channelData.getInt("type"));
-        switch (channelType) {
-            case TEXT:
-                return createTextChannel(guildObj, channelData, guildObj.getIdLong());
-            case NEWS:
-                return createNewsChannel(guildObj, channelData, guildObj.getIdLong());
-            case STAGE:
-                return createStageChannel(guildObj, channelData, guildObj.getIdLong());
-            case VOICE:
-                return createVoiceChannel(guildObj, channelData, guildObj.getIdLong());
-            case CATEGORY:
-                return createCategory(guildObj, channelData, guildObj.getIdLong());
-            case FORUM:
-                return createForumChannel(guildObj, channelData, guildObj.getIdLong());
-            case MEDIA:
-                return createMediaChannel(guildObj, channelData, guildObj.getIdLong());
-            default:
-                LOG.debug("Cannot create channel for type " + channelData.getInt("type"));
-                return null;
-        }
+    public User.PrimaryGuild createPrimaryGuild(DataObject obj) {
+        return createPrimaryGuild(obj, null);
     }
 
-    public User.PrimaryGuild createPrimaryGuild(DataObject obj) {
+    public User.PrimaryGuild createPrimaryGuild(DataObject obj, @Nullable User.PrimaryGuild existing) {
         if (obj.isNull("identity_guild_id")) {
             return null;
         }
 
-        return new User.PrimaryGuild(
-                obj.getUnsignedLong("identity_guild_id"),
-                obj.getBoolean("identity_enabled"),
-                obj.getString("tag", null),
-                obj.getString("badge", null));
+        long guildId = obj.getUnsignedLong("identity_guild_id");
+        boolean enabled = obj.getBoolean("identity_enabled");
+        String tag = obj.getString("tag", null);
+        String badge = obj.getString("badge", null);
+
+        if (existing != null
+                && existing.getIdLong() == guildId
+                && existing.isIdentityEnabled() == enabled
+                && Objects.equals(existing.getTag(), tag)
+                && Objects.equals(existing.getBadgeHash(), badge)) {
+            return existing;
+        }
+
+        return PrimaryGuildInterner.intern(guildId, enabled, tag, badge);
     }
 
     public UserImpl createUser(DataObject user) {
-        boolean newUser = false;
         long id = user.getLong("id");
-        UserImpl userObj;
-
         SnowflakeCacheViewImpl<User> userView = getJDA().getUsersView();
-        try (UnlockHook hook = userView.readLock()) {
-            userObj = (UserImpl) userView.getElementById(id);
-            if (userObj == null) {
-                userObj = new UserImpl(id, getJDA());
-                newUser = true;
-            }
-        }
-
-        User.Profile profile = user.hasKey("banner")
-                ? new User.Profile(
-                        id, user.getString("banner", null), user.getInt("accent_color", User.DEFAULT_ACCENT_COLOR_RAW))
-                : null;
-
+        UserImpl userObj = (UserImpl) userView.getElementById(id);
+        boolean newUser = userObj == null;
         if (newUser) {
-            User.PrimaryGuild primaryGuild = user.optObject("primary_guild")
-                    .map(this::createPrimaryGuild)
-                    .orElse(null);
+            userObj = new UserImpl(id, getJDA());
+            User.Profile profile = user.hasKey("banner")
+                    ? new User.Profile(
+                            id,
+                            user.getString("banner", null),
+                            user.getInt("accent_color", User.DEFAULT_ACCENT_COLOR_RAW))
+                    : null;
+            User.PrimaryGuild primaryGuild =
+                    user.isNull("primary_guild") ? null : createPrimaryGuild(user.getObject("primary_guild"));
 
+            String rawDiscrim = user.getString("discriminator", "0");
+            short discrim = "0".equals(rawDiscrim) ? 0 : Short.parseShort(rawDiscrim);
             // Initial creation
             userObj.setName(user.getString("username"))
                     .setGlobalName(user.getString("global_name", null))
-                    .setDiscriminator(Short.parseShort(user.getString("discriminator", "0")))
+                    .setDiscriminator(discrim)
                     .setAvatarId(user.getString("avatar", null))
                     .setBot(user.getBoolean("bot"))
                     .setSystem(user.getBoolean("system"))
@@ -762,20 +846,26 @@ public class EntityBuilder extends AbstractEntityBuilder {
         return userObj;
     }
 
+    public boolean updateMemberCache(MemberImpl member) {
+        return updateMemberCache(member, false);
+    }
+
     public void updateUser(UserImpl userObj, DataObject user) {
         String oldName = userObj.getName();
         String newName = user.getString("username");
         String oldGlobalName = userObj.getGlobalName();
         String newGlobalName = user.getString("global_name", null);
         short oldDiscriminator = userObj.getDiscriminatorInt();
-        short newDiscriminator = Short.parseShort(user.getString("discriminator", "0"));
+        String rawDiscrim = user.getString("discriminator", "0");
+        short newDiscriminator = "0".equals(rawDiscrim) ? 0 : Short.parseShort(rawDiscrim);
         String oldAvatar = userObj.getAvatarId();
         String newAvatar = user.getString("avatar", null);
         int oldFlags = userObj.getFlagsRaw();
         int newFlags = user.getInt("public_flags", 0);
         User.PrimaryGuild oldPrimaryGuild = userObj.getPrimaryGuild();
-        User.PrimaryGuild newPrimaryGuild =
-                user.optObject("primary_guild").map(this::createPrimaryGuild).orElse(null);
+        User.PrimaryGuild newPrimaryGuild = user.isNull("primary_guild")
+                ? null
+                : createPrimaryGuild(user.getObject("primary_guild"), oldPrimaryGuild);
 
         JDAImpl jda = getJDA();
         long responseNumber = jda.getResponseTotal();
@@ -819,51 +909,6 @@ public class EntityBuilder extends AbstractEntityBuilder {
                     jda, responseNumber,
                     userObj, oldPrimaryGuild));
         }
-    }
-
-    public boolean updateMemberCache(MemberImpl member) {
-        return updateMemberCache(member, false);
-    }
-
-    public boolean updateMemberCache(MemberImpl member, boolean forceRemove) {
-        GuildImpl guild = member.getGuild();
-        UserImpl user = (UserImpl) member.getUser();
-        MemberCacheViewImpl membersView = guild.getMembersView();
-        if (forceRemove || !getJDA().cacheMember(member)) {
-            if (membersView.remove(member.getIdLong()) == null) {
-                return false;
-            }
-            LOG.trace("Unloading member {}", member);
-            if (user.getMutualGuilds().isEmpty()) {
-                // we no longer share any guilds/channels with this user so remove it from cache
-                getJDA().getUsersView().remove(user.getIdLong());
-            }
-            return false;
-        } else if (guild.getMemberById(member.getIdLong()) != null) {
-            // Member should be added to cache but already is cached -> do nothing
-            return true;
-        }
-
-        LOG.trace("Loading member {}", member);
-
-        if (getJDA().getUserById(user.getIdLong()) == null) {
-            SnowflakeCacheViewImpl<User> usersView = getJDA().getUsersView();
-            try (UnlockHook hook1 = usersView.writeLock()) {
-                usersView.getMap().put(user.getIdLong(), user);
-            }
-        }
-
-        try (UnlockHook hook = membersView.writeLock()) {
-            membersView.getMap().put(member.getIdLong(), member);
-            if (member.isOwner()) {
-                guild.setOwner(member);
-            }
-        }
-
-        long hashId = guild.getIdLong() ^ user.getIdLong();
-        getJDA().getEventCache().playbackCache(EventCache.Type.USER, member.getIdLong());
-        getJDA().getEventCache().playbackCache(EventCache.Type.MEMBER, hashId);
-        return true;
     }
 
     public MemberImpl createMember(GuildImpl guild, DataObject memberJson) {
@@ -913,7 +958,104 @@ public class EntityBuilder extends AbstractEntityBuilder {
                 .updateConnectedChannel(audioChannel);
     }
 
+    public void updateMemberCacheBatch(GuildImpl guild, List<MemberImpl> toCache, @Nullable List<MemberImpl> toRemove) {
+        if (!toCache.isEmpty()) {
+            MemberCacheViewImpl membersView = guild.getMembersView();
+            SnowflakeCacheViewImpl<User> usersView = getJDA().getUsersView();
+            try (UnlockHook hook1 = membersView.writeLock();
+                    UnlockHook hook2 = usersView.writeLock()) {
+                Long2ObjectMap<User> userMap = usersView.getMap();
+                Long2ObjectMap<Member> memberMap = membersView.getMap();
+                for (int i = 0, n = toCache.size(); i < n; i++) {
+                    MemberImpl member = toCache.get(i);
+                    User user = member.getUser();
+                    userMap.putIfAbsent(user.getIdLong(), user);
+                    memberMap.putIfAbsent(member.getIdLong(), member);
+                    if (member.isOwner()) {
+                        guild.setOwner(member);
+                    }
+                }
+            }
+            EventCache eventCache = getJDA().getEventCache();
+            long guildId = guild.getIdLong();
+            for (int i = 0, n = toCache.size(); i < n; i++) {
+                long userId = toCache.get(i).getIdLong();
+                eventCache.playbackCache(EventCache.Type.USER, userId);
+                eventCache.playbackCache(EventCache.Type.MEMBER, guildId ^ userId);
+            }
+        }
+        if (toRemove != null && !toRemove.isEmpty()) {
+            MemberCacheViewImpl membersView = guild.getMembersView();
+            CacheView.SimpleCacheView<MemberPresenceImpl> presenceView = guild.getPresenceView();
+            try (UnlockHook hook = membersView.writeLock()) {
+                Long2ObjectMap<Member> memberMap = membersView.getMap();
+                for (int i = 0, n = toRemove.size(); i < n; i++) {
+                    long memberId = toRemove.get(i).getIdLong();
+                    memberMap.remove(memberId);
+                    if (presenceView != null) {
+                        presenceView.remove(memberId);
+                    }
+                }
+            }
+            for (int i = 0, n = toRemove.size(); i < n; i++) {
+                long userId = toRemove.get(i).getIdLong();
+                if (!getJDA().hasAnyMutualGuild(userId)) {
+                    getJDA().getUsersView().remove(userId);
+                }
+            }
+        }
+    }
+
+    public boolean updateMemberCache(MemberImpl member, boolean forceRemove) {
+        GuildImpl guild = member.getGuild();
+        UserImpl user = (UserImpl) member.getUser();
+        MemberCacheViewImpl membersView = guild.getMembersView();
+        if (forceRemove || !getJDA().cacheMember(member)) {
+            CacheView.SimpleCacheView<MemberPresenceImpl> presenceView = guild.getPresenceView();
+            if (presenceView != null) {
+                presenceView.remove(member.getIdLong());
+            }
+            if (membersView.remove(member.getIdLong()) == null) {
+                return false;
+            }
+            LOG.trace("Unloading member {}", member);
+            if (!getJDA().hasAnyMutualGuild(user.getIdLong())) {
+                // we no longer share any guilds/channels with this user so remove it from cache
+                getJDA().getUsersView().remove(user.getIdLong());
+            }
+            return false;
+        } else if (guild.getMemberById(member.getIdLong()) != null) {
+            // Member should be added to cache but already is cached -> do nothing
+            return true;
+        }
+
+        LOG.trace("Loading member {}", member);
+
+        if (getJDA().getUserById(user.getIdLong()) == null) {
+            SnowflakeCacheViewImpl<User> usersView = getJDA().getUsersView();
+            try (UnlockHook hook1 = usersView.writeLock()) {
+                usersView.getMap().put(user.getIdLong(), user);
+            }
+        }
+
+        try (UnlockHook hook = membersView.writeLock()) {
+            membersView.getMap().put(member.getIdLong(), member);
+            if (member.isOwner()) {
+                guild.setOwner(member);
+            }
+        }
+
+        long hashId = guild.getIdLong() ^ user.getIdLong();
+        getJDA().getEventCache().playbackCache(EventCache.Type.USER, member.getIdLong());
+        getJDA().getEventCache().playbackCache(EventCache.Type.MEMBER, hashId);
+        return true;
+    }
+
     public void updateMember(GuildImpl guild, MemberImpl member, DataObject content, List<Role> newRoles) {
+        updateMember(member, content, newRoles, true);
+    }
+
+    private void updateMember(MemberImpl member, DataObject content, List<Role> newRoles, boolean updateUserObject) {
         // If newRoles is null that means that we didn't find a role
         // that was in the array and was cached this event
         long responseNumber = getJDA().getResponseTotal();
@@ -970,10 +1112,7 @@ public class EntityBuilder extends AbstractEntityBuilder {
         }
 
         if (!content.isNull("joined_at") && !member.hasTimeJoined()) {
-            String joinedAtRaw = content.getString("joined_at");
-            TemporalAccessor joinedAt = DateTimeFormatter.ISO_OFFSET_DATE_TIME.parse(joinedAtRaw);
-            long joinEpoch = Instant.from(joinedAt).toEpochMilli();
-            member.setJoinDate(joinEpoch);
+            member.setJoinDate(Helpers.toTimestamp(content.getString("joined_at")));
         }
 
         if (!content.isNull("pending")) {
@@ -995,7 +1134,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
             }
         }
 
-        updateUser((UserImpl) member.getUser(), content.getObject("user"));
+        if (updateUserObject) {
+            updateUser((UserImpl) member.getUser(), content.getObject("user"));
+        }
     }
 
     public MemberImpl createMember(
@@ -1011,25 +1152,55 @@ public class EntityBuilder extends AbstractEntityBuilder {
                 member = new MemberImpl(guild, user);
             }
             configureMember(memberJson, member);
-            Long2ObjectMap<Role> roles = member.getRoleMap();
-            for (int i = 0; i < roleArray.length(); i++) {
-                long roleId = roleArray.getUnsignedLong(i);
-                Role role = guild.getRoleById(roleId);
-                if (role != null) {
-                    roles.put(roleId, role);
+            int roleCount = roleArray.length();
+            if (roleCount == 1) {
+                Role role = guild.getRoleById(roleArray.getUnsignedLong(0));
+                if (role instanceof RoleImpl impl) {
+                    member.setRoles(impl.asSingletonArray());
+                } else if (role != null) {
+                    member.setRoles(new Role[] {role});
+                }
+            } else if (roleCount > 1) {
+                Role[] roles = new Role[roleCount];
+                int actual = 0;
+                for (int i = 0; i < roleCount; i++) {
+                    Role role = guild.getRoleById(roleArray.getUnsignedLong(i));
+                    if (role != null) {
+                        roles[actual++] = role;
+                    }
+                }
+                if (actual > 0) {
+                    member.setRoles(actual == roleCount ? roles : Arrays.copyOf(roles, actual));
                 }
             }
         } else {
             // Update cached member and fire events
-            List<Role> roles = new ArrayList<>(roleArray.length());
-            for (int i = 0; i < roleArray.length(); i++) {
-                long roleId = roleArray.getUnsignedLong(i);
-                Role role = guild.getRoleById(roleId);
-                if (role != null) {
-                    roles.add(role);
+            int roleCount = roleArray.length();
+            if (roleCount == 0) {
+                updateMember(member, memberJson, List.of(), false);
+            } else {
+                Role[] currentRoles = member.getRolesArray();
+                long firstRoleId = roleArray.getUnsignedLong(0);
+                if (roleCount == 1 && currentRoles.length == 1 && currentRoles[0].getIdLong() == firstRoleId) {
+                    updateMember(member, memberJson, List.of(currentRoles[0]), false);
+                } else if (roleCount == currentRoles.length
+                        && rolesMatchUnchanged(roleArray, roleCount, currentRoles)) {
+                    updateMember(member, memberJson, null, false);
+                } else {
+                    List<Role> roles = new ArrayList<>(roleCount);
+                    for (int i = 0; i < roleCount; i++) {
+                        long roleId = roleArray.getUnsignedLong(i);
+                        Role role = member.getRole(roleId);
+                        if (role == null) {
+                            role = guild.getRoleById(roleId);
+                        }
+                        if (role != null) {
+                            roles.add(role);
+                        }
+                    }
+                    updateMember(member, memberJson, roles, false);
                 }
             }
-            updateMember(guild, member, memberJson, roles);
         }
 
         // Load voice state and presence if necessary
@@ -1074,14 +1245,11 @@ public class EntityBuilder extends AbstractEntityBuilder {
                 !cacheGame || presenceJson.isNull("activities") ? null : presenceJson.getArray("activities");
         DataObject clientStatusJson =
                 !cacheStatus || presenceJson.isNull("client_status") ? null : presenceJson.getObject("client_status");
-        List<Activity> activities = new ArrayList<>();
-        boolean parsedActivity = false;
-
-        if (cacheGame && activityArray != null) {
+        if (cacheGame && activityArray != null && !activityArray.isEmpty()) {
+            List<Activity> activities = new ArrayList<>(activityArray.length());
             for (int i = 0; i < activityArray.length(); i++) {
                 try {
                     activities.add(createActivity(activityArray.getObject(i)));
-                    parsedActivity = true;
                 } catch (Exception ex) {
                     String userId = member.getId();
                     if (LOG.isDebugEnabled()) {
@@ -1098,9 +1266,13 @@ public class EntityBuilder extends AbstractEntityBuilder {
                     }
                 }
             }
-        }
-        if (cacheGame && parsedActivity) {
-            presence.setActivities(activities);
+            if (!activities.isEmpty()) {
+                presence.setActivities(activities.size() == 1 ? List.of(activities.get(0)) : List.copyOf(activities));
+            } else {
+                presence.setActivities(List.of());
+            }
+        } else if (cacheGame) {
+            presence.setActivities(List.of());
         }
         presence.setOnlineStatus(onlineStatus);
         if (clientStatusJson != null) {
@@ -1113,63 +1285,142 @@ public class EntityBuilder extends AbstractEntityBuilder {
     }
 
     private void updateMemberRoles(MemberImpl member, List<Role> newRoles, long responseNumber) {
-        Long2ObjectMap<Role> currentRoles = member.getRoleMap();
-        List<Role> removedRoles = new ArrayList<>();
-        List<Role> addedRoles = new ArrayList<>();
-        LongSet newRoleIds = new LongOpenHashSet(newRoles.size());
+        Role[] currentRoles = member.getRolesArray();
+        int curLen = currentRoles.length;
+        int newSize = newRoles.size();
+        if (newSize == 0 && curLen == 0) {
+            return;
+        }
+        if (newSize == 0) {
+            List<Role> removedRoles = List.of(currentRoles);
+            member.setRoles(null);
+            getJDA().handleEvent(new GuildMemberRoleRemoveEvent(getJDA(), responseNumber, member, removedRoles));
+            return;
+        }
+        if (curLen == 0) {
+            Role[] next = new Role[newSize];
+            int actual = 0;
+            for (int i = 0; i < newSize; i++) {
+                Role r = newRoles.get(i);
+                long id = r.getIdLong();
+                boolean dup = false;
+                for (int j = 0; j < actual; j++) {
+                    if (next[j].getIdLong() == id) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    next[actual++] = r;
+                }
+            }
+            Role[] trimmed = actual == newSize ? next : Arrays.copyOf(next, actual);
+            member.setRoles(trimmed);
+            getJDA().handleEvent(new GuildMemberRoleAddEvent(getJDA(), responseNumber, member, Arrays.asList(trimmed)));
+            return;
+        }
 
-        for (Role newRole : newRoles) {
-            newRoleIds.add(newRole.getIdLong());
-            if (!currentRoles.containsKey(newRole.getIdLong())) {
-                addedRoles.add(newRole);
+        if (newSize == curLen && curLen <= 16) {
+            boolean identical = true;
+            for (int j = 0; j < curLen; j++) {
+                long curId = currentRoles[j].getIdLong();
+                boolean found = false;
+                for (int i = 0; i < newSize; i++) {
+                    if (newRoles.get(i).getIdLong() == curId) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    identical = false;
+                    break;
+                }
+            }
+            if (identical) {
+                return;
             }
         }
 
-        for (Role currentRole : currentRoles.values()) {
-            if (!newRoleIds.contains(currentRole.getIdLong())) {
-                removedRoles.add(currentRole);
+        List<Role> removedRoles = null;
+        List<Role> addedRoles = null;
+        if (curLen <= 16 && newSize <= 16) {
+            for (int i = 0; i < newSize; i++) {
+                Role newRole = newRoles.get(i);
+                long id = newRole.getIdLong();
+                if (member.getRole(id) == null) {
+                    if (addedRoles == null) {
+                        addedRoles = new ArrayList<>(4);
+                    }
+                    if (!addedRoles.contains(newRole)) {
+                        addedRoles.add(newRole);
+                    }
+                }
+            }
+            for (int j = 0; j < curLen; j++) {
+                Role curRole = currentRoles[j];
+                long id = curRole.getIdLong();
+                boolean kept = false;
+                for (int i = 0; i < newSize; i++) {
+                    if (newRoles.get(i).getIdLong() == id) {
+                        kept = true;
+                        break;
+                    }
+                }
+                if (!kept) {
+                    if (removedRoles == null) {
+                        removedRoles = new ArrayList<>(4);
+                    }
+                    removedRoles.add(curRole);
+                }
+            }
+        } else {
+            LongSet newRoleIds = new LongOpenHashSet(newSize);
+            for (int i = 0; i < newSize; i++) {
+                Role newRole = newRoles.get(i);
+                long id = newRole.getIdLong();
+                if (newRoleIds.add(id) && member.getRole(id) == null) {
+                    if (addedRoles == null) {
+                        addedRoles = new ArrayList<>(4);
+                    }
+                    addedRoles.add(newRole);
+                }
+            }
+            for (int j = 0; j < curLen; j++) {
+                Role currentRole = currentRoles[j];
+                if (!newRoleIds.contains(currentRole.getIdLong())) {
+                    if (removedRoles == null) {
+                        removedRoles = new ArrayList<>(4);
+                    }
+                    removedRoles.add(currentRole);
+                }
             }
         }
 
-        for (Role removed : removedRoles) {
-            currentRoles.remove(removed.getIdLong());
-        }
-        for (Role added : addedRoles) {
-            currentRoles.put(added.getIdLong(), added);
+        if (removedRoles != null || addedRoles != null) {
+            int remCount = removedRoles == null ? 0 : removedRoles.size();
+            int addCount = addedRoles == null ? 0 : addedRoles.size();
+            Role[] next = new Role[curLen - remCount + addCount];
+            int idx = 0;
+            for (int j = 0; j < curLen; j++) {
+                Role r = currentRoles[j];
+                if (removedRoles == null || !removedRoles.contains(r)) {
+                    next[idx++] = r;
+                }
+            }
+            if (addedRoles != null) {
+                for (int i = 0; i < addCount; i++) {
+                    next[idx++] = addedRoles.get(i);
+                }
+            }
+            member.setRoles(idx == next.length ? next : Arrays.copyOf(next, idx));
         }
 
-        if (!removedRoles.isEmpty()) {
+        if (removedRoles != null) {
             getJDA().handleEvent(new GuildMemberRoleRemoveEvent(getJDA(), responseNumber, member, removedRoles));
         }
-        if (!addedRoles.isEmpty()) {
+        if (addedRoles != null) {
             getJDA().handleEvent(new GuildMemberRoleAddEvent(getJDA(), responseNumber, member, addedRoles));
         }
-    }
-
-    public RichCustomEmojiImpl createEmoji(GuildImpl guildObj, DataObject json) {
-        DataArray emojiRoles = json.optArray("roles").orElseGet(DataArray::empty);
-        long emojiId = json.getLong("id");
-        User user = json.isNull("user") ? null : createUser(json.getObject("user"));
-        RichCustomEmojiImpl emojiObj = (RichCustomEmojiImpl) guildObj.getEmojiById(emojiId);
-        if (emojiObj == null) {
-            emojiObj = new RichCustomEmojiImpl(emojiId, guildObj);
-        }
-        Set<Role> roleSet = emojiObj.getRoleSet();
-
-        roleSet.clear();
-        for (int j = 0; j < emojiRoles.length(); j++) {
-            Role role = guildObj.getRoleById(emojiRoles.getString(j));
-            if (role != null) {
-                roleSet.add(role);
-            }
-        }
-        if (user != null) {
-            emojiObj.setOwner(user);
-        }
-        return emojiObj.setName(json.getString("name", ""))
-                .setAnimated(json.getBoolean("animated"))
-                .setManaged(json.getBoolean("managed"))
-                .setAvailable(json.getBoolean("available", true));
     }
 
     public ApplicationEmojiImpl createApplicationEmoji(JDAImpl api, DataObject json, User owner) {
@@ -1433,61 +1684,33 @@ public class EntityBuilder extends AbstractEntityBuilder {
         return createThreadChannel(guild, json, guildId, true);
     }
 
-    public ThreadChannel createThreadChannel(GuildImpl guild, DataObject json, long guildId, boolean modifyCache) {
-        boolean playbackCache = false;
-        long id = json.getUnsignedLong("id");
-        long parentId = json.getUnsignedLong("parent_id");
-
-        if (guild == null) {
-            guild = (GuildImpl) getJDA().getGuildsView().get(guildId);
+    public RichCustomEmojiImpl createEmoji(GuildImpl guildObj, DataObject json) {
+        DataArray emojiRoles = json.isNull("roles") ? null : json.getArray("roles");
+        long emojiId = json.getLong("id");
+        User user = json.isNull("user") ? null : createUser(json.getObject("user"));
+        RichCustomEmojiImpl emojiObj = (RichCustomEmojiImpl) guildObj.getEmojiById(emojiId);
+        if (emojiObj == null) {
+            emojiObj = new RichCustomEmojiImpl(emojiId, guildObj);
         }
-        if (guild == null) {
-            throw new IllegalStateException("Missing guild for id " + Long.toUnsignedString(guildId));
-        }
-
-        IThreadContainer parent = guild.getChannelById(IThreadContainer.class, parentId);
-        if (parent == null) {
-            throw new IllegalArgumentException(MISSING_CHANNEL);
-        }
-
-        ThreadChannelImpl channel = ((ThreadChannelImpl) getJDA().getThreadChannelById(id));
-        if (channel == null) {
-            ChannelCacheViewImpl<GuildChannel> guildThreadView = guild.getChannelView();
-            ChannelCacheViewImpl<Channel> threadView = getJDA().getChannelsView();
-            try (UnlockHook vlock = guildThreadView.writeLock();
-                    UnlockHook jlock = threadView.writeLock()) {
-                ChannelType type = ChannelType.fromId(json.getInt("type"));
-                channel = new ThreadChannelImpl(id, guild, type);
-                if (modifyCache) {
-                    guildThreadView.put(channel);
-                    playbackCache = threadView.put(channel) == null;
+        if (emojiRoles == null || emojiRoles.isEmpty()) {
+            emojiObj.clearRoles();
+        } else {
+            Set<Role> roleSet = emojiObj.getRoleSet();
+            roleSet.clear();
+            for (int j = 0; j < emojiRoles.length(); j++) {
+                Role role = guildObj.getRoleById(emojiRoles.getUnsignedLong(j));
+                if (role != null) {
+                    roleSet.add(role);
                 }
             }
         }
-
-        configureThreadChannel(json, channel);
-
-        if (!json.isNull("applied_tags") && api.isCacheFlagSet(CacheFlag.FORUM_TAGS)) {
-            DataArray array = json.getArray("applied_tags");
-            channel.setAppliedTags(IntStream.range(0, array.length()).mapToLong(array::getUnsignedLong));
+        if (user != null) {
+            emojiObj.setOwner(user);
         }
-
-        channel.setParentChannel(parent);
-
-        // If the bot in the thread already, then create a thread member for the bot.
-        if (!json.isNull("member")) {
-            ThreadMember selfThreadMember =
-                    createThreadMember(channel, guild.getSelfMember(), json.getObject("member"));
-            CacheView.SimpleCacheView<ThreadMember> view = channel.getThreadMemberView();
-            try (UnlockHook lock = view.writeLock()) {
-                view.getMap().put(selfThreadMember.getIdLong(), selfThreadMember);
-            }
-        }
-
-        if (playbackCache) {
-            getJDA().getEventCache().playbackCache(EventCache.Type.CHANNEL, id);
-        }
-        return channel;
+        return emojiObj.setName(json.getString("name", ""))
+                .setAnimated(json.getBoolean("animated"))
+                .setManaged(json.getBoolean("managed"))
+                .setAvailable(json.getBoolean("available", true));
     }
 
     public ThreadMember createThreadMember(GuildImpl guild, ThreadChannelImpl threadChannel, DataObject json) {
@@ -1766,244 +1989,60 @@ public class EntityBuilder extends AbstractEntityBuilder {
         return channel;
     }
 
-    private ReceivedMessage createMessage0(
-            DataObject jsonObject, @Nullable MessageChannel channel, @Nullable GuildImpl guild, boolean gatewayEvent) {
-        MessageType type = MessageType.fromId(jsonObject.getInt("type"));
-        if (type == MessageType.UNKNOWN) {
-            throw new IllegalArgumentException(UNKNOWN_MESSAGE_TYPE);
+    public ThreadChannel createThreadChannel(GuildImpl guild, DataObject json, long guildId, boolean modifyCache) {
+        boolean playbackCache = false;
+        long id = json.getUnsignedLong("id");
+        long parentId = json.getUnsignedLong("parent_id");
+
+        if (guild == null) {
+            guild = (GuildImpl) getJDA().getGuildsView().get(guildId);
+        }
+        if (guild == null) {
+            throw new IllegalStateException("Missing guild for id " + Long.toUnsignedString(guildId));
         }
 
-        long id = jsonObject.getLong("id");
-        DataObject author = jsonObject.getObject("author");
-        long authorId = author.getLong("id");
-        long channelId = jsonObject.getUnsignedLong("channel_id");
-        long guildId = channel instanceof GuildChannel
-                ? ((GuildChannel) channel).getGuild().getIdLong()
-                : jsonObject.getUnsignedLong("guild_id", 0L);
-        MemberImpl member = null;
-
-        // Member details for author
-        if (guild != null && !jsonObject.isNull("member")) {
-            DataObject memberJson = jsonObject.getObject("member");
-            memberJson.put("user", author);
-            member = createMember(guild, memberJson);
-            if (gatewayEvent) {
-                // Update member cache with new information if needed
-                updateMemberCache(member);
-            }
+        IThreadContainer parent = guild.getChannelById(IThreadContainer.class, parentId);
+        if (parent == null) {
+            throw new IllegalArgumentException(MISSING_CHANNEL);
         }
 
-        String content = jsonObject.getString("content", "");
-        boolean fromWebhook = jsonObject.hasKey("webhook_id");
-        long applicationId = jsonObject.getUnsignedLong("application_id", 0);
-        boolean pinned = jsonObject.getBoolean("pinned");
-        boolean tts = jsonObject.getBoolean("tts");
-        boolean mentionsEveryone = jsonObject.getBoolean("mention_everyone");
-        OffsetDateTime editTime = jsonObject.isNull("edited_timestamp")
-                ? null
-                : OffsetDateTime.parse(jsonObject.getString("edited_timestamp"));
-        String nonce =
-                jsonObject.isNull("nonce") ? null : jsonObject.get("nonce").toString();
-        int flags = jsonObject.getInt("flags", 0);
-
-        // Message Author
-        User user;
-        if (guild != null) {
-            if (member == null) {
-                member = (MemberImpl) guild.getMemberById(authorId);
-            }
-            user = member != null ? member.getUser() : null;
-            if (user == null) {
-                if (fromWebhook || !gatewayEvent) {
-                    user = createUser(author);
-                } else {
-                    // NOTE: Intentionally do not update member cache here,
-                    // since this is likely caused by a ban message race-condition
-                    member = createMember(
-                            guild, DataObject.empty().put("user", author).put("roles", DataArray.empty()));
-                    user = member.getUser();
-                    LOG.debug(
-                            "Received a message from a guild without an attached member, assuming empty roles. Message: {}",
-                            JDALogger.getLazyString(jsonObject::toPrettyString));
-                }
-            }
-        } else if (channel instanceof PrivateChannel) {
-            // Assume private channel
-            if (authorId == getJDA().getSelfUser().getIdLong()) {
-                user = getJDA().getSelfUser();
-            } else {
-                // PrivateChannel.getUser() can produce null, see docs
-                user = ((PrivateChannel) channel).getUser();
-                if (user == null) {
-                    user = createUser(author);
-                }
-            }
-        } else {
-            user = createUser(author);
-        }
-
-        if (gatewayEvent && !fromWebhook) { // update the user information on message receive
-            updateUser((UserImpl) user, author);
-        }
-
-        // Message Reference (Reply or Pin)
-        Message referencedMessage = null;
-        if (!jsonObject.isNull("referenced_message")) {
-            DataObject referenceJson = jsonObject.getObject("referenced_message");
-            try {
-                referencedMessage = createMessage0(referenceJson, channel, guild, false);
-            } catch (IllegalArgumentException ex) {
-                // We can just discard the message for some trivial cases
-                if (UNKNOWN_MESSAGE_TYPE.equals(ex.getMessage())) {
-                    LOG.debug(
-                            "Received referenced message with unknown type. Type: {}",
-                            referenceJson.getInt("type", -1));
-                } else if (MISSING_CHANNEL.equals(ex.getMessage())) {
-                    LOG.debug(
-                            "Received referenced message with unknown channel. channel_id: {} Type: {}",
-                            referenceJson.getUnsignedLong("channel_id", 0),
-                            referenceJson.getInt("type", -1));
-                } else {
-                    throw ex;
+        ThreadChannelImpl channel = ((ThreadChannelImpl) getJDA().getThreadChannelById(id));
+        if (channel == null) {
+            ChannelCacheViewImpl<GuildChannel> guildThreadView = guild.getChannelView();
+            ChannelCacheViewImpl<Channel> threadView = getJDA().getChannelsView();
+            try (UnlockHook vlock = guildThreadView.writeLock();
+                    UnlockHook jlock = threadView.writeLock()) {
+                ChannelType type = ChannelType.fromId(json.getInt("type"));
+                channel = new ThreadChannelImpl(id, guild, type);
+                if (modifyCache) {
+                    guildThreadView.put(channel);
+                    playbackCache = threadView.put(channel) == null;
                 }
             }
         }
 
-        MessageReference messageReference = null;
-        MessageReference finalReference = null;
-        if (!jsonObject.isNull("message_reference")) {
-            DataObject messageReferenceJson = jsonObject.getObject("message_reference");
+        configureThreadChannel(json, channel);
 
-            messageReference = new MessageReference(
-                    messageReferenceJson.getInt("type", -1),
-                    messageReferenceJson.getLong("message_id", 0),
-                    messageReferenceJson.getLong("channel_id", 0),
-                    messageReferenceJson.getLong("guild_id", 0),
-                    referencedMessage,
-                    api);
-
-            finalReference = messageReference;
+        if (!json.isNull("applied_tags") && api.isCacheFlagSet(CacheFlag.FORUM_TAGS)) {
+            channel.setAppliedTags(json.getArray("applied_tags"));
         }
 
-        // Application command and component replies
-        @SuppressWarnings("deprecation")
-        Message.Interaction messageInteraction = null;
-        if (!jsonObject.isNull("interaction")) {
-            messageInteraction = createMessageInteraction(guild, jsonObject.getObject("interaction"));
+        channel.setParentChannel(parent);
+
+        // If the bot in the thread already, then create a thread member for the bot.
+        if (!json.isNull("member")) {
+            ThreadMember selfThreadMember =
+                    createThreadMember(channel, guild.getSelfMember(), json.getObject("member"));
+            CacheView.SimpleCacheView<ThreadMember> view = channel.getThreadMemberView();
+            try (UnlockHook lock = view.writeLock()) {
+                view.getMap().put(selfThreadMember.getIdLong(), selfThreadMember);
+            }
         }
 
-        Message.InteractionMetadata interactionMetadata = null;
-        if (!jsonObject.isNull("interaction_metadata")) {
-            interactionMetadata = createMessageInteractionMetadata(jsonObject.getObject("interaction_metadata"));
+        if (playbackCache) {
+            getJDA().getEventCache().playbackCache(EventCache.Type.CHANNEL, id);
         }
-
-        // Lazy Mention parsing and caching (includes reply mentions)
-        Mentions mentions = new MessageMentionsImpl(
-                api,
-                guild,
-                content,
-                mentionsEveryone,
-                jsonObject.getArray("mentions"),
-                jsonObject.getArray("mention_roles"));
-
-        ThreadChannel startedThread = null;
-        if (guild != null && !jsonObject.isNull("thread")) {
-            startedThread = createThreadChannel(guild, jsonObject.getObject("thread"), guild.getIdLong());
-        }
-
-        int position = jsonObject.getInt("position", -1);
-
-        if (api.isLazyMessages()) {
-            return new LazyReceivedMessage(
-                    id,
-                    channelId,
-                    guildId,
-                    api,
-                    guild,
-                    channel,
-                    type,
-                    messageReference,
-                    fromWebhook,
-                    applicationId,
-                    tts,
-                    pinned,
-                    content,
-                    nonce,
-                    user,
-                    member,
-                    editTime,
-                    mentions,
-                    flags,
-                    messageInteraction,
-                    interactionMetadata,
-                    startedThread,
-                    position,
-                    jsonObject,
-                    this,
-                    finalReference);
-        }
-
-        // Message accessories (eager evaluation)
-        MessageChannel tmpChannel = channel; // because java
-        List<Message.Attachment> attachments = map(jsonObject, "attachments", this::createMessageAttachment);
-        List<MessageEmbed> embeds = map(jsonObject, "embeds", this::createMessageEmbed);
-        List<MessageReaction> reactions =
-                map(jsonObject, "reactions", (obj) -> createMessageReaction(tmpChannel, channelId, id, obj));
-        List<StickerItem> stickers = map(jsonObject, "sticker_items", this::createStickerItem);
-        List<MessageTopLevelComponentUnion> components = map(
-                jsonObject,
-                "components",
-                (obj) -> DEFAULT_COMPONENT_DESERIALIZER.deserializeAs(MessageTopLevelComponentUnion.class, obj));
-
-        MessagePoll poll = jsonObject
-                .optObject("poll")
-                .map(EntityBuilder::createMessagePoll)
-                .orElse(null);
-
-        MessageActivity activity = null;
-        if (!jsonObject.isNull("activity")) {
-            activity = createMessageActivity(jsonObject);
-        }
-
-        List<MessageSnapshot> snapshots = List.of();
-        if (finalReference != null) {
-            MessageReference ref = finalReference;
-            snapshots =
-                    map(jsonObject, "message_snapshots", (obj) -> createMessageSnapshot(ref, obj.getObject("message")));
-        }
-
-        return new ReceivedMessage(
-                id,
-                channelId,
-                guildId,
-                api,
-                guild,
-                channel,
-                type,
-                messageReference,
-                fromWebhook,
-                applicationId,
-                tts,
-                pinned,
-                content,
-                nonce,
-                user,
-                member,
-                activity,
-                poll,
-                editTime,
-                mentions,
-                reactions,
-                attachments,
-                embeds,
-                stickers,
-                components,
-                snapshots,
-                flags,
-                messageInteraction,
-                interactionMetadata,
-                startedThread,
-                position);
+        return channel;
     }
 
     public MessageReaction createMessageReaction(MessageChannel chan, long channelId, long messageId, DataObject obj) {
@@ -2178,32 +2217,250 @@ public class EntityBuilder extends AbstractEntityBuilder {
         return new StickerItemImpl(id, format, name);
     }
 
-    public RichStickerImpl createRichSticker(DataObject content) {
-        long id = content.getLong("id");
-        String name = content.getString("name");
-        Sticker.StickerFormat format = Sticker.StickerFormat.fromId(content.getInt("format_type"));
-        Sticker.Type type = Sticker.Type.fromId(content.getInt("type", -1));
-
-        String description = content.getString("description", "");
-        Set<String> tags = Set.of();
-        if (!content.isNull("tags")) {
-            String[] array = content.getString("tags").split(",\\s*");
-            tags = Helpers.setOf(array);
+    private ReceivedMessage createMessage0(
+            DataObject jsonObject, @Nullable MessageChannel channel, @Nullable GuildImpl guild, boolean gatewayEvent) {
+        MessageType type = MessageType.fromId(jsonObject.getInt("type"));
+        if (type == MessageType.UNKNOWN) {
+            throw new IllegalArgumentException(UNKNOWN_MESSAGE_TYPE);
         }
 
-        switch (type) {
-            case GUILD:
-                boolean available = content.getBoolean("available");
-                long guildId = content.getUnsignedLong("guild_id", 0L);
-                User owner = content.isNull("user") ? null : createUser(content.getObject("user"));
-                return new GuildStickerImpl(id, format, name, tags, description, available, guildId, api, owner);
-            case STANDARD:
-                long packId = content.getUnsignedLong("pack_id", 0L);
-                int sortValue = content.getInt("sort_value", -1);
-                return new StandardStickerImpl(id, format, name, tags, description, packId, sortValue);
-            default:
-                throw new IllegalArgumentException("Unknown sticker type. Type: " + type + " JSON: " + content);
+        long id = jsonObject.getLong("id");
+        DataObject author = jsonObject.getObject("author");
+        long authorId = author.getLong("id");
+        long channelId = jsonObject.getUnsignedLong("channel_id");
+        long guildId = channel instanceof GuildChannel
+                ? ((GuildChannel) channel).getGuild().getIdLong()
+                : jsonObject.getUnsignedLong("guild_id", 0L);
+        MemberImpl member = null;
+        boolean updatedUser = false;
+
+        // Member details for author
+        if (guild != null && !jsonObject.isNull("member")) {
+            DataObject memberJson = jsonObject.getObject("member");
+            memberJson.put("user", author);
+            member = createMember(guild, memberJson);
+            updatedUser = true;
+            if (gatewayEvent) {
+                // Update member cache with new information if needed
+                updateMemberCache(member);
+            }
         }
+
+        String content = jsonObject.getString("content", "");
+        boolean fromWebhook = jsonObject.hasKey("webhook_id");
+        long applicationId = jsonObject.getUnsignedLong("application_id", 0);
+        boolean pinned = jsonObject.getBoolean("pinned");
+        boolean tts = jsonObject.getBoolean("tts");
+        boolean mentionsEveryone = jsonObject.getBoolean("mention_everyone");
+        OffsetDateTime editTime = jsonObject.isNull("edited_timestamp")
+                ? null
+                : OffsetDateTime.parse(jsonObject.getString("edited_timestamp"));
+        String nonce =
+                jsonObject.isNull("nonce") ? null : jsonObject.get("nonce").toString();
+        int flags = jsonObject.getInt("flags", 0);
+
+        // Message Author
+        User user;
+        if (guild != null) {
+            if (member == null) {
+                member = (MemberImpl) guild.getMemberById(authorId);
+            }
+            user = member != null ? member.getUser() : null;
+            if (user == null) {
+                if (fromWebhook || !gatewayEvent) {
+                    user = createUser(author);
+                    updatedUser = true;
+                } else {
+                    // NOTE: Intentionally do not update member cache here,
+                    // since this is likely caused by a ban message race-condition
+                    member = createMember(
+                            guild, DataObject.empty().put("user", author).put("roles", DataArray.empty()));
+                    user = member.getUser();
+                    updatedUser = true;
+                    LOG.debug(
+                            "Received a message from a guild without an attached member, assuming empty roles. Message: {}",
+                            JDALogger.getLazyString(jsonObject::toPrettyString));
+                }
+            }
+        } else if (channel instanceof PrivateChannel) {
+            // Assume private channel
+            if (authorId == getJDA().getSelfUser().getIdLong()) {
+                user = getJDA().getSelfUser();
+            } else {
+                // PrivateChannel.getUser() can produce null, see docs
+                user = ((PrivateChannel) channel).getUser();
+                if (user == null) {
+                    user = createUser(author);
+                    updatedUser = true;
+                }
+            }
+        } else {
+            user = createUser(author);
+            updatedUser = true;
+        }
+
+        if (gatewayEvent && !fromWebhook && !updatedUser) { // update the user information on message receive
+            updateUser((UserImpl) user, author);
+        }
+
+        // Message Reference (Reply or Pin)
+        Message referencedMessage = null;
+        if (!jsonObject.isNull("referenced_message")) {
+            DataObject referenceJson = jsonObject.getObject("referenced_message");
+            try {
+                referencedMessage = createMessage0(referenceJson, channel, guild, false);
+            } catch (IllegalArgumentException ex) {
+                // We can just discard the message for some trivial cases
+                if (UNKNOWN_MESSAGE_TYPE.equals(ex.getMessage())) {
+                    LOG.debug(
+                            "Received referenced message with unknown type. Type: {}",
+                            referenceJson.getInt("type", -1));
+                } else if (MISSING_CHANNEL.equals(ex.getMessage())) {
+                    LOG.debug(
+                            "Received referenced message with unknown channel. channel_id: {} Type: {}",
+                            referenceJson.getUnsignedLong("channel_id", 0),
+                            referenceJson.getInt("type", -1));
+                } else {
+                    throw ex;
+                }
+            }
+        }
+
+        MessageReference messageReference = null;
+        MessageReference finalReference = null;
+        if (!jsonObject.isNull("message_reference")) {
+            DataObject messageReferenceJson = jsonObject.getObject("message_reference");
+
+            messageReference = new MessageReference(
+                    messageReferenceJson.getInt("type", -1),
+                    messageReferenceJson.getLong("message_id", 0),
+                    messageReferenceJson.getLong("channel_id", 0),
+                    messageReferenceJson.getLong("guild_id", 0),
+                    referencedMessage,
+                    api);
+
+            finalReference = messageReference;
+        }
+
+        // Application command and component replies
+        @SuppressWarnings("deprecation")
+        Message.Interaction messageInteraction = null;
+        if (!jsonObject.isNull("interaction")) {
+            messageInteraction = createMessageInteraction(guild, jsonObject.getObject("interaction"));
+        }
+
+        Message.InteractionMetadata interactionMetadata = null;
+        if (!jsonObject.isNull("interaction_metadata")) {
+            interactionMetadata = createMessageInteractionMetadata(jsonObject.getObject("interaction_metadata"));
+        }
+
+        // Lazy Mention parsing and caching (includes reply mentions)
+        Mentions mentions = new MessageMentionsImpl(
+                api,
+                guild,
+                content,
+                mentionsEveryone,
+                jsonObject.getArray("mentions"),
+                jsonObject.getArray("mention_roles"));
+
+        ThreadChannel startedThread = null;
+        if (guild != null && !jsonObject.isNull("thread")) {
+            startedThread = createThreadChannel(guild, jsonObject.getObject("thread"), guild.getIdLong());
+        }
+
+        int position = jsonObject.getInt("position", -1);
+
+        if (api.isLazyMessages()) {
+            return new LazyReceivedMessage(
+                    id,
+                    channelId,
+                    guildId,
+                    api,
+                    guild,
+                    channel,
+                    type,
+                    messageReference,
+                    fromWebhook,
+                    applicationId,
+                    tts,
+                    pinned,
+                    content,
+                    nonce,
+                    user,
+                    member,
+                    editTime,
+                    mentions,
+                    flags,
+                    messageInteraction,
+                    interactionMetadata,
+                    startedThread,
+                    position,
+                    jsonObject,
+                    this,
+                    finalReference);
+        }
+
+        // Message accessories (eager evaluation)
+        MessageChannel tmpChannel = channel; // because java
+        List<Message.Attachment> attachments = map(jsonObject, "attachments", this::createMessageAttachment);
+        List<MessageEmbed> embeds = map(jsonObject, "embeds", this::createMessageEmbed);
+        List<MessageReaction> reactions =
+                map(jsonObject, "reactions", (obj) -> createMessageReaction(tmpChannel, channelId, id, obj));
+        List<StickerItem> stickers = map(jsonObject, "sticker_items", this::createStickerItem);
+        List<MessageTopLevelComponentUnion> components = map(
+                jsonObject,
+                "components",
+                (obj) -> DEFAULT_COMPONENT_DESERIALIZER.deserializeAs(MessageTopLevelComponentUnion.class, obj));
+
+        MessagePoll poll = jsonObject
+                .optObject("poll")
+                .map(EntityBuilder::createMessagePoll)
+                .orElse(null);
+
+        MessageActivity activity = null;
+        if (!jsonObject.isNull("activity")) {
+            activity = createMessageActivity(jsonObject);
+        }
+
+        List<MessageSnapshot> snapshots = List.of();
+        if (finalReference != null) {
+            MessageReference ref = finalReference;
+            snapshots =
+                    map(jsonObject, "message_snapshots", (obj) -> createMessageSnapshot(ref, obj.getObject("message")));
+        }
+
+        return new ReceivedMessage(
+                id,
+                channelId,
+                guildId,
+                api,
+                guild,
+                channel,
+                type,
+                messageReference,
+                fromWebhook,
+                applicationId,
+                tts,
+                pinned,
+                content,
+                nonce,
+                user,
+                member,
+                activity,
+                poll,
+                editTime,
+                mentions,
+                reactions,
+                attachments,
+                embeds,
+                stickers,
+                components,
+                snapshots,
+                flags,
+                messageInteraction,
+                interactionMetadata,
+                startedThread,
+                position);
     }
 
     public StickerPack createStickerPack(DataObject content) {
@@ -2311,37 +2568,29 @@ public class EntityBuilder extends AbstractEntityBuilder {
         return new MessageSnapshot(type, mentions, editTime, content, attachments, embeds, components, stickers, flags);
     }
 
-    @Nullable
-    public PermissionOverride createPermissionOverride(DataObject override, IPermissionContainerMixin<?> chan) {
-        int type = override.getInt("type");
-        long id = override.getLong("id");
-        boolean role = type == 0;
-        if (role && chan.getGuild().getRoleById(id) == null) {
-            throw new NoSuchElementException(
-                    "Attempted to create a PermissionOverride for a non-existent role! JSON: " + override);
-        }
-        if (!role && type != 1) {
-            throw new IllegalArgumentException("Provided with an unknown PermissionOverride type! JSON: " + override);
-        }
-        if (!role && id != api.getSelfUser().getIdLong() && !api.isCacheFlagSet(CacheFlag.MEMBER_OVERRIDES)) {
-            return null;
-        }
+    public RichStickerImpl createRichSticker(DataObject content) {
+        long id = content.getLong("id");
+        String name = content.getString("name");
+        Sticker.StickerFormat format = Sticker.StickerFormat.fromId(content.getInt("format_type"));
+        Sticker.Type type = Sticker.Type.fromId(content.getInt("type", -1));
 
-        long allow = override.getLong("allow");
-        long deny = override.getLong("deny");
-        // Don't cache empty @everyone overrides, they ruin our sync check
-        if (id == chan.getGuild().getIdLong() && (allow | deny) == 0L) {
-            return null;
-        }
+        String description = content.getString("description", "");
+        String rawTags = content.getString("tags", null);
+        Set<String> tags = parseCommaTags(rawTags);
 
-        PermissionOverrideImpl permOverride =
-                (PermissionOverrideImpl) chan.getPermissionOverrideMap().get(id);
-        if (permOverride == null) {
-            permOverride = new PermissionOverrideImpl(chan, id, role);
-            chan.getPermissionOverrideMap().put(id, permOverride);
+        switch (type) {
+            case GUILD:
+                boolean available = content.getBoolean("available");
+                long guildId = content.getUnsignedLong("guild_id", 0L);
+                User owner = content.isNull("user") ? null : createUser(content.getObject("user"));
+                return new GuildStickerImpl(id, format, name, tags, description, available, guildId, api, owner);
+            case STANDARD:
+                long packId = content.getUnsignedLong("pack_id", 0L);
+                int sortValue = content.getInt("sort_value", -1);
+                return new StandardStickerImpl(id, format, name, tags, description, packId, sortValue);
+            default:
+                throw new IllegalArgumentException("Unknown sticker type. Type: " + type + " JSON: " + content);
         }
-
-        return permOverride.setAllow(allow).setDeny(deny);
     }
 
     public WebhookImpl createWebhook(DataObject object) {
@@ -2859,14 +3108,66 @@ public class EntityBuilder extends AbstractEntityBuilder {
         return changesList.stream().collect(Collectors.toMap(AuditLogChange::getKey, UnaryOperator.identity()));
     }
 
+    @Nullable
+    public PermissionOverride createPermissionOverride(DataObject override, IPermissionContainerMixin<?> chan) {
+        int type = override.getInt("type");
+        long id = override.getLong("id");
+        boolean role = type == 0;
+        if (role && chan.getGuild().getRoleById(id) == null) {
+            throw new NoSuchElementException(
+                    "Attempted to create a PermissionOverride for a non-existent role! JSON: " + override);
+        }
+        if (!role && type != 1) {
+            throw new IllegalArgumentException("Provided with an unknown PermissionOverride type! JSON: " + override);
+        }
+        if (!role && id != api.getSelfUser().getIdLong() && !api.isCacheFlagSet(CacheFlag.MEMBER_OVERRIDES)) {
+            return null;
+        }
+
+        long allow = override.getLong("allow");
+        long deny = override.getLong("deny");
+        // Don't cache empty @everyone overrides, they ruin our sync check
+        if (id == chan.getGuild().getIdLong() && (allow | deny) == 0L) {
+            return null;
+        }
+
+        PermissionOverrideImpl permOverride =
+                (PermissionOverrideImpl) chan.getPermissionOverrideMapReadOnly().get(id);
+        if (permOverride == null) {
+            permOverride = new PermissionOverrideImpl(chan, id, role);
+            chan.getPermissionOverrideMap().put(id, permOverride);
+        }
+
+        return permOverride.setAllow(allow).setDeny(deny);
+    }
+
     <T> List<T> map(DataObject jsonObject, String key, Function<DataObject, T> convert) {
-        if (jsonObject.isNull(key)) {
+        Object raw = jsonObject.toMap().get(key);
+        if (raw instanceof List<?> list) {
+            if (list.isEmpty()) {
+                return List.of();
+            }
+        } else if (!(raw instanceof SerializableArray)) {
             return List.of();
         }
 
         DataArray arr = jsonObject.getArray(key);
-        List<T> mappedObjects = new ArrayList<>(arr.length());
-        for (int i = 0; i < arr.length(); i++) {
+        int len = arr.length();
+        if (len == 0) {
+            return List.of();
+        }
+        if (len == 1) {
+            DataObject obj = arr.getObject(0);
+            try {
+                T result = convert.apply(obj);
+                return result != null ? List.of(result) : List.of();
+            } catch (Exception e) {
+                LOG.error("Failed to parse element in {} with content {}", key, obj, e);
+                return List.of();
+            }
+        }
+        List<T> mappedObjects = new ArrayList<>(len);
+        for (int i = 0; i < len; i++) {
             DataObject obj = arr.getObject(i);
             try {
                 T result = convert.apply(obj);
@@ -2878,6 +3179,6 @@ public class EntityBuilder extends AbstractEntityBuilder {
             }
         }
 
-        return mappedObjects;
+        return mappedObjects.isEmpty() ? List.of() : List.copyOf(mappedObjects);
     }
 }
