@@ -16,6 +16,10 @@
 
 package net.dv8tion.jda.test;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocator;
@@ -27,8 +31,10 @@ import net.dv8tion.jda.api.sharding.DefaultShardManagerBuilder;
 import net.dv8tion.jda.api.sharding.ShardManager;
 import net.dv8tion.jda.api.utils.FileProxy;
 import net.dv8tion.jda.api.utils.NettyConfig;
+import net.dv8tion.jda.api.utils.SocketTransport;
 import net.dv8tion.jda.internal.utils.config.ThreadingConfig;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 import reactor.netty.http.client.HttpClient;
@@ -50,8 +56,14 @@ public class NettyConfigTest {
     @Test
     void testDefaultValues() {
         NettyConfig config = NettyConfig.getDefault();
-        assertThat(config.getByteBufAllocator()).isSameAs(PooledByteBufAllocator.DEFAULT);
-        assertThat(config.isUseNativeTransport()).isTrue();
+        assertThat(config.getByteBufAllocator()).isSameAs(NettyConfig.DEFAULT_ALLOCATOR);
+        assertThat(config.getByteBufAllocator()).isInstanceOf(PooledByteBufAllocator.class);
+        PooledByteBufAllocator pooled = (PooledByteBufAllocator) NettyConfig.DEFAULT_ALLOCATOR;
+        assertThat(pooled.metric().numHeapArenas()).isBetween(1, 2);
+        assertThat(pooled.metric().numDirectArenas()).isBetween(2, 4);
+        assertThat(pooled.metric().chunkSize()).isEqualTo(1024 * 1024);
+        assertThat(config.getTransport()).isNull();
+        assertThat(config.getResolvedTransport()).isNotNull();
         assertThat(config.isTcpNoDelay()).isTrue();
         assertThat(config.getWebsocketEventLoopThreads()).isEqualTo(NettyConfig.DEFAULT_WEBSOCKET_EVENT_LOOP_THREADS);
         assertThat(config.getHttpClientEventLoopThreads())
@@ -67,7 +79,7 @@ public class NettyConfigTest {
         assertThat(config.getLoopResources()).isNull();
         assertThat(config.getConnectionProvider()).isNull();
         assertThat(config.getHttpClient()).isNotNull();
-        assertThat(config.getMaxConnectionIdleTime()).isEqualTo(Duration.ofSeconds(60));
+        assertThat(config.getMaxConnectionIdleTime()).isEqualTo(Duration.ofSeconds(30));
         assertThat(config.getMaxConnectionLifeTime()).isEqualTo(Duration.ofMinutes(5));
         assertThat(config.isHttpCompression()).isTrue();
         assertThat(config.isHttpClientCompression()).isTrue();
@@ -109,10 +121,11 @@ public class NettyConfigTest {
     void testNettyConfigConstructor() {
         EventLoopGroup wsGroup = new NioEventLoopGroup(1);
         EventLoopGroup httpGroup = new NioEventLoopGroup(1);
+        NettyConfig config = null;
         try {
-            NettyConfig config = new NettyConfig(
+            config = new NettyConfig(
                     UnpooledByteBufAllocator.DEFAULT,
-                    false,
+                    SocketTransport.NIO,
                     false,
                     2,
                     4,
@@ -126,7 +139,8 @@ public class NettyConfigTest {
                     null);
 
             assertThat(config.getByteBufAllocator()).isSameAs(UnpooledByteBufAllocator.DEFAULT);
-            assertThat(config.isUseNativeTransport()).isFalse();
+            assertThat(config.getTransport()).isEqualTo(SocketTransport.NIO);
+            assertThat(config.getResolvedTransport()).isEqualTo(SocketTransport.NIO);
             assertThat(config.isTcpNoDelay()).isFalse();
             assertThat(config.getWebsocketEventLoopThreads()).isEqualTo(2);
             assertThat(config.getHttpClientEventLoopThreads()).isEqualTo(4);
@@ -138,6 +152,9 @@ public class NettyConfigTest {
             assertThat(config.getAudioEventLoopThreads()).isEqualTo(0);
             assertThat(config.getAudioLoopGroup()).isSameAs(wsGroup);
         } finally {
+            if (config != null) {
+                config.close();
+            }
             wsGroup.shutdownGracefully();
             httpGroup.shutdownGracefully();
         }
@@ -194,7 +211,7 @@ public class NettyConfigTest {
         try {
             NettyConfig config = new NettyConfig(
                     PooledByteBufAllocator.DEFAULT,
-                    true,
+                    null,
                     true,
                     1,
                     1,
@@ -235,10 +252,10 @@ public class NettyConfigTest {
 
             assertThatIllegalArgumentException()
                     .isThrownBy(() ->
-                            new NettyConfig(null, true, true, 0, 1, 1000, 1000, 1000, null, null, null, null, null));
+                            new NettyConfig(null, null, true, 0, 1, 1000, 1000, 1000, null, null, null, null, null));
             assertThatIllegalArgumentException()
                     .isThrownBy(() ->
-                            new NettyConfig(null, true, true, 1, 0, 1000, 1000, 1000, null, null, null, null, null));
+                            new NettyConfig(null, null, true, 1, 0, 1000, 1000, 1000, null, null, null, null, null));
         } finally {
             config.close();
         }
@@ -250,7 +267,7 @@ public class NettyConfigTest {
         try {
             JDABuilder builder = JDABuilder.createDefault("test.token")
                     .setByteBufAllocator(UnpooledByteBufAllocator.DEFAULT)
-                    .setUseNativeTransport(false)
+                    .setSocketTransport(SocketTransport.NIO)
                     .setTcpNoDelay(false)
                     .setHttpCompression(false)
                     .setWebsocketEventLoopThreadCount(2)
@@ -272,7 +289,7 @@ public class NettyConfigTest {
         try {
             DefaultShardManagerBuilder builder = DefaultShardManagerBuilder.createDefault("test.token")
                     .setByteBufAllocator(UnpooledByteBufAllocator.DEFAULT)
-                    .setUseNativeTransport(false)
+                    .setSocketTransport(SocketTransport.NIO)
                     .setTcpNoDelay(false)
                     .setHttpClientCompression(false)
                     .setWebsocketEventLoopThreadCount(2)
@@ -287,7 +304,8 @@ public class NettyConfigTest {
                 NettyConfig config = manager.getNettyConfig();
                 assertThat(config).isNotNull();
                 assertThat(config.getByteBufAllocator()).isSameAs(UnpooledByteBufAllocator.DEFAULT);
-                assertThat(config.isUseNativeTransport()).isFalse();
+                assertThat(config.getTransport()).isEqualTo(SocketTransport.NIO);
+                assertThat(config.getResolvedTransport()).isEqualTo(SocketTransport.NIO);
                 assertThat(config.isTcpNoDelay()).isFalse();
                 assertThat(config.getWebsocketEventLoopThreads()).isEqualTo(2);
                 assertThat(config.getHttpClientEventLoopThreads()).isEqualTo(4);
@@ -308,10 +326,10 @@ public class NettyConfigTest {
 
     @Test
     void testGlobalAllocator() {
-        // Defaults to high-performance DEFAULT_ALLOCATOR (PooledByteBufAllocator.DEFAULT)
+        // Defaults to high-performance DEFAULT_ALLOCATOR
         NettyConfig.setGlobalAllocator(null);
         assertThat(NettyConfig.getGlobalAllocator()).isSameAs(NettyConfig.DEFAULT_ALLOCATOR);
-        assertThat(NettyConfig.getGlobalAllocator()).isSameAs(PooledByteBufAllocator.DEFAULT);
+        assertThat(NettyConfig.getGlobalAllocator()).isInstanceOf(PooledByteBufAllocator.class);
 
         // Switch to UnpooledByteBufAllocator safely
         NettyConfig.setGlobalAllocator(UnpooledByteBufAllocator.DEFAULT);
@@ -324,7 +342,7 @@ public class NettyConfigTest {
         // Instance allocator change synchronizes global allocator
         NettyConfig config = NettyConfig.getDefault();
         try {
-            assertThat(config.getByteBufAllocator()).isSameAs(PooledByteBufAllocator.DEFAULT);
+            assertThat(config.getByteBufAllocator()).isSameAs(NettyConfig.DEFAULT_ALLOCATOR);
             config.setByteBufAllocator(UnpooledByteBufAllocator.DEFAULT);
             assertThat(config.getByteBufAllocator()).isSameAs(UnpooledByteBufAllocator.DEFAULT);
             assertThat(NettyConfig.getGlobalAllocator()).isSameAs(UnpooledByteBufAllocator.DEFAULT);
@@ -382,8 +400,8 @@ public class NettyConfigTest {
             FileProxy.resetDefaultHttpClient(client);
             // Resetting with null should unconditionally succeed
             FileProxy.setDefaultHttpClient(client);
-            FileProxy.resetDefaultHttpClient(null);
         } finally {
+            FileProxy.resetDefaultHttpClient(null);
             config.close();
         }
     }
@@ -450,7 +468,7 @@ public class NettyConfigTest {
     @Test
     void testDedicatedAudioEventLoopThreads() {
         NettyConfig config = new NettyConfig(
-                null, true, true, 1, 2, 2, 10000, 65536 * 1024, 65536, null, null, null, null, null, null);
+                null, null, true, 1, 2, 2, 10000, 65536 * 1024, 65536, null, null, null, null, null, null);
         try {
             assertThat(config.getAudioEventLoopThreads()).isEqualTo(2);
             assertThat(config.getAudioLoopGroup()).isNotNull();
@@ -467,11 +485,56 @@ public class NettyConfigTest {
         EventLoopGroup audioGroup = new NioEventLoopGroup(1);
         try {
             NettyConfig config = new NettyConfig(
-                    null, true, true, 1, 2, 0, 10000, 65536 * 1024, 65536, null, null, audioGroup, null, null, null);
+                    null, null, true, 1, 2, 0, 10000, 65536 * 1024, 65536, null, null, audioGroup, null, null, null);
             assertThat(config.getAudioLoopGroup()).isSameAs(audioGroup);
             config.close();
         } finally {
             audioGroup.shutdownGracefully();
+        }
+    }
+
+    @Test
+    void testUnsupportedTransportLogsErrorAndFallsBackToNio() {
+        SocketTransport unsupported = null;
+        for (SocketTransport candidate : SocketTransport.values()) {
+            if (!candidate.isAvailable()) {
+                unsupported = candidate;
+                break;
+            }
+        }
+        if (unsupported == null) {
+            return;
+        }
+
+        Logger logger = (Logger) LoggerFactory.getLogger(SocketTransport.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            NettyConfig autoConfig = new NettyConfig();
+            try {
+                assertThat(autoConfig.getTransport()).isNull();
+                assertThat(autoConfig.getResolvedTransport()).isNotNull();
+                assertThat(appender.list).noneMatch(e -> e.getLevel() == Level.ERROR);
+            } finally {
+                autoConfig.close();
+            }
+
+            NettyConfig fallbackConfig = new NettyConfig(
+                    null, unsupported, true, 1, 1, 10000, 65536 * 1024, 65536, null, null, null, null, null);
+            try {
+                assertThat(fallbackConfig.getTransport()).isEqualTo(unsupported);
+                assertThat(fallbackConfig.getResolvedTransport()).isEqualTo(SocketTransport.NIO);
+                assertThat(appender.list)
+                        .filteredOn(e -> e.getLevel() == Level.ERROR)
+                        .hasSize(1)
+                        .first()
+                        .satisfies(e -> assertThat(e.getFormattedMessage()).contains("falling back to NIO"));
+            } finally {
+                fallbackConfig.close();
+            }
+        } finally {
+            logger.detachAppender(appender);
         }
     }
 }
