@@ -21,11 +21,9 @@ import net.dv8tion.jda.api.utils.AttachmentProxy;
 import net.dv8tion.jda.internal.utils.Checks;
 import org.jetbrains.annotations.Unmodifiable;
 
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.EnumSet;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -158,6 +156,8 @@ public interface ResolvedMedia {
          */
         IS_ANIMATED(0);
 
+        private static final ResolvedMediaFlag[] VALUES = values();
+
         private final int value;
 
         ResolvedMediaFlag(int offset) {
@@ -175,9 +175,16 @@ public interface ResolvedMedia {
          */
         @Nonnull
         public static EnumSet<ResolvedMediaFlag> fromBitField(int bitfield) {
-            return Arrays.stream(ResolvedMediaFlag.values())
-                    .filter(e -> (e.value & bitfield) > 0)
-                    .collect(Collectors.toCollection(() -> EnumSet.noneOf(ResolvedMediaFlag.class)));
+            EnumSet<ResolvedMediaFlag> set = EnumSet.noneOf(ResolvedMediaFlag.class);
+            if (bitfield == 0) {
+                return set;
+            }
+            for (ResolvedMediaFlag flag : VALUES) {
+                if ((flag.value & bitfield) != 0) {
+                    set.add(flag);
+                }
+            }
+            return set;
         }
 
         /**

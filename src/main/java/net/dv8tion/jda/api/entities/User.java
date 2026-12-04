@@ -503,6 +503,25 @@ public interface User extends UserSnowflake {
          */
         public static final UserFlag[] EMPTY_FLAGS = new UserFlag[0];
 
+        private static final UserFlag[] VALUES = values();
+        private static final UserFlag[] BY_OFFSET = buildOffsetTable();
+
+        private static UserFlag[] buildOffsetTable() {
+            int maxOffset = 0;
+            for (UserFlag flag : VALUES) {
+                if (flag.offset > maxOffset) {
+                    maxOffset = flag.offset;
+                }
+            }
+            UserFlag[] table = new UserFlag[maxOffset + 1];
+            for (UserFlag flag : VALUES) {
+                if (flag.offset >= 0) {
+                    table[flag.offset] = flag;
+                }
+            }
+            return table;
+        }
+
         private final int offset;
         private final int raw;
         private final String name;
@@ -525,12 +544,11 @@ public interface User extends UserSnowflake {
          */
         @Nonnull
         public static UserFlag getFromOffset(int offset) {
-            for (UserFlag flag : values()) {
-                if (flag.offset == offset) {
-                    return flag;
-                }
+            if (offset < 0 || offset >= BY_OFFSET.length) {
+                return UNKNOWN;
             }
-            return UNKNOWN;
+            UserFlag flag = BY_OFFSET[offset];
+            return flag != null ? flag : UNKNOWN;
         }
 
         /**
@@ -549,9 +567,15 @@ public interface User extends UserSnowflake {
             if (flags == 0) {
                 return foundFlags; // empty
             }
-            for (UserFlag flag : values()) {
-                if (flag != UNKNOWN && (flags & flag.raw) == flag.raw) {
-                    foundFlags.add(flag);
+            int remaining = flags;
+            while (remaining != 0) {
+                int bit = Integer.numberOfTrailingZeros(remaining);
+                remaining &= remaining - 1;
+                if (bit < BY_OFFSET.length) {
+                    UserFlag flag = BY_OFFSET[bit];
+                    if (flag != null) {
+                        foundFlags.add(flag);
+                    }
                 }
             }
 

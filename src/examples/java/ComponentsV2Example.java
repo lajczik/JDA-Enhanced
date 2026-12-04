@@ -115,16 +115,16 @@ import javax.annotation.Nonnull;
  * @see MediaGalleryItem
  */
 public class ComponentsV2Example extends ListenerAdapter {
-    private static ApplicationEmoji backEmoji;
+    private static volatile ApplicationEmoji backEmoji;
 
     public static void main(String[] args) throws IOException {
         JDA jda = JDABuilder.createLight("YOUR_BOT_TOKEN_HERE", EnumSet.noneOf(GatewayIntent.class))
-                .addEventListeners(new ComponentsV2Example())
                 .build();
 
         List<ApplicationEmoji> applicationEmojis =
                 jda.retrieveApplicationEmojis().complete();
         backEmoji = getOrCreateEmoji(jda, applicationEmojis, "/back.png");
+        jda.addEventListener(new ComponentsV2Example());
 
         // Send the new set of commands to Discord;
         // this will override any existing global commands with the new set provided here
@@ -213,7 +213,9 @@ public class ComponentsV2Example extends ListenerAdapter {
                 Separator.createDivider(Separator.Spacing.SMALL),
                 ActionRow.of(
                         Button.secondary("previous", "⬅ Social Space"),
-                        Button.success("back", "Back").withEmoji(backEmoji),
+                        backEmoji != null
+                                ? Button.success("back", "Back").withEmoji(backEmoji)
+                                : Button.success("back", "Back"),
                         Button.secondary("next", "Prairie Village ➡")),
                 Separator.createDivider(Separator.Spacing.SMALL),
                 ActionRow.of(StringSelectMenu.create("area")

@@ -106,7 +106,9 @@ import net.dv8tion.jda.internal.utils.ClassWalker;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -137,8 +139,17 @@ import javax.annotation.Nonnull;
  */
 public abstract class ListenerAdapter implements EventListener {
     private static final MethodHandles.Lookup lookup = MethodHandles.lookup();
+    private static final MethodType INVOKER_TYPE =
+            MethodType.methodType(void.class, ListenerAdapter.class, GenericEvent.class);
+    private static final MethodHandle[] EMPTY_HANDLES = new MethodHandle[0];
     private static final ConcurrentMap<Class<?>, MethodHandle> methods = new ConcurrentHashMap<>();
     private static final Set<Class<?>> unresolved;
+    private static final ClassValue<ConcurrentMap<Class<?>, MethodHandle[]>> DISPATCH_CACHE = new ClassValue<>() {
+        @Override
+        protected ConcurrentMap<Class<?>, MethodHandle[]> computeValue(Class<?> type) {
+            return new ConcurrentHashMap<>();
+        }
+    };
 
     static {
         unresolved = ConcurrentHashMap.newKeySet();
@@ -151,15 +162,65 @@ public abstract class ListenerAdapter implements EventListener {
                 );
     }
 
+    private static final MethodHandle GENERIC_EVENT_HANDLE = findDirectVirtual("onGenericEvent", GenericEvent.class);
+    private static final MethodHandle GENERIC_UPDATE_HANDLE = findDirectVirtual("onGenericUpdate", UpdateEvent.class);
+
     private static MethodHandle findMethod(Class<?> clazz) {
         String name = clazz.getSimpleName();
+        if (!name.endsWith("Event") || name.length() <= "Event".length()) {
+            return null;
+        }
         MethodType type = MethodType.methodType(Void.TYPE, clazz);
         try {
             name = "on" + name.substring(0, name.length() - "Event".length());
-            return lookup.findVirtual(ListenerAdapter.class, name, type);
+            return lookup.findVirtual(ListenerAdapter.class, name, type).asType(INVOKER_TYPE);
         } catch (NoSuchMethodException | IllegalAccessException ignored) {
         } // this means this is probably a custom event!
         return null;
+    }
+
+    private static boolean isOverridden(Class<?> listenerClass, String name, Class<?> paramType) {
+        try {
+            return listenerClass.getMethod(name, paramType).getDeclaringClass() != ListenerAdapter.class;
+        } catch (NoSuchMethodException ignored) {
+            return false;
+        }
+    }
+
+    private static MethodHandle findDirectVirtual(String name, Class<?> paramType) {
+        try {
+            return lookup.findVirtual(ListenerAdapter.class, name, MethodType.methodType(void.class, paramType))
+                    .asType(INVOKER_TYPE);
+        } catch (NoSuchMethodException | IllegalAccessException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static MethodHandle[] resolveHandles(Class<?> listenerClass, Class<?> eventClass) {
+        List<MethodHandle> resolved = new ArrayList<>(4);
+        if (isOverridden(listenerClass, "onGenericEvent", GenericEvent.class)) {
+            resolved.add(GENERIC_EVENT_HANDLE);
+        }
+        if (UpdateEvent.class.isAssignableFrom(eventClass)
+                && isOverridden(listenerClass, "onGenericUpdate", UpdateEvent.class)) {
+            resolved.add(GENERIC_UPDATE_HANDLE);
+        }
+        for (Class<?> clazz : ClassWalker.getHierarchy(eventClass, GenericEvent.class)) {
+            if (unresolved.contains(clazz)) {
+                continue;
+            }
+            MethodHandle mh = methods.computeIfAbsent(clazz, ListenerAdapter::findMethod);
+            if (mh == null) {
+                unresolved.add(clazz);
+                continue;
+            }
+            String simpleName = clazz.getSimpleName();
+            String methodName = "on" + simpleName.substring(0, simpleName.length() - "Event".length());
+            if (isOverridden(listenerClass, methodName, clazz)) {
+                resolved.add(mh);
+            }
+        }
+        return resolved.isEmpty() ? EMPTY_HANDLES : resolved.toArray(EMPTY_HANDLES);
     }
 
     public void onGenericEvent(@Nonnull GenericEvent event) {}
@@ -699,23 +760,13 @@ public abstract class ListenerAdapter implements EventListener {
 
     @Override
     public final void onEvent(@Nonnull GenericEvent event) {
-        onGenericEvent(event);
-        if (event instanceof UpdateEvent) {
-            onGenericUpdate((UpdateEvent<?, ?>) event);
-        }
-
-        for (Class<?> clazz : ClassWalker.range(event.getClass(), GenericEvent.class)) {
-            if (unresolved.contains(clazz)) {
-                continue;
-            }
-            MethodHandle mh = methods.computeIfAbsent(clazz, ListenerAdapter::findMethod);
-            if (mh == null) {
-                unresolved.add(clazz);
-                continue;
-            }
-
+        Class<?> listenerClass = getClass();
+        MethodHandle[] handles = DISPATCH_CACHE
+                .get(listenerClass)
+                .computeIfAbsent(event.getClass(), ec -> resolveHandles(listenerClass, ec));
+        for (int i = 0; i < handles.length; i++) {
             try {
-                mh.invoke(this, event);
+                handles[i].invokeExact(this, event);
             } catch (Throwable throwable) {
                 if (throwable instanceof RuntimeException) {
                     throw (RuntimeException) throwable;

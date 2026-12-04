@@ -75,6 +75,8 @@ public enum DiscordLocale {
         this.nativeName = nativeName;
     }
 
+    private static final DiscordLocale[] VALUES = values();
+
     /**
      * Converts the provided locale tag (such as {@code en-GB} or {@code fr}) to the enum constant
      *
@@ -86,7 +88,7 @@ public enum DiscordLocale {
     public static DiscordLocale from(@Nonnull String localeTag) {
         Checks.notNull(localeTag, "Locale tag");
 
-        for (DiscordLocale discordLocale : values()) {
+        for (DiscordLocale discordLocale : VALUES) {
             if (discordLocale.locale.equals(localeTag)) {
                 return discordLocale;
             }

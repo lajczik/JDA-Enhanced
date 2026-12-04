@@ -39,6 +39,8 @@ public enum AttachmentFlag {
     IS_ANIMATED(5),
     ;
 
+    private static final AttachmentFlag[] VALUES = values();
+
     private final int raw;
 
     AttachmentFlag(int offset) {
@@ -56,7 +58,7 @@ public enum AttachmentFlag {
     @Nonnull
     public static EnumSet<AttachmentFlag> fromBitField(int bitset) {
         EnumSet<AttachmentFlag> flags = EnumSet.noneOf(AttachmentFlag.class);
-        for (AttachmentFlag flag : values()) {
+        for (AttachmentFlag flag : VALUES) {
             if ((flag.getRaw() & bitset) == flag.getRaw()) {
                 flags.add(flag);
             }

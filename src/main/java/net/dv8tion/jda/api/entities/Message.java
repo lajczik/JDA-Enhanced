@@ -84,7 +84,6 @@ import java.time.OffsetDateTime;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 import javax.annotation.CheckReturnValue;
 import javax.annotation.Nonnull;
@@ -2664,6 +2663,8 @@ public interface Message extends ISnowflake, Formattable {
          */
         IS_COMPONENTS_V2(15);
 
+        private static final MessageFlag[] VALUES = values();
+
         private final int value;
 
         MessageFlag(int offset) {
@@ -2681,10 +2682,16 @@ public interface Message extends ISnowflake, Formattable {
          */
         @Nonnull
         public static EnumSet<MessageFlag> fromBitField(int bitfield) {
-            Set<MessageFlag> set = Arrays.stream(MessageFlag.values())
-                    .filter(e -> (e.value & bitfield) > 0)
-                    .collect(Collectors.toSet());
-            return set.isEmpty() ? EnumSet.noneOf(MessageFlag.class) : EnumSet.copyOf(set);
+            EnumSet<MessageFlag> set = EnumSet.noneOf(MessageFlag.class);
+            if (bitfield == 0) {
+                return set;
+            }
+            for (MessageFlag flag : VALUES) {
+                if ((flag.value & bitfield) != 0) {
+                    set.add(flag);
+                }
+            }
+            return set;
         }
 
         /**

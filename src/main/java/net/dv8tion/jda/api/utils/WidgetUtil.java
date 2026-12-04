@@ -16,9 +16,12 @@
 
 package net.dv8tion.jda.api.utils;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelOption;
 import io.netty.handler.codec.http.HttpHeaderNames;
-import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpMethod;
+import io.netty.util.ReferenceCountUtil;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Widget;
@@ -31,6 +34,7 @@ import net.dv8tion.jda.internal.utils.Helpers;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
+import reactor.netty.http.HttpProtocol;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.resources.ConnectionProvider;
 
@@ -55,34 +59,18 @@ public class WidgetUtil {
     public static final String WIDGET_URL = RestConfig.DEFAULT_BASE_URL + "guilds/%s/widget.json";
     public static final String WIDGET_HTML =
             "<iframe src=\"https://discord.com/widget?id=%s&theme=%s\" width=\"%d\" height=\"%d\" allowtransparency=\"true\" frameborder=\"0\"></iframe>";
-    /**
-     * Makes a GET request to get the information for a Guild's widget. This
-     * widget (if available) contains information about the guild, including the
-     * Guild's name, an invite code (if set), a list of voice channels, and a
-     * list of online members (plus the voice states of any members in voice
-     * channels).
-     *
-     * <p>This Widget can be obtained from any valid guild ID that has
-     * it enabled; no accounts need to be on the server to access this information.
-     *
-     * @param guildId
-     * The id of the Guild
-     * @throws UncheckedIOException
-     * If an I/O error occurs
-     * @throws RateLimitedException
-     * If the request was rate limited, <b>respect the timeout</b>!
-     * @return {@code null} if the provided guild ID is not a valid Discord guild ID
-     * <br>a Widget object with null fields and isAvailable() returning
-     * false if the guild ID is valid but the guild in question does not
-     * have the widget enabled
-     * <br>a filled-in Widget object if the guild ID is valid and the guild
-     * in question has the widget enabled.
-     */
+
     private static final HttpClient DEFAULT_HTTP_CLIENT = HttpClient.create(ConnectionProvider.builder("JDA-Widget")
                     .maxConnections(64)
                     .pendingAcquireTimeout(Duration.ofSeconds(45))
                     .maxIdleTime(Duration.ofSeconds(10))
+                    .evictInBackground(Duration.ofSeconds(10), Schedulers.single())
                     .build())
+            .protocol(HttpProtocol.HTTP11, HttpProtocol.H2)
+            .responseTimeout(Duration.ofSeconds(20))
+            .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, NettyConfig.DEFAULT_CONNECT_TIMEOUT_MILLIS)
+            .option(ChannelOption.TCP_NODELAY, true)
+            .option(ChannelOption.SO_KEEPALIVE, true)
             .compress(true);
 
     /**
@@ -258,8 +246,7 @@ public class WidgetUtil {
                 .request(HttpMethod.GET)
                 .uri(String.format(WIDGET_URL, guildId))
                 .send((req, out) -> {
-                    req.header(HttpHeaderNames.USER_AGENT, RestConfig.USER_AGENT)
-                            .header(HttpHeaderNames.ACCEPT_ENCODING, HttpHeaderValues.GZIP);
+                    req.header(HttpHeaderNames.USER_AGENT, RestConfig.USER_AGENT);
                     return out;
                 })
                 .responseSingle((response, byteBufMono) -> {
@@ -270,13 +257,13 @@ public class WidgetUtil {
                     if (code == 403) {
                         return byteBufMono.ignoreElement().then(Mono.just((Widget) new WidgetImpl(guildId)));
                     }
-                    return byteBufMono.map(buf -> {
+                    return byteBufMono.defaultIfEmpty(Unpooled.EMPTY_BUFFER).map(buf -> {
                         if (code == 200) {
-                            return (Widget) new WidgetImpl(DataObject.fromJson(buf));
+                            return (Widget) new WidgetImpl(DataObject.fromJson(buf, false));
                         } else if (code == 429) {
                             long retryAfter = 0;
                             try {
-                                retryAfter = DataObject.fromJson(buf).getLong("retry_after");
+                                retryAfter = DataObject.fromJson(buf, false).getLong("retry_after");
                             } catch (Exception ignored) {
                             }
                             throw new RuntimeException(new RateLimitedException(WIDGET_URL, retryAfter));
@@ -286,7 +273,8 @@ public class WidgetUtil {
                         }
                     });
                 })
-                .publishOn(finalScheduler);
+                .publishOn(finalScheduler)
+                .doOnDiscard(ByteBuf.class, ReferenceCountUtil::safeRelease);
     }
 
     /**
@@ -303,9 +291,28 @@ public class WidgetUtil {
         return getWidgetAsMono(guildId).toFuture();
     }
 
+    /**
+     * Makes a GET request to get the information for a Guild's widget. This
+     * widget (if available) contains information about the guild, including the
+     * Guild's name, an invite code (if set), a list of voice channels, and a
+     * list of online members (plus the voice states of any members in voice
+     * channels).
+     *
+     * <p>This Widget can be obtained from any valid guild ID that has
+     * it enabled; no accounts need to be on the server to access this information.
+     *
+     * @param guildId The id of the Guild
+     * @return {@code null} if the provided guild ID is not a valid Discord guild ID
+     * <br>a Widget object with null fields and isAvailable() returning
+     * false if the guild ID is valid but the guild in question does not
+     * have the widget enabled
+     * <br>a filled-in Widget object if the guild ID is valid and the guild
+     * in question has the widget enabled.
+     * @throws UncheckedIOException If an I/O error occurs
+     * @throws RateLimitedException If the request was rate limited, <b>respect the timeout</b>!
+     */
     @Nullable
     public static Widget getWidget(long guildId) throws RateLimitedException {
-        Checks.notNull(guildId, "GuildId");
 
         try {
             return getWidgetAsMono(guildId).block();

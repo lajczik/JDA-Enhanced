@@ -81,6 +81,26 @@ public enum ChannelType {
      */
     UNKNOWN(Channel.class, -1, -2);
 
+    private static final ChannelType[] VALUES = values();
+    private static final ChannelType[] BY_ID = buildLookupTable();
+
+    private static ChannelType[] buildLookupTable() {
+        int maxId = 0;
+        for (ChannelType type : VALUES) {
+            if (type.id > maxId) {
+                maxId = type.id;
+            }
+        }
+        ChannelType[] table = new ChannelType[maxId + 1];
+        java.util.Arrays.fill(table, UNKNOWN);
+        for (ChannelType type : VALUES) {
+            if (type.id >= 0) {
+                table[type.id] = type;
+            }
+        }
+        return table;
+    }
+
     private final int sortBucket;
     private final int id;
     private final boolean isGuild;
@@ -115,12 +135,7 @@ public enum ChannelType {
      */
     @Nonnull
     public static ChannelType fromId(int id) {
-        for (ChannelType type : values()) {
-            if (type.id == id) {
-                return type;
-            }
-        }
-        return UNKNOWN;
+        return id >= 0 && id < BY_ID.length ? BY_ID[id] : UNKNOWN;
     }
 
     /**
@@ -132,7 +147,7 @@ public enum ChannelType {
     @Nonnull
     public static EnumSet<ChannelType> fromSortBucket(int bucket) {
         EnumSet<ChannelType> types = EnumSet.noneOf(ChannelType.class);
-        for (ChannelType type : values()) {
+        for (ChannelType type : VALUES) {
             if (type.getSortBucket() == bucket) {
                 types.add(type);
             }

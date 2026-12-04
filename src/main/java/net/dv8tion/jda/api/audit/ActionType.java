@@ -740,6 +740,8 @@ public enum ActionType {
 
     UNKNOWN(-1, TargetType.UNKNOWN);
 
+    private static final ActionType[] VALUES = values();
+
     private final int key;
     private final TargetType target;
 
@@ -750,7 +752,7 @@ public enum ActionType {
 
     @Nonnull
     public static ActionType from(int key) {
-        for (ActionType type : values()) {
+        for (ActionType type : VALUES) {
             if (type.key == key) {
                 return type;
             }

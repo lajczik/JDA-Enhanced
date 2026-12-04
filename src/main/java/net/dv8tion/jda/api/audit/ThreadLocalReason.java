@@ -60,19 +60,22 @@ import javax.annotation.Nullable;
  * @see ThreadLocal
  */
 public final class ThreadLocalReason {
-    private static ThreadLocal<String> currentReason;
+    private static final ThreadLocal<String> CURRENT_REASON = new ThreadLocal<>();
 
     private ThreadLocalReason() {
         throw new UnsupportedOperationException();
     }
 
+    private static final Closable NOOP_CLOSABLE = new Closable() {
+        @Override
+        public void close() {}
+    };
+
     /**
      * Resets the currently set thread-local reason, if present.
      */
     public static void resetCurrent() {
-        if (currentReason != null) {
-            currentReason.remove();
-        }
+        CURRENT_REASON.remove();
     }
 
     /**
@@ -82,7 +85,7 @@ public final class ThreadLocalReason {
      */
     @Nullable
     public static String getCurrent() {
-        return currentReason == null ? null : currentReason.get();
+        return CURRENT_REASON.get();
     }
 
     /**
@@ -93,12 +96,9 @@ public final class ThreadLocalReason {
      */
     public static void setCurrent(@Nullable String reason) {
         if (reason != null) {
-            if (currentReason == null) {
-                currentReason = new ThreadLocal<>();
-            }
-            currentReason.set(reason);
-        } else if (currentReason != null) {
-            currentReason.remove();
+            CURRENT_REASON.set(reason);
+        } else {
+            CURRENT_REASON.remove();
         }
     }
 
@@ -113,6 +113,9 @@ public final class ThreadLocalReason {
      */
     @Nonnull
     public static Closable closable(@Nullable String reason) {
+        if (reason == null && getCurrent() == null) {
+            return NOOP_CLOSABLE;
+        }
         return new ThreadLocalReason.Closable(reason);
     }
 
@@ -131,6 +134,10 @@ public final class ThreadLocalReason {
      */
     public static class Closable implements AutoCloseable {
         private final String previous;
+
+        private Closable() {
+            this.previous = null;
+        }
 
         public Closable(@Nullable String reason) {
             this.previous = getCurrent();

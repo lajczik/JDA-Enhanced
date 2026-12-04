@@ -41,16 +41,40 @@ public enum MediaType {
     DIGEST("multipart/digest"),
     PARALLEL("multipart/parallel");
 
+    private static final MediaType[] VALUES = values();
+
     private final String value;
+    private final String baseMime;
     private final String type;
     private final String subtype;
 
     MediaType(@Nonnull String value) {
         this.value = value;
-        String raw = value.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
-        String[] parts = raw.split("/", 2);
-        this.type = parts[0];
-        this.subtype = parts.length > 1 ? parts[1] : "";
+        String raw = extractBase(value);
+        this.baseMime = raw;
+        int slash = raw.indexOf('/');
+        if (slash >= 0) {
+            this.type = raw.substring(0, slash);
+            this.subtype = raw.substring(slash + 1);
+        } else {
+            this.type = raw;
+            this.subtype = "";
+        }
+    }
+
+    private static String extractBase(String value) {
+        int end = value.indexOf(';');
+        if (end < 0) {
+            end = value.length();
+        }
+        int start = 0;
+        while (start < end && value.charAt(start) <= ' ') {
+            start++;
+        }
+        while (end > start && value.charAt(end - 1) <= ' ') {
+            end--;
+        }
+        return value.substring(start, end).toLowerCase(Locale.ROOT);
     }
 
     @Nullable
@@ -58,14 +82,36 @@ public enum MediaType {
         if (value == null || value.isEmpty()) {
             return null;
         }
-        String normalized = value.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
-        for (MediaType mediaType : values()) {
-            String candidate = mediaType.value.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
-            if (candidate.equals(normalized)) {
+        int end = value.indexOf(';');
+        if (end < 0) {
+            end = value.length();
+        }
+        int start = 0;
+        while (start < end && value.charAt(start) <= ' ') {
+            start++;
+        }
+        while (end > start && value.charAt(end - 1) <= ' ') {
+            end--;
+        }
+        int len = end - start;
+        for (MediaType mediaType : VALUES) {
+            String base = mediaType.baseMime;
+            if (base.length() == len && equalsAsciiIgnoreCase(value, start, base, len)) {
                 return mediaType;
             }
         }
         return OCTET;
+    }
+
+    private static boolean equalsAsciiIgnoreCase(String value, int start, String lowerAscii, int len) {
+        for (int i = 0; i < len; i++) {
+            char c1 = value.charAt(start + i);
+            char c2 = lowerAscii.charAt(i);
+            if (c1 != c2 && !(c2 >= 'a' && c2 <= 'z' && (c1 | 0x20) == c2)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Nonnull

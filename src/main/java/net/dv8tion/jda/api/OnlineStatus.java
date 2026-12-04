@@ -51,6 +51,8 @@ public enum OnlineStatus {
      */
     UNKNOWN("");
 
+    private static final OnlineStatus[] VALUES = values();
+
     private final String key;
 
     OnlineStatus(String key) {
@@ -68,12 +70,25 @@ public enum OnlineStatus {
      */
     @Nonnull
     public static OnlineStatus fromKey(@Nonnull String key) {
-        for (OnlineStatus onlineStatus : values()) {
-            if (onlineStatus.key.equalsIgnoreCase(key)) {
-                return onlineStatus;
-            }
+        switch (key) {
+            case "online":
+                return ONLINE;
+            case "idle":
+                return IDLE;
+            case "dnd":
+                return DO_NOT_DISTURB;
+            case "offline":
+                return OFFLINE;
+            case "invisible":
+                return INVISIBLE;
+            default:
+                for (OnlineStatus onlineStatus : VALUES) {
+                    if (onlineStatus.key.equalsIgnoreCase(key)) {
+                        return onlineStatus;
+                    }
+                }
+                return UNKNOWN;
         }
-        return UNKNOWN;
     }
 
     /**

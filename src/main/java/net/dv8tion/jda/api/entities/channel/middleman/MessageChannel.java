@@ -1003,8 +1003,11 @@ public interface MessageChannel extends Channel, Formattable {
 
         JDAImpl jda = (JDAImpl) getJDA();
         Route.CompiledRoute route = Route.Messages.GET_MESSAGE.compile(getId(), messageId);
-        return new RestActionImpl<>(jda, route, (response, request) -> jda.getEntityBuilder()
-                .createMessageWithChannel(response.getObject(), MessageChannel.this, false));
+        return new RestActionImpl<>(
+                jda,
+                route,
+                (response, request) -> jda.getEntityBuilder()
+                        .createMessageWithChannel(response.getObject(), MessageChannel.this, false));
     }
 
     /**

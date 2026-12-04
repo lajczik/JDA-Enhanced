@@ -35,19 +35,25 @@ public enum Compression {
     /** Use Zstandard streaming compression */
     ZSTD("zstd-stream");
 
+    private static final boolean ZSTD_SUPPORTED = checkZstdSupported();
+
     private final String key;
 
     Compression(String key) {
         this.key = key;
     }
 
-    private static boolean isZstdSupported() {
+    private static boolean checkZstdSupported() {
         try {
             Class.forName("com.github.luben.zstd.ZstdDecompressCtx");
             return true;
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static boolean isZstdSupported() {
+        return ZSTD_SUPPORTED;
     }
 
     /**

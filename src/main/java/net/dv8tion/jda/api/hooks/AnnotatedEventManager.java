@@ -23,10 +23,13 @@ import net.dv8tion.jda.internal.utils.JDALogger;
 import org.jetbrains.annotations.Unmodifiable;
 import org.slf4j.Logger;
 
-import java.lang.reflect.InvocationTargetException;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 import javax.annotation.Nonnull;
 
@@ -57,9 +60,14 @@ import javax.annotation.Nonnull;
  */
 public class AnnotatedEventManager implements IEventManager {
     private static final Logger LOGGER = JDALogger.getLog(AnnotatedEventManager.class);
+    private static final MethodHandles.Lookup LOOKUP = MethodHandles.lookup();
+    private static final MethodType INVOKER_TYPE = MethodType.methodType(void.class, GenericEvent.class);
+    private static final MethodHandle[] EMPTY_INVOKERS = new MethodHandle[0];
+
     private final Object mutex = new Object();
     private final Set<Object> listeners = new HashSet<>();
-    private volatile Map<Class<?>, Map<Object, List<Method>>> methods = Map.of();
+    private volatile Map<Class<?>, List<MethodHandle>> methods = Map.of();
+    private volatile ConcurrentHashMap<Class<?>, MethodHandle[]> dispatchCache = new ConcurrentHashMap<>();
 
     @Override
     public void register(@Nonnull Object listener) {
@@ -104,36 +112,42 @@ public class AnnotatedEventManager implements IEventManager {
 
     @Override
     public void handle(@Nonnull GenericEvent event) {
-        Map<Class<?>, Map<Object, List<Method>>> methodsSnapshot = this.methods;
-        for (Class<?> eventClass : ClassWalker.walk(event.getClass())) {
-            Map<Object, List<Method>> listeners = methodsSnapshot.get(eventClass);
-            if (listeners != null) {
-                listeners.forEach((key, value) -> value.forEach(method -> {
-                    try {
-                        method.setAccessible(true);
-                        method.invoke(key, event);
-                    } catch (IllegalAccessException | InvocationTargetException e1) {
-                        JDAImpl.LOG.error("Couldn't access annotated EventListener method", e1);
-                    } catch (Throwable throwable) {
-                        JDAImpl.LOG.error("One of the EventListeners had an uncaught exception", throwable);
-                        if (throwable instanceof Error) {
-                            throw (Error) throwable;
-                        }
-                    }
-                }));
+        Map<Class<?>, List<MethodHandle>> methodsSnapshot = this.methods;
+        if (methodsSnapshot.isEmpty()) {
+            return;
+        }
+        MethodHandle[] invokers = this.dispatchCache.computeIfAbsent(event.getClass(), ec -> {
+            List<MethodHandle> resolved = new ArrayList<>();
+            for (Class<?> eventClass : ClassWalker.getHierarchy(ec, Object.class)) {
+                List<MethodHandle> handlers = methodsSnapshot.get(eventClass);
+                if (handlers != null) {
+                    resolved.addAll(handlers);
+                }
+            }
+            return resolved.isEmpty() ? EMPTY_INVOKERS : resolved.toArray(EMPTY_INVOKERS);
+        });
+        for (int i = 0; i < invokers.length; i++) {
+            try {
+                invokers[i].invokeExact(event);
+            } catch (Throwable throwable) {
+                JDAImpl.LOG.error("One of the EventListeners had an uncaught exception", throwable);
+                if (throwable instanceof Error) {
+                    throw (Error) throwable;
+                }
             }
         }
     }
 
     private void updateMethods() {
-        Map<Class<?>, Map<Object, List<Method>>> newMethods = new HashMap<>();
+        Map<Class<?>, List<MethodHandle>> newMethods = new HashMap<>();
         for (Object listener : listeners) {
             registerListenerMethods(newMethods, listener);
         }
-        this.methods = Collections.unmodifiableMap(newMethods);
+        this.methods = newMethods.isEmpty() ? Map.of() : Collections.unmodifiableMap(newMethods);
+        this.dispatchCache = new ConcurrentHashMap<>();
     }
 
-    private void registerListenerMethods(Map<Class<?>, Map<Object, List<Method>>> targetMethods, Object listener) {
+    private void registerListenerMethods(Map<Class<?>, List<MethodHandle>> targetMethods, Object listener) {
         boolean isClass = listener instanceof Class;
         Class<?> c = isClass ? (Class<?>) listener : listener.getClass();
         Method[] allMethods = c.getDeclaredMethods();
@@ -142,7 +156,8 @@ public class AnnotatedEventManager implements IEventManager {
                 continue;
             }
             // Skip member methods if listener is a Class
-            if (isClass && !Modifier.isStatic(m.getModifiers())) {
+            boolean isStatic = Modifier.isStatic(m.getModifiers());
+            if (isClass && !isStatic) {
                 continue;
             }
 
@@ -155,11 +170,19 @@ public class AnnotatedEventManager implements IEventManager {
                 continue;
             }
 
-            Class<?> eventClass = parameterTypes[0];
-            targetMethods
-                    .computeIfAbsent(eventClass, k -> new HashMap<>())
-                    .computeIfAbsent(listener, k -> new ArrayList<>())
-                    .add(m);
+            try {
+                m.setAccessible(true);
+                MethodHandle mh = LOOKUP.unreflect(m);
+                if (!isStatic) {
+                    mh = mh.bindTo(listener);
+                }
+                mh = mh.asType(INVOKER_TYPE);
+                targetMethods
+                        .computeIfAbsent(parameterTypes[0], k -> new ArrayList<>())
+                        .add(mh);
+            } catch (IllegalAccessException e1) {
+                JDAImpl.LOG.error("Couldn't access annotated EventListener method", e1);
+            }
         }
     }
 }

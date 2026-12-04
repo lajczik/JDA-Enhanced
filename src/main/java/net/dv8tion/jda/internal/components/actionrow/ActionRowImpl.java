@@ -32,11 +32,7 @@ import net.dv8tion.jda.internal.utils.Checks;
 import net.dv8tion.jda.internal.utils.EntityString;
 import net.dv8tion.jda.internal.utils.Helpers;
 
-import java.util.ArrayList;
-import java.util.Collection;
-import java.util.List;
-import java.util.Map;
-import java.util.stream.Collectors;
+import java.util.*;
 
 import javax.annotation.Nonnull;
 
@@ -106,25 +102,31 @@ public class ActionRowImpl extends AbstractComponentImpl
     }
 
     private static void checkIsValid(Collection<? extends ActionRowChildComponent> components) {
-        Map<Component.Type, List<ActionRowChildComponent>> groups =
-                components.stream().collect(Collectors.groupingBy(Component::getType));
-        // TODO: You can't mix components right now but maybe in the future, we need to check back
-        // on this when that happens
-        if (groups.size() > 1) {
-            throw new IllegalArgumentException(
-                    "Cannot create action row containing different component types! Provided: " + groups.keySet());
+        Component.Type singleType = null;
+        int count = 0;
+        for (ActionRowChildComponent component : components) {
+            Component.Type type = component.getType();
+            if (singleType == null) {
+                singleType = type;
+            } else if (singleType != type) {
+                Set<Component.Type> types = EnumSet.of(singleType, type);
+                for (ActionRowChildComponent remaining : components) {
+                    types.add(remaining.getType());
+                }
+                throw new IllegalArgumentException(
+                        "Cannot create action row containing different component types! Provided: " + types);
+            }
+            count++;
         }
 
-        for (Map.Entry<Component.Type, List<ActionRowChildComponent>> entry : groups.entrySet()) {
-            Component.Type type = entry.getKey();
-            List<ActionRowChildComponent> list = entry.getValue();
-            int maxAllowed = ActionRow.getMaxAllowed(type);
+        if (singleType != null) {
+            int maxAllowed = ActionRow.getMaxAllowed(singleType);
             Checks.check(
-                    list.size() <= maxAllowed,
+                    count <= maxAllowed,
                     "Cannot create an action row with more than %d %s! Provided: %d",
                     maxAllowed,
-                    type.name(),
-                    list.size());
+                    singleType.name(),
+                    count);
         }
     }
 

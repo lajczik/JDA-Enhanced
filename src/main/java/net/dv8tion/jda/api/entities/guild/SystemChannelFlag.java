@@ -61,6 +61,8 @@ public enum SystemChannelFlag {
      */
     SUPPRESS_ROLE_SUBSCRIPTION_PURCHASE_NOTIFICATION_REPLIES(5);
 
+    private static final SystemChannelFlag[] VALUES = values();
+
     private final int rawValue;
 
     SystemChannelFlag(int offset) {
@@ -78,7 +80,7 @@ public enum SystemChannelFlag {
     @Nonnull
     public static EnumSet<SystemChannelFlag> getFlags(int raw) {
         EnumSet<SystemChannelFlag> enumSet = EnumSet.noneOf(SystemChannelFlag.class);
-        for (SystemChannelFlag flag : SystemChannelFlag.values()) {
+        for (SystemChannelFlag flag : VALUES) {
             if ((flag.rawValue & raw) != 0) {
                 enumSet.add(flag);
             }

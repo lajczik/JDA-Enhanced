@@ -19,11 +19,7 @@ package net.dv8tion.jda.api.utils.messages;
 import net.dv8tion.jda.api.components.Component;
 import net.dv8tion.jda.api.components.MessageTopLevelComponent;
 import net.dv8tion.jda.api.components.MessageTopLevelComponentUnion;
-import net.dv8tion.jda.api.entities.IMentionable;
-import net.dv8tion.jda.api.entities.Message;
-import net.dv8tion.jda.api.entities.MessageEmbed;
-import net.dv8tion.jda.api.entities.Role;
-import net.dv8tion.jda.api.entities.User;
+import net.dv8tion.jda.api.entities.*;
 import net.dv8tion.jda.api.utils.AttachedFile;
 import net.dv8tion.jda.internal.components.utils.ComponentsUtil;
 import net.dv8tion.jda.internal.utils.Checks;
@@ -50,9 +46,9 @@ import javax.annotation.Nullable;
 public abstract class AbstractMessageBuilder<T, R extends AbstractMessageBuilder<T, R>> implements MessageRequest<R> {
     protected static boolean isDefaultUseComponentsV2 = false;
 
-    protected final List<MessageEmbed> embeds = new ArrayList<>(Message.MAX_EMBED_COUNT);
-    protected final List<MessageTopLevelComponentUnion> components = new ArrayList<>(Message.MAX_COMPONENT_COUNT);
-    protected final StringBuilder content = new StringBuilder(Message.MAX_CONTENT_LENGTH);
+    protected final List<MessageEmbed> embeds = new ArrayList<>(0);
+    protected final List<MessageTopLevelComponentUnion> components = new ArrayList<>(0);
+    protected final StringBuilder content = new StringBuilder(64);
     protected AllowedMentionsData mentions = new AllowedMentionsData();
     protected int messageFlags;
 
@@ -87,10 +83,26 @@ public abstract class AbstractMessageBuilder<T, R extends AbstractMessageBuilder
         return (R) this;
     }
 
+    /**
+     * Sets the {@link User Users}, {@link Member Members} and {@link Role Roles} that should be pinged,
+     * even when they would not be pinged otherwise according to the Set of allowed mention types.
+     * <br>On other types of {@link IMentionable}, this does nothing.
+     * <br>This will replace any previously configured user and role mentions.
+     *
+     * <p><b>Note:</b> When a User/Member is whitelisted this way, then parsing of User mentions is automatically disabled (same applies to Roles).
+     * <br>Also note that whitelisting users or roles implicitly disables parsing of other mentions, if not otherwise set via
+     * {@link #setDefaultMentions(Collection)} or {@link #setAllowedMentions(Collection)}.
+     *
+     * @param mentions Users, Members and Roles that should be explicitly whitelisted to be pingable, or {@code null} to clear.
+     * @return The same builder instance for chaining
+     * @throws IllegalArgumentException If the collection contains null elements
+     * @see #addMentions(Collection)
+     * @see #setAllowedMentions(Collection)
+     */
     @Nonnull
     @Override
-    public R mention(@Nonnull Collection<? extends IMentionable> mentions) {
-        this.mentions.mention(mentions);
+    public R setMentions(@Nullable Collection<? extends IMentionable> mentions) {
+        this.mentions.setMentions(mentions);
         return (R) this;
     }
 
@@ -198,6 +210,59 @@ public abstract class AbstractMessageBuilder<T, R extends AbstractMessageBuilder
     public R addMentionedRoles(@Nonnull Collection<String> roleIds) {
         this.mentions.addMentionedRoles(roleIds);
         return (R) this;
+    }
+
+    /**
+     * Adds the provided {@link User Users}, {@link Member Members} and {@link Role Roles} to the whitelist
+     * of mentions that should be pinged, even when they would not be pinged otherwise according to the Set of allowed mention types.
+     * <br>On other types of {@link IMentionable}, this does nothing.
+     *
+     * <p><b>Note:</b> When a User/Member is whitelisted this way, then parsing of User mentions is automatically disabled (same applies to Roles).
+     * <br>Also note that whitelisting users or roles implicitly disables parsing of other mentions, if not otherwise set via
+     * {@link #setDefaultMentions(Collection)} or {@link #setAllowedMentions(Collection)}.
+     *
+     * @param  mentions
+     *         Users, Members and Roles that should be explicitly whitelisted to be pingable.
+     *
+     * @throws IllegalArgumentException
+     *         If null is provided or any element is null
+     *
+     * @return The same builder instance for chaining
+     *
+     * @see    #setMentions(Collection)
+     * @see    #setAllowedMentions(Collection)
+     */
+    @Nonnull
+    @Override
+    public R addMentions(@Nonnull Collection<? extends IMentionable> mentions) {
+        this.mentions.addMentions(mentions);
+        return (R) this;
+    }
+
+    /**
+     * Used to provide a whitelist for {@link User Users}, {@link Member Members}
+     * and {@link Role Roles} that should be pinged,
+     * even when they would not be pinged otherwise according to the Set of allowed mention types.
+     * <br>On other types of {@link IMentionable}, this does nothing.
+     *
+     * <p><b>Note:</b> When a User/Member is whitelisted this way, then parsing of User mentions is automatically disabled (same applies to Roles).
+     * <br>Also note that whitelisting users or roles implicitly disables parsing of other mentions, if not otherwise set via
+     * {@link #setDefaultMentions(Collection)} or {@link #setAllowedMentions(Collection)}.
+     *
+     * @param mentions Users, Members and Roles that should be explicitly whitelisted to be pingable.
+     * @return The same builder instance for chaining
+     * @throws IllegalArgumentException If null is provided or any element is null
+     * @see #addMentions(Collection)
+     * @see #setMentions(Collection)
+     * @see #setAllowedMentions(Collection)
+     * @deprecated This method is confusing because it only adds mentions rather than setting them.
+     * Use {@link #addMentions(Collection)} to add mentions, or {@link #setMentions(Collection)} to set/replace them.
+     */
+    @Nonnull
+    @Override
+    @Deprecated(since = "6.7.0-enhanced")
+    public R mention(@Nonnull Collection<? extends IMentionable> mentions) {
+        return addMentions(mentions);
     }
 
     /**

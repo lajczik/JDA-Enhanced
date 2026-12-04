@@ -24,21 +24,15 @@ import javax.annotation.Nullable;
  * <br>These are typically either Images, Videos or Links.
  */
 public enum EmbedType {
-    IMAGE("image"),
-    VIDEO("video"),
-    GIFV("gifv"),
-    ARTICLE("article"),
-    LINK("link"),
-    RICH("rich"),
-    AUTO_MODERATION("auto_moderation_message"),
-    POLL_RESULT("poll_result"),
-    UNKNOWN("");
-
-    private final String key;
-
-    EmbedType(String key) {
-        this.key = key;
-    }
+    IMAGE,
+    VIDEO,
+    GIFV,
+    ARTICLE,
+    LINK,
+    RICH,
+    AUTO_MODERATION,
+    POLL_RESULT,
+    UNKNOWN;
 
     /**
      * Attempts to find the EmbedType from the provided key.
@@ -53,11 +47,19 @@ public enum EmbedType {
      */
     @Nonnull
     public static EmbedType fromKey(@Nullable String key) {
-        for (EmbedType type : values()) {
-            if (type.key.equals(key)) {
-                return type;
-            }
+        if (key == null) {
+            return UNKNOWN;
         }
-        return UNKNOWN;
+        return switch (key) {
+            case "image" -> IMAGE;
+            case "video" -> VIDEO;
+            case "gifv" -> GIFV;
+            case "article" -> ARTICLE;
+            case "link" -> LINK;
+            case "rich" -> RICH;
+            case "auto_moderation_message" -> AUTO_MODERATION;
+            case "poll_result" -> POLL_RESULT;
+            default -> UNKNOWN;
+        };
     }
 }

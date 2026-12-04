@@ -92,6 +92,8 @@ public enum OptionType {
     ATTACHMENT(11),
     ;
 
+    private static final OptionType[] VALUES = values();
+
     private final int raw;
     private final boolean supportsChoices;
 
@@ -114,7 +116,7 @@ public enum OptionType {
      */
     @Nonnull
     public static OptionType fromKey(int key) {
-        for (OptionType type : values()) {
+        for (OptionType type : VALUES) {
             if (type.raw == key) {
                 return type;
             }

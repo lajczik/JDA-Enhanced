@@ -1903,6 +1903,8 @@ public interface Member extends IMentionable, IPermissionHolder, IDetachableEnti
         STARTED_ONBOARDING(1 << 3, false),
         ;
 
+        private static final MemberFlag[] VALUES = values();
+
         private final int raw;
         private final boolean modifiable;
 
@@ -1925,7 +1927,10 @@ public interface Member extends IMentionable, IPermissionHolder, IDetachableEnti
         @Nonnull
         public static EnumSet<MemberFlag> fromRaw(int raw) {
             EnumSet<MemberFlag> flags = EnumSet.noneOf(MemberFlag.class);
-            for (MemberFlag flag : values()) {
+            if (raw == 0) {
+                return flags;
+            }
+            for (MemberFlag flag : VALUES) {
                 if ((raw & flag.raw) == flag.raw) {
                     flags.add(flag);
                 }

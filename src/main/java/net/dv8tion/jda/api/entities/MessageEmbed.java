@@ -32,7 +32,6 @@ import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.List;
-import java.util.stream.Collectors;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -354,27 +353,27 @@ public class MessageEmbed implements SerializableData {
             if (length > -1) {
                 return length;
             }
-            length = 0;
+            int sum = 0;
 
             if (title != null) {
-                length += Helpers.codePointLength(title);
+                sum += Helpers.codePointLength(title);
             }
             if (description != null) {
-                length += Helpers.codePointLength(description.trim());
+                sum += Helpers.codePointLength(description.trim());
             }
             if (author != null) {
-                length += Helpers.codePointLength(author.getName());
+                sum += Helpers.codePointLength(author.getName());
             }
             if (footer != null) {
-                length += Helpers.codePointLength(footer.getText());
+                sum += Helpers.codePointLength(footer.getText());
             }
             if (fields != null) {
                 for (Field f : fields) {
-                    length += Helpers.codePointLength(f.getName()) + Helpers.codePointLength(f.getValue());
+                    sum += Helpers.codePointLength(f.getName()) + Helpers.codePointLength(f.getValue());
                 }
             }
 
-            return length;
+            return this.length = sum;
         }
     }
 
@@ -564,6 +563,8 @@ public class MessageEmbed implements SerializableData {
     public enum MessageEmbedFlag {
         IS_CONTENT_INVENTORY_ENTRY(5);
 
+        private static final MessageEmbedFlag[] VALUES = values();
+
         private final int value;
 
         MessageEmbedFlag(int offset) {
@@ -579,9 +580,16 @@ public class MessageEmbed implements SerializableData {
          */
         @Nonnull
         public static EnumSet<MessageEmbedFlag> fromBitField(int bitfield) {
-            return Arrays.stream(MessageEmbedFlag.values())
-                    .filter(e -> (e.value & bitfield) > 0)
-                    .collect(Collectors.toCollection(() -> EnumSet.noneOf(MessageEmbedFlag.class)));
+            EnumSet<MessageEmbedFlag> set = EnumSet.noneOf(MessageEmbedFlag.class);
+            if (bitfield == 0) {
+                return set;
+            }
+            for (MessageEmbedFlag flag : VALUES) {
+                if ((flag.value & bitfield) != 0) {
+                    set.add(flag);
+                }
+            }
+            return set;
         }
 
         /**
@@ -617,6 +625,8 @@ public class MessageEmbed implements SerializableData {
     public enum MessageEmbedMediaFlag {
         IS_ANIMATED(5);
 
+        private static final MessageEmbedMediaFlag[] VALUES = values();
+
         private final int value;
 
         MessageEmbedMediaFlag(int offset) {
@@ -632,9 +642,16 @@ public class MessageEmbed implements SerializableData {
          */
         @Nonnull
         public static EnumSet<MessageEmbedMediaFlag> fromBitField(int bitfield) {
-            return Arrays.stream(MessageEmbedMediaFlag.values())
-                    .filter(e -> (e.value & bitfield) > 0)
-                    .collect(Collectors.toCollection(() -> EnumSet.noneOf(MessageEmbedMediaFlag.class)));
+            EnumSet<MessageEmbedMediaFlag> set = EnumSet.noneOf(MessageEmbedMediaFlag.class);
+            if (bitfield == 0) {
+                return set;
+            }
+            for (MessageEmbedMediaFlag flag : VALUES) {
+                if ((flag.value & bitfield) != 0) {
+                    set.add(flag);
+                }
+            }
+            return set;
         }
 
         /**

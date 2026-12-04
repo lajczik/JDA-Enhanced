@@ -31,6 +31,7 @@ import net.dv8tion.jda.internal.utils.Helpers;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.Function;
 import java.util.stream.Stream;
@@ -81,7 +82,14 @@ public class ComponentsUtil {
      */
     public static <TUnion extends IComponentUnion> List<TUnion> membersToUnion(
             Collection<? extends Component> members, Class<TUnion> clazz) {
-        return members.stream().map(c -> safeUnionCast("component", c, clazz)).toList();
+        if (members.isEmpty()) {
+            return List.of();
+        }
+        List<TUnion> result = new ArrayList<>(members.size());
+        for (Component c : members) {
+            result.add(safeUnionCast("component", c, clazz));
+        }
+        return Collections.unmodifiableList(result);
     }
 
     /**
@@ -92,9 +100,14 @@ public class ComponentsUtil {
      */
     public static <T extends Component> List<T> membersToUnionWithUnknownType(
             Collection<? extends Component> members, Class<T> clazz) {
-        return members.stream()
-                .map(c -> safeUnionCastWithUnknownType("component", c, clazz))
-                .toList();
+        if (members.isEmpty()) {
+            return List.of();
+        }
+        List<T> result = new ArrayList<>(members.size());
+        for (Component c : members) {
+            result.add(safeUnionCastWithUnknownType("component", c, clazz));
+        }
+        return Collections.unmodifiableList(result);
     }
 
     @SuppressWarnings({"unchecked", "ReferenceEquality"})
@@ -124,7 +137,13 @@ public class ComponentsUtil {
     }
 
     public static long getComponentTreeSize(@Nonnull Collection<? extends Component> tree) {
-        return ComponentIterator.createStream(tree).count();
+        long count = 0;
+        ComponentIterator iterator = ComponentIterator.create(tree);
+        while (iterator.hasNext()) {
+            iterator.next();
+            count++;
+        }
+        return count;
     }
 
     @Nonnull
@@ -134,18 +153,24 @@ public class ComponentsUtil {
     }
 
     public static boolean hasIllegalV1Components(@Nonnull Collection<? extends Component> components) {
-        return !getIllegalV1Components(components).isEmpty();
+        for (Component c : components) {
+            if (!(c instanceof ActionRow)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static long getComponentTreeTextContentLength(@Nonnull Collection<? extends Component> components) {
-        return ComponentIterator.createStream(components)
-                .mapToInt(c -> {
-                    if (c instanceof TextDisplay) {
-                        return ((TextDisplay) c).getContent().length();
-                    }
-                    return 0;
-                })
-                .sum();
+        long sum = 0;
+        ComponentIterator iterator = ComponentIterator.create(components);
+        while (iterator.hasNext()) {
+            Component c = iterator.next();
+            if (c instanceof TextDisplay textDisplay) {
+                sum += textDisplay.getContent().length();
+            }
+        }
+        return sum;
     }
 
     public static Stream<FileUpload> getFilesFromMedia(@Nullable ResolvedMedia media) {

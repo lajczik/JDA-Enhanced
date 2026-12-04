@@ -136,6 +136,8 @@ public interface Component {
         CHECKBOX(23, false, true),
         ;
 
+        private static final Type[] VALUES = values();
+
         private final int key;
         private final boolean messageCompatible;
         private final boolean modalCompatible;
@@ -154,7 +156,7 @@ public interface Component {
          */
         @Nonnull
         public static Type fromKey(int type) {
-            for (Type t : values()) {
+            for (Type t : VALUES) {
                 if (t.key == type) {
                     return t;
                 }

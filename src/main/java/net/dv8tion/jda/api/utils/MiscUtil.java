@@ -105,11 +105,41 @@ public class MiscUtil {
         return Long2ObjectMaps.synchronize(new Long2ObjectOpenHashMap<>());
     }
 
+    @Nonnull
+    public static <T> Long2ObjectMap<T> newLongMap(int initialCapacity) {
+        return Long2ObjectMaps.synchronize(new Long2ObjectOpenHashMap<>(initialCapacity));
+    }
+
+    /**
+     * Parses a decimal unsigned 64-bit long using a single-pass ASCII fast path for
+     * 1 to 19 digit values (covering all Discord snowflakes without falling back to
+     * {@link Long#parseUnsignedLong(String)}'s slower multi-pass path).
+     *
+     * @param input The decimal string to parse
+     * @return The parsed unsigned long value
+     * @throws NumberFormatException If the string cannot be parsed as an unsigned long
+     */
+    public static long parseUnsignedLong(@Nonnull String input) {
+        int len = input.length();
+        if (len > 0 && len <= 19) {
+            long acc = 0L;
+            for (int i = 0; i < len; i++) {
+                int d = input.charAt(i) - '0';
+                if ((d | (9 - d)) < 0) {
+                    return Long.parseUnsignedLong(input);
+                }
+                acc = acc * 10L + d;
+            }
+            return acc;
+        }
+        return Long.parseUnsignedLong(input);
+    }
+
     public static long parseLong(@Nonnull String input) {
         if (input.startsWith("-")) {
             return Long.parseLong(input);
         } else {
-            return Long.parseUnsignedLong(input);
+            return parseUnsignedLong(input);
         }
     }
 

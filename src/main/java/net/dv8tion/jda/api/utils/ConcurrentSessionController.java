@@ -62,10 +62,10 @@ import javax.annotation.Nonnull;
  * to reconnect at once.
  */
 public class ConcurrentSessionController extends SessionControllerAdapter implements SessionController {
-    private Worker[] workers = new Worker[1];
+    private volatile Worker[] workers = new Worker[1];
 
     @Override
-    public void setConcurrency(int level) {
+    public synchronized void setConcurrency(int level) {
         // assertions are ignored at runtime by default, this is a sanity check
         assert level > 0 && level < Integer.MAX_VALUE;
         workers = new Worker[level];

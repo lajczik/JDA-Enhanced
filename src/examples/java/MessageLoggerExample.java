@@ -28,9 +28,8 @@ import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import net.dv8tion.jda.api.requests.GatewayIntent;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.Paths;
+import java.nio.file.Path;
 import java.util.EnumSet;
 
 import javax.annotation.Nonnull;
@@ -45,8 +44,7 @@ public class MessageLoggerExample extends ListenerAdapter {
         // 1. From a file:
 
         // This would just be some text file with only the token in it
-        // Use Files.readString in java 11+
-        String token = new String(Files.readAllBytes(Paths.get(args[0])), StandardCharsets.UTF_8).trim();
+        String token = Files.readString(Path.of(args[0])).trim();
 
         // 2. Using environment variable:
         // String token = System.getenv("TOKEN");

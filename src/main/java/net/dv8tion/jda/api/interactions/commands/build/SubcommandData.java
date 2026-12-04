@@ -78,9 +78,10 @@ public class SubcommandData implements SerializableData {
         String name = json.getString("name");
         String description = json.getString("description");
         SubcommandData sub = new SubcommandData(name, description);
-        json.optArray("options").ifPresent(arr -> arr.stream(DataArray::getObject)
-                .map(OptionData::fromData)
-                .forEach(sub::addOptions));
+        json.optArray("options")
+                .ifPresent(arr -> arr.stream(DataArray::getObject)
+                        .map(OptionData::fromData)
+                        .forEach(sub::addOptions));
         sub.setNameLocalizations(LocalizationUtils.mapFromProperty(json, "name_localizations"));
         sub.setDescriptionLocalizations(LocalizationUtils.mapFromProperty(json, "description_localizations"));
 

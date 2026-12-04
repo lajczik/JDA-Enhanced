@@ -21,7 +21,6 @@ import net.dv8tion.jda.api.utils.data.SerializableData;
 import net.dv8tion.jda.internal.utils.EntityString;
 
 import java.awt.*;
-import java.util.Objects;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -207,7 +206,9 @@ public class RoleColors implements SerializableData {
 
     @Override
     public int hashCode() {
-        return Objects.hash(primary, secondary, tertiary);
+        int result = 31 + primary;
+        result = 31 * result + secondary;
+        return 31 * result + tertiary;
     }
 
     @Override

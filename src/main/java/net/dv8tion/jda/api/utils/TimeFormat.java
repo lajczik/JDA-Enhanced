@@ -27,6 +27,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 
 /**
  * Utility enum used to provide different markdown styles for timestamps.
@@ -149,6 +150,52 @@ public enum TimeFormat {
     @Nonnull
     public static Timestamp parse(@Nonnull String markdown) {
         Checks.notNull(markdown, "Markdown");
+        int start = 0;
+        int end = markdown.length();
+        while (start < end && markdown.charAt(start) <= ' ') {
+            start++;
+        }
+        while (end > start && markdown.charAt(end - 1) <= ' ') {
+            end--;
+        }
+        int open = markdown.indexOf("<t:", start);
+        if (open >= 0 && open + 4 < end) {
+            int p = open + 3;
+            boolean negative = false;
+            if (p < end && markdown.charAt(p) == '-') {
+                negative = true;
+                p++;
+            }
+            int digitStart = p;
+            long sec = 0;
+            while (p < end) {
+                char c = markdown.charAt(p);
+                if (c < '0' || c > '9') {
+                    break;
+                }
+                if (p - digitStart < 17) {
+                    sec = sec * 10L + (c - '0');
+                }
+                p++;
+            }
+            int digitLen = p - digitStart;
+            if (digitLen > 0 && digitLen <= 17 && p < end) {
+                long signedSec = negative ? -sec : sec;
+                if (markdown.charAt(p) == ':' && p + 2 < end) {
+                    if (markdown.charAt(p + 2) == '>') {
+                        TimeFormat style = tryFromStyleChar(markdown.charAt(p + 1));
+                        if (style != null) {
+                            return new Timestamp(style, signedSec * 1000L);
+                        }
+                    }
+                } else if (markdown.charAt(p) == '>') {
+                    return new Timestamp(DEFAULT, signedSec * 1000L);
+                }
+            }
+        }
+        if (open >= 0 && markdown.indexOf("<t:", open + 3) < 0) {
+            throw new IllegalArgumentException("Invalid markdown format! Provided: " + markdown);
+        }
         Matcher matcher = MARKDOWN.matcher(markdown.trim());
         if (!matcher.find()) {
             throw new IllegalArgumentException("Invalid markdown format! Provided: " + markdown);
@@ -156,6 +203,22 @@ public enum TimeFormat {
         String format = matcher.group("style");
         return new Timestamp(
                 format == null ? DEFAULT : fromStyle(format), Long.parseLong(matcher.group("time")) * 1000);
+    }
+
+    @Nullable
+    private static TimeFormat tryFromStyleChar(char c) {
+        return switch (c) {
+            case 't' -> TIME_SHORT;
+            case 'T' -> TIME_LONG;
+            case 'd' -> DATE_SHORT;
+            case 'D' -> DATE_LONG;
+            case 'f' -> DATE_TIME_SHORT;
+            case 'F' -> DATE_TIME_LONG;
+            case 's' -> DATE_SHORT_TIME_SHORT;
+            case 'S' -> DATE_SHORT_TIME_LONG;
+            case 'R' -> RELATIVE;
+            default -> null;
+        };
     }
 
     /**
@@ -187,8 +250,25 @@ public enum TimeFormat {
     @Nonnull
     public String format(@Nonnull TemporalAccessor temporal) {
         Checks.notNull(temporal, "Temporal");
-        long timestamp = Instant.from(temporal).toEpochMilli();
-        return format(timestamp);
+        if (temporal instanceof Instant inst) {
+            long sec = inst.getEpochSecond();
+            if (sec >= 0) {
+                return "<t:" + sec + ":" + style + ">";
+            }
+            long millis = Math.addExact(Math.multiplyExact(sec, 1000L), inst.getNano() / 1_000_000L);
+            return format(millis);
+        }
+        if (temporal.isSupported(java.time.temporal.ChronoField.INSTANT_SECONDS)) {
+            long sec = temporal.getLong(java.time.temporal.ChronoField.INSTANT_SECONDS);
+            if (sec >= 0) {
+                return "<t:" + sec + ":" + style + ">";
+            }
+            int nano = temporal.isSupported(java.time.temporal.ChronoField.NANO_OF_SECOND)
+                    ? temporal.get(java.time.temporal.ChronoField.NANO_OF_SECOND)
+                    : 0;
+            return format(Math.addExact(Math.multiplyExact(sec, 1000L), nano / 1_000_000L));
+        }
+        return format(Instant.from(temporal).toEpochMilli());
     }
 
     /**

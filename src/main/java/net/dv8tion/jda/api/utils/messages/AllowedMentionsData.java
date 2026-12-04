@@ -26,18 +26,42 @@ import net.dv8tion.jda.api.utils.data.SerializableData;
 import net.dv8tion.jda.internal.utils.Checks;
 import net.dv8tion.jda.internal.utils.Helpers;
 
-import java.util.*;
+import java.util.Collection;
+import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.Set;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 class AllowedMentionsData implements SerializableData {
-    private static EnumSet<Message.MentionType> defaultParse = EnumSet.allOf(Message.MentionType.class);
+    private static final EnumSet<Message.MentionType> ALL_MENTIONS = EnumSet.allOf(Message.MentionType.class);
+    private static EnumSet<Message.MentionType> defaultParse = ALL_MENTIONS;
     private static boolean defaultMentionRepliedUser = true;
-    private final Set<String> mentionUsers = new HashSet<>();
-    private final Set<String> mentionRoles = new HashSet<>();
-    private EnumSet<Message.MentionType> mentionParse = getDefaultMentions();
-    private boolean mentionRepliedUser = defaultMentionRepliedUser;
+    private Set<String> mentionUsers;
+    private Set<String> mentionRoles;
+    private EnumSet<Message.MentionType> mentionParse;
+    private boolean mentionRepliedUser;
+
+    AllowedMentionsData() {
+        this.mentionParse = defaultParse;
+        this.mentionRepliedUser = defaultMentionRepliedUser;
+    }
+
+    private AllowedMentionsData(
+            EnumSet<Message.MentionType> mentionParse,
+            Set<String> mentionUsers,
+            Set<String> mentionRoles,
+            boolean mentionRepliedUser) {
+        this.mentionParse = mentionParse;
+        if (mentionUsers != null && !mentionUsers.isEmpty()) {
+            this.mentionUsers = new HashSet<>(mentionUsers);
+        }
+        if (mentionRoles != null && !mentionRoles.isEmpty()) {
+            this.mentionRoles = new HashSet<>(mentionRoles);
+        }
+        this.mentionRepliedUser = mentionRepliedUser;
+    }
 
     @Nonnull
     public static EnumSet<Message.MentionType> getDefaultMentions() {
@@ -46,7 +70,7 @@ class AllowedMentionsData implements SerializableData {
 
     public static void setDefaultMentions(@Nullable Collection<Message.MentionType> allowedMentions) {
         defaultParse = allowedMentions == null
-                ? EnumSet.allOf(Message.MentionType.class) // Default to all mentions enabled
+                ? ALL_MENTIONS // Default to all mentions enabled
                 : Helpers.copyEnumSet(Message.MentionType.class, allowedMentions);
     }
 
@@ -59,59 +83,93 @@ class AllowedMentionsData implements SerializableData {
     }
 
     public void clear() {
-        mentionParse = getDefaultMentions();
-        mentionUsers.clear();
-        mentionRoles.clear();
+        mentionParse = defaultParse;
+        if (mentionUsers != null) {
+            mentionUsers.clear();
+        }
+        if (mentionRoles != null) {
+            mentionRoles.clear();
+        }
         mentionRepliedUser = defaultMentionRepliedUser;
     }
 
     @Nonnull
     public AllowedMentionsData copy() {
-        AllowedMentionsData copy = new AllowedMentionsData();
-        copy.mentionParse = mentionParse;
-        copy.mentionUsers.addAll(mentionUsers);
-        copy.mentionRoles.addAll(mentionRoles);
-        copy.mentionRepliedUser = mentionRepliedUser;
-        return copy;
+        return new AllowedMentionsData(mentionParse, mentionUsers, mentionRoles, mentionRepliedUser);
     }
 
     public void mentionRepliedUser(boolean mention) {
         mentionRepliedUser = mention;
     }
 
-    public void mention(@Nonnull Collection<? extends IMentionable> mentions) {
+    public void setMentions(@Nullable Collection<? extends IMentionable> mentions) {
+        if (this.mentionUsers != null) {
+            this.mentionUsers.clear();
+        }
+        if (this.mentionRoles != null) {
+            this.mentionRoles.clear();
+        }
+        if (mentions != null) {
+            addMentions(mentions);
+        }
+    }
+
+    private Set<String> getOrCreateUsers() {
+        if (mentionUsers == null) {
+            mentionUsers = HashSet.newHashSet(4);
+        }
+        return mentionUsers;
+    }
+
+    private Set<String> getOrCreateRoles() {
+        if (mentionRoles == null) {
+            mentionRoles = HashSet.newHashSet(4);
+        }
+        return mentionRoles;
+    }
+
+    public void addMentions(@Nonnull Collection<? extends IMentionable> mentions) {
         Checks.noneNull(mentions, "Mentionables");
         for (IMentionable mentionable : mentions) {
             if (mentionable instanceof UserSnowflake) {
-                mentionUsers.add(mentionable.getId());
+                getOrCreateUsers().add(mentionable.getId());
             } else if (mentionable instanceof Role) {
-                mentionRoles.add(mentionable.getId());
+                getOrCreateRoles().add(mentionable.getId());
             }
         }
     }
 
-    public void setMentionedUsers(@Nullable Collection<String> userIds) {
-        this.mentionUsers.clear();
-        if (userIds != null) {
-            addMentionedUsers(userIds);
-        }
-    }
-
-    public void setMentionedRoles(@Nullable Collection<String> roleIds) {
-        this.mentionRoles.clear();
-        if (roleIds != null) {
-            addMentionedRoles(roleIds);
-        }
+    @Deprecated(since = "6.7.0-enhanced")
+    public void mention(@Nonnull Collection<? extends IMentionable> mentions) {
+        addMentions(mentions);
     }
 
     public void addMentionedUsers(@Nonnull Collection<String> userIds) {
         Checks.noneNull(userIds, "User Id");
-        mentionUsers.addAll(userIds);
+        if (!userIds.isEmpty()) {
+            getOrCreateUsers().addAll(userIds);
+        }
     }
 
     public void addMentionedRoles(@Nonnull Collection<String> roleIds) {
         Checks.noneNull(roleIds, "Role Id");
-        mentionRoles.addAll(roleIds);
+        if (!roleIds.isEmpty()) {
+            getOrCreateRoles().addAll(roleIds);
+        }
+    }
+
+    @Nonnull
+    public Set<String> getMentionedUsers() {
+        return mentionUsers == null || mentionUsers.isEmpty() ? Set.of() : Set.copyOf(mentionUsers);
+    }
+
+    public void setMentionedUsers(@Nullable Collection<String> userIds) {
+        if (this.mentionUsers != null) {
+            this.mentionUsers.clear();
+        }
+        if (userIds != null) {
+            addMentionedUsers(userIds);
+        }
     }
 
     @Deprecated(since = "6.7.0-enhanced")
@@ -125,13 +183,17 @@ class AllowedMentionsData implements SerializableData {
     }
 
     @Nonnull
-    public Set<String> getMentionedUsers() {
-        return Set.copyOf(mentionUsers);
+    public Set<String> getMentionedRoles() {
+        return mentionRoles == null || mentionRoles.isEmpty() ? Set.of() : Set.copyOf(mentionRoles);
     }
 
-    @Nonnull
-    public Set<String> getMentionedRoles() {
-        return Set.copyOf(mentionRoles);
+    public void setMentionedRoles(@Nullable Collection<String> roleIds) {
+        if (this.mentionRoles != null) {
+            this.mentionRoles.clear();
+        }
+        if (roleIds != null) {
+            addMentionedRoles(roleIds);
+        }
     }
 
     @Nonnull
@@ -141,7 +203,7 @@ class AllowedMentionsData implements SerializableData {
 
     public void setAllowedMentions(@Nullable Collection<Message.MentionType> allowedMentions) {
         this.mentionParse = allowedMentions == null
-                ? EnumSet.allOf(Message.MentionType.class)
+                ? ALL_MENTIONS
                 : Helpers.copyEnumSet(Message.MentionType.class, allowedMentions);
     }
 
@@ -152,24 +214,27 @@ class AllowedMentionsData implements SerializableData {
     @Nonnull
     @Override
     public DataObject toData() {
-        DataObject allowedMentionsObj = DataObject.empty();
-        DataArray parsable = DataArray.empty();
+        DataObject allowedMentionsObj = DataObject.empty(4);
+        DataArray parsable = DataArray.empty(4);
+        boolean hasUsers = mentionUsers != null && !mentionUsers.isEmpty();
+        boolean hasRoles = mentionRoles != null && !mentionRoles.isEmpty();
         if (mentionParse != null) {
-            // Add parsing options
-            mentionParse.stream()
-                    .map(Message.MentionType::getParseKey)
-                    .filter(Objects::nonNull)
-                    .distinct()
-                    .forEach(parsable::add);
+            if (!hasUsers && mentionParse.contains(Message.MentionType.USER)) {
+                parsable.add(Message.MentionType.USER.getParseKey());
+            }
+            if (!hasRoles && mentionParse.contains(Message.MentionType.ROLE)) {
+                parsable.add(Message.MentionType.ROLE.getParseKey());
+            }
+            if (mentionParse.contains(Message.MentionType.EVERYONE)) {
+                parsable.add(Message.MentionType.EVERYONE.getParseKey());
+            } else if (mentionParse.contains(Message.MentionType.HERE)) {
+                parsable.add(Message.MentionType.HERE.getParseKey());
+            }
         }
-        if (!mentionUsers.isEmpty()) {
-            // Whitelist certain users
-            parsable.remove(Message.MentionType.USER.getParseKey());
+        if (hasUsers) {
             allowedMentionsObj.put("users", DataArray.fromCollection(mentionUsers));
         }
-        if (!mentionRoles.isEmpty()) {
-            // Whitelist certain roles
-            parsable.remove(Message.MentionType.ROLE.getParseKey());
+        if (hasRoles) {
             allowedMentionsObj.put("roles", DataArray.fromCollection(mentionRoles));
         }
         allowedMentionsObj.put("replied_user", mentionRepliedUser);

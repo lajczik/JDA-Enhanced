@@ -6568,9 +6568,11 @@ public interface Guild extends IGuildChannelContainer<GuildChannel>, ISnowflake,
          *
          * @return The {@link Guild.Timeout Timeout} related to the amount of seconds provided.
          */
+        private static final Timeout[] VALUES = values();
+
         @Nonnull
         public static Timeout fromKey(int seconds) {
-            for (Timeout t : values()) {
+            for (Timeout t : VALUES) {
                 if (t.getSeconds() == seconds) {
                     return t;
                 }
@@ -6621,9 +6623,11 @@ public interface Guild extends IGuildChannelContainer<GuildChannel>, ISnowflake,
          *
          * @return The VerificationLevel related to the provided key, or {@link #UNKNOWN VerificationLevel.UNKNOWN} if the key is not recognized.
          */
+        private static final VerificationLevel[] VALUES = values();
+
         @Nonnull
         public static VerificationLevel fromKey(int key) {
-            for (VerificationLevel level : VerificationLevel.values()) {
+            for (VerificationLevel level : VALUES) {
                 if (level.getKey() == key) {
                     return level;
                 }
@@ -6668,9 +6672,11 @@ public interface Guild extends IGuildChannelContainer<GuildChannel>, ISnowflake,
          *
          * @return The NotificationLevel related to the provided key, or {@link #UNKNOWN NotificationLevel.UNKNOWN} if the key is not recognized.
          */
+        private static final NotificationLevel[] VALUES = values();
+
         @Nonnull
         public static NotificationLevel fromKey(int key) {
-            for (NotificationLevel level : values()) {
+            for (NotificationLevel level : VALUES) {
                 if (level.getKey() == key) {
                     return level;
                 }
@@ -6715,9 +6721,11 @@ public interface Guild extends IGuildChannelContainer<GuildChannel>, ISnowflake,
          *
          * @return The MFALevel related to the provided key, or {@link #UNKNOWN MFALevel.UNKNOWN} if the key is not recognized.
          */
+        private static final MFALevel[] VALUES = values();
+
         @Nonnull
         public static MFALevel fromKey(int key) {
-            for (MFALevel level : values()) {
+            for (MFALevel level : VALUES) {
                 if (level.getKey() == key) {
                     return level;
                 }
@@ -6754,9 +6762,11 @@ public interface Guild extends IGuildChannelContainer<GuildChannel>, ISnowflake,
             this.description = description;
         }
 
+        private static final ExplicitContentLevel[] VALUES = values();
+
         @Nonnull
         public static ExplicitContentLevel fromKey(int key) {
-            for (ExplicitContentLevel level : values()) {
+            for (ExplicitContentLevel level : VALUES) {
                 if (level.key == key) {
                     return level;
                 }
@@ -6824,9 +6834,11 @@ public interface Guild extends IGuildChannelContainer<GuildChannel>, ISnowflake,
          *
          * @return The NSFWLevel related to the provided key, or {@link #UNKNOWN NSFWLevel.UNKNOWN} if the key is not recognized.
          */
+        private static final NSFWLevel[] VALUES = values();
+
         @Nonnull
         public static NSFWLevel fromKey(int key) {
-            for (NSFWLevel level : values()) {
+            for (NSFWLevel level : VALUES) {
                 if (level.getKey() == key) {
                     return level;
                 }
@@ -6890,9 +6902,11 @@ public interface Guild extends IGuildChannelContainer<GuildChannel>, ISnowflake,
          * @param key The API key
          * @return The BoostTier or {@link #UNKNOWN}
          */
+        private static final BoostTier[] VALUES = values();
+
         @Nonnull
         public static BoostTier fromKey(int key) {
-            for (BoostTier tier : values()) {
+            for (BoostTier tier : VALUES) {
                 if (tier.key == key) {
                     return tier;
                 }

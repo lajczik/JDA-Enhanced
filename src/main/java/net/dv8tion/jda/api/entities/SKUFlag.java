@@ -38,6 +38,8 @@ public enum SKUFlag {
      */
     USER_SUBSCRIPTION(8);
 
+    private static final SKUFlag[] VALUES = values();
+
     private final int offset;
     private final int raw;
 
@@ -61,7 +63,7 @@ public enum SKUFlag {
         }
 
         EnumSet<SKUFlag> flagSet = EnumSet.noneOf(SKUFlag.class);
-        for (SKUFlag flag : SKUFlag.values()) {
+        for (SKUFlag flag : VALUES) {
             if ((flags & flag.raw) == flag.raw) {
                 flagSet.add(flag);
             }

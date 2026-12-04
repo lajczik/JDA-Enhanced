@@ -64,7 +64,7 @@ import javax.annotation.Nullable;
  */
 public class MessageCreateBuilder extends AbstractMessageBuilder<MessageCreateData, MessageCreateBuilder>
         implements MessageCreateRequest<MessageCreateBuilder> {
-    private final List<FileUpload> files = new ArrayList<>(10);
+    private final List<FileUpload> files = new ArrayList<>(0);
     private MessagePollData poll;
     private boolean tts;
 
@@ -139,10 +139,14 @@ public class MessageCreateBuilder extends AbstractMessageBuilder<MessageCreateDa
     @Override
     public MessageCreateBuilder addContent(@Nonnull String content) {
         Checks.notNull(content, "Content");
-        Checks.check(
-                Helpers.codePointLength(this.content) + Helpers.codePointLength(content) <= Message.MAX_CONTENT_LENGTH,
-                "Cannot have content longer than %d characters",
-                Message.MAX_CONTENT_LENGTH);
+        int totalUtf16 = this.content.length() + content.length();
+        if (totalUtf16 > Message.MAX_CONTENT_LENGTH) {
+            Checks.check(
+                    Helpers.codePointLength(this.content) + Helpers.codePointLength(content)
+                            <= Message.MAX_CONTENT_LENGTH,
+                    "Cannot have content longer than %d characters",
+                    Message.MAX_CONTENT_LENGTH);
+        }
         this.content.append(content);
         return this;
     }
@@ -262,7 +266,8 @@ public class MessageCreateBuilder extends AbstractMessageBuilder<MessageCreateDa
                 && embeds.size() <= Message.MAX_EMBED_COUNT
                 && components.size() <= Message.MAX_COMPONENT_COUNT
                 && !ComponentsUtil.hasIllegalV1Components(components)
-                && Helpers.codePointLength(content) <= Message.MAX_CONTENT_LENGTH;
+                && (content.length() <= Message.MAX_CONTENT_LENGTH
+                        || Helpers.codePointLength(content) <= Message.MAX_CONTENT_LENGTH);
     }
 
     private boolean isV2Valid() {
@@ -288,10 +293,11 @@ public class MessageCreateBuilder extends AbstractMessageBuilder<MessageCreateDa
     @Nonnull
     private MessageCreateData buildV1() {
         // Copy to prevent modifying data after building
-        String content = this.content.toString().trim();
-        List<MessageEmbed> embeds = new ArrayList<>(this.embeds);
-        List<FileUpload> files = new ArrayList<>(this.files);
-        List<MessageTopLevelComponentUnion> components = new ArrayList<>(this.components);
+        String content = this.content.isEmpty() ? "" : this.content.toString().trim();
+        List<MessageEmbed> embeds = this.embeds.isEmpty() ? List.of() : new ArrayList<>(this.embeds);
+        List<FileUpload> files = this.files.isEmpty() ? List.of() : new ArrayList<>(this.files);
+        List<MessageTopLevelComponentUnion> components =
+                this.components.isEmpty() ? List.of() : new ArrayList<>(this.components);
         AllowedMentionsData mentions = this.mentions.copy();
 
         if (content.isEmpty() && embeds.isEmpty() && files.isEmpty() && components.isEmpty() && poll == null) {
@@ -299,10 +305,12 @@ public class MessageCreateBuilder extends AbstractMessageBuilder<MessageCreateDa
                     "Cannot build an empty message. You need at least one of content, embeds, components, poll, or files");
         }
 
-        int length = Helpers.codePointLength(content);
-        if (length > Message.MAX_CONTENT_LENGTH) {
-            throw new IllegalStateException("Message content is too long! Max length is " + Message.MAX_CONTENT_LENGTH
-                    + " characters, provided " + length);
+        if (content.length() > Message.MAX_CONTENT_LENGTH) {
+            int length = Helpers.codePointLength(content);
+            if (length > Message.MAX_CONTENT_LENGTH) {
+                throw new IllegalStateException("Message content is too long! Max length is "
+                        + Message.MAX_CONTENT_LENGTH + " characters, provided " + length);
+            }
         }
 
         if (embeds.size() > Message.MAX_EMBED_COUNT) {
@@ -314,8 +322,8 @@ public class MessageCreateBuilder extends AbstractMessageBuilder<MessageCreateDa
             throw new IllegalStateException("Cannot build message with over " + Message.MAX_COMPONENT_COUNT
                     + " top-level components, provided " + components.size());
         }
-        List<? extends Component> illegalV1Components = ComponentsUtil.getIllegalV1Components(components);
-        if (!illegalV1Components.isEmpty()) {
+        if (ComponentsUtil.hasIllegalV1Components(components)) {
+            List<? extends Component> illegalV1Components = ComponentsUtil.getIllegalV1Components(components);
             throw new IllegalStateException(
                     "Cannot build message with components other than ActionRow while using components V1, see #useComponentsV2, provided: "
                             + illegalV1Components);
@@ -327,8 +335,9 @@ public class MessageCreateBuilder extends AbstractMessageBuilder<MessageCreateDa
     @Nonnull
     private MessageCreateData buildV2() {
         // Copy to prevent modifying data after building
-        List<FileUpload> files = new ArrayList<>(this.files);
-        List<MessageTopLevelComponentUnion> components = new ArrayList<>(this.components);
+        List<FileUpload> files = this.files.isEmpty() ? List.of() : new ArrayList<>(this.files);
+        List<MessageTopLevelComponentUnion> components =
+                this.components.isEmpty() ? List.of() : new ArrayList<>(this.components);
         AllowedMentionsData mentions = this.mentions.copy();
 
         if (!content.isEmpty() || !embeds.isEmpty() || poll != null) {
@@ -367,14 +376,19 @@ public class MessageCreateBuilder extends AbstractMessageBuilder<MessageCreateDa
     @Nonnull
     @Override
     public MessageCreateBuilder closeFiles() {
-        files.forEach(IOUtil::silentClose);
+        for (int i = 0, n = files.size(); i < n; i++) {
+            IOUtil.silentClose(files.get(i));
+        }
         files.clear();
         return this;
     }
 
     private void setVoiceMessageIfApplicable(@Nonnull Collection<? extends FileUpload> files) {
-        if (files.stream().anyMatch(FileUpload::isVoiceMessage)) {
-            this.setVoiceMessage(true);
+        for (FileUpload file : files) {
+            if (file.isVoiceMessage()) {
+                this.setVoiceMessage(true);
+                return;
+            }
         }
     }
 }

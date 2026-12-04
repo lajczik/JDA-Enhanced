@@ -89,7 +89,8 @@ public interface ICategorizableChannel extends GuildChannel, IPermissionContaine
      */
     @Nullable
     default Category getParentCategory() {
-        return getGuild().getCategoryById(getParentCategoryIdLong());
+        long parentId = getParentCategoryIdLong();
+        return parentId == 0L ? null : getGuild().getCategoryById(parentId);
     }
 
     /**

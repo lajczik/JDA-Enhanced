@@ -114,27 +114,128 @@ public class EmbedBuilder {
         builder.setTimestamp(data.isNull("timestamp") ? null : OffsetDateTime.parse(data.getString("timestamp")));
         builder.setColor(data.getInt("color", Role.DEFAULT_COLOR_RAW));
 
-        data.optObject("thumbnail").ifPresent(thumbnail -> builder.setThumbnail(thumbnail.getString("url")));
+        if (!data.isNull("thumbnail")) {
+            builder.setThumbnail(data.getObject("thumbnail").getString("url"));
+        }
 
-        data.optObject("author")
-                .ifPresent(author -> builder.setAuthor(
-                        author.getString("name", ""),
-                        author.getString("url", null),
-                        author.getString("icon_url", null)));
+        if (!data.isNull("author")) {
+            DataObject author = data.getObject("author");
+            builder.setAuthor(
+                    author.getString("name", ""), author.getString("url", null), author.getString("icon_url", null));
+        }
 
-        data.optObject("footer")
-                .ifPresent(
-                        footer -> builder.setFooter(footer.getString("text", ""), footer.getString("icon_url", null)));
+        if (!data.isNull("footer")) {
+            DataObject footer = data.getObject("footer");
+            builder.setFooter(footer.getString("text", ""), footer.getString("icon_url", null));
+        }
 
-        data.optObject("image").ifPresent(image -> builder.setImage(image.getString("url")));
+        if (!data.isNull("image")) {
+            builder.setImage(data.getObject("image").getString("url"));
+        }
 
-        data.optArray("fields").ifPresent(arr -> arr.stream(DataArray::getObject)
-                .forEach(field -> builder.addField(
+        if (!data.isNull("fields")) {
+            DataArray arr = data.getArray("fields");
+            for (int i = 0; i < arr.length(); i++) {
+                DataObject field = arr.getObject(i);
+                builder.addField(
                         field.getString("name", ZERO_WIDTH_SPACE),
                         field.getString("value", ZERO_WIDTH_SPACE),
-                        field.getBoolean("inline", false))));
+                        field.getBoolean("inline", false));
+            }
+        }
 
         return builder;
+    }
+
+    private static int trimmedLength(CharSequence cs) {
+        int end = cs.length();
+        int start = 0;
+        while (start < end && cs.charAt(start) <= ' ') {
+            start++;
+        }
+        while (end > start && cs.charAt(end - 1) <= ' ') {
+            end--;
+        }
+        return end - start;
+    }
+
+    /**
+     * Resets this builder to default state.
+     * <br>All parts will be either empty or null after this method has returned.
+     *
+     * @return The current EmbedBuilder with default values
+     */
+    @Nonnull
+    public EmbedBuilder clear() {
+        description.setLength(0);
+        fields.clear();
+        url = null;
+        title = null;
+        timestamp = null;
+        color = Role.DEFAULT_COLOR_RAW;
+        thumbnail = null;
+        author = null;
+        footer = null;
+        image = null;
+        return this;
+    }
+
+    private static boolean isRegexSpace(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == 0x0B;
+    }
+
+    /**
+     * Copies the data from the given embed into this builder.
+     * <br>All the parts of the given embed will be applied to this builder.
+     *
+     * @param  embed
+     *         the existing embed
+     */
+    public void copyFrom(@Nullable MessageEmbed embed) {
+        if (embed != null) {
+            setDescription(embed.getDescription());
+            this.clearFields();
+            this.fields.addAll(embed.getFields());
+            this.url = embed.getUrl();
+            this.title = embed.getTitle();
+            this.timestamp = embed.getTimestamp();
+            this.color = embed.getColorRaw();
+            this.thumbnail = embed.getThumbnail();
+            this.author = embed.getAuthor();
+            this.footer = embed.getFooter();
+            this.image = embed.getImage();
+        }
+    }
+
+    private static boolean isValidEmbedUrl(String url) {
+        int len = url.length();
+        int i = 0;
+        while (i < len && isRegexSpace(url.charAt(i))) {
+            i++;
+        }
+        if (url.regionMatches(true, i, "https://", 0, 8)) {
+            i += 8;
+        } else if (url.regionMatches(true, i, "http://", 0, 7)) {
+            i += 7;
+        } else if (url.regionMatches(true, i, "attachment://", 0, 13)) {
+            i += 13;
+        } else {
+            return false;
+        }
+        int hostStart = i;
+        while (i < len && !isRegexSpace(url.charAt(i))) {
+            i++;
+        }
+        if (i == hostStart) {
+            return false;
+        }
+        while (i < len) {
+            if (!isRegexSpace(url.charAt(i))) {
+                return false;
+            }
+            i++;
+        }
+        return true;
     }
 
     /**
@@ -186,29 +287,8 @@ public class EmbedBuilder {
                 null,
                 footer,
                 image,
-                new ArrayList<>(fields),
+                fields.isEmpty() ? List.of() : new ArrayList<>(fields),
                 0);
-    }
-
-    /**
-     * Resets this builder to default state.
-     * <br>All parts will be either empty or null after this method has returned.
-     *
-     * @return The current EmbedBuilder with default values
-     */
-    @Nonnull
-    public EmbedBuilder clear() {
-        description.setLength(0);
-        fields.clear();
-        url = null;
-        title = null;
-        timestamp = null;
-        color = Role.DEFAULT_COLOR_RAW;
-        thumbnail = null;
-        author = null;
-        footer = null;
-        image = null;
-        return this;
     }
 
     /**
@@ -220,7 +300,14 @@ public class EmbedBuilder {
      */
     public void copyFrom(@Nullable EmbedBuilder builder) {
         if (builder != null) {
-            setDescription(builder.description.toString());
+            this.description.setLength(0);
+            if (!builder.description.isEmpty()) {
+                Checks.check(
+                        builder.description.length() <= MessageEmbed.DESCRIPTION_MAX_LENGTH,
+                        "Description cannot be longer than %d characters.",
+                        MessageEmbed.DESCRIPTION_MAX_LENGTH);
+                this.description.append(builder.description);
+            }
             this.clearFields();
             this.fields.addAll(builder.fields);
             this.url = builder.url;
@@ -232,69 +319,6 @@ public class EmbedBuilder {
             this.footer = builder.footer;
             this.image = builder.image;
         }
-    }
-
-    /**
-     * Copies the data from the given embed into this builder.
-     * <br>All the parts of the given embed will be applied to this builder.
-     *
-     * @param  embed
-     *         the existing embed
-     */
-    public void copyFrom(@Nullable MessageEmbed embed) {
-        if (embed != null) {
-            setDescription(embed.getDescription());
-            this.clearFields();
-            this.fields.addAll(embed.getFields());
-            this.url = embed.getUrl();
-            this.title = embed.getTitle();
-            this.timestamp = embed.getTimestamp();
-            this.color = embed.getColorRaw();
-            this.thumbnail = embed.getThumbnail();
-            this.author = embed.getAuthor();
-            this.footer = embed.getFooter();
-            this.image = embed.getImage();
-        }
-    }
-
-    /**
-     * Checks if the given embed is empty. Empty embeds will throw an exception if built.
-     *
-     * @return true if the embed is empty and cannot be built
-     */
-    public boolean isEmpty() {
-        return (title == null || title.trim().isEmpty())
-                && thumbnail == null
-                && author == null
-                && footer == null
-                && image == null
-                && description.toString().trim().isEmpty()
-                && fields.isEmpty();
-    }
-
-    /**
-     * The overall length of the current EmbedBuilder in displayed characters.
-     * <br>Represents the {@link MessageEmbed#getLength() MessageEmbed.getLength()} value.
-     *
-     * @return length of the current builder state
-     */
-    public int length() {
-        int length = description.toString().trim().length();
-        synchronized (fields) {
-            length = fields.stream()
-                    .map(f -> f.getName().length() + f.getValue().length())
-                    .reduce(length, Integer::sum);
-        }
-        if (title != null) {
-            length += title.length();
-        }
-        if (author != null) {
-            length += author.getName().length();
-        }
-        if (footer != null) {
-            length += footer.getText().length();
-        }
-        return length;
     }
 
     /**
@@ -976,10 +1000,49 @@ public class EmbedBuilder {
         return fields;
     }
 
+    /**
+     * Checks if the given embed is empty. Empty embeds will throw an exception if built.
+     *
+     * @return true if the embed is empty and cannot be built
+     */
+    public boolean isEmpty() {
+        return Helpers.isBlank(title)
+                && thumbnail == null
+                && author == null
+                && footer == null
+                && image == null
+                && Helpers.isBlank(description)
+                && fields.isEmpty();
+    }
+
+    /**
+     * The overall length of the current EmbedBuilder in displayed characters.
+     * <br>Represents the {@link MessageEmbed#getLength() MessageEmbed.getLength()} value.
+     *
+     * @return length of the current builder state
+     */
+    public int length() {
+        int length = trimmedLength(description);
+        for (int i = 0, n = fields.size(); i < n; i++) {
+            MessageEmbed.Field f = fields.get(i);
+            length += f.getName().length() + f.getValue().length();
+        }
+        if (title != null) {
+            length += title.length();
+        }
+        if (author != null) {
+            length += author.getName().length();
+        }
+        if (footer != null) {
+            length += footer.getText().length();
+        }
+        return length;
+    }
+
     private void urlCheck(@Nullable String url) {
         if (url != null) {
             Checks.notLonger(url, MessageEmbed.URL_MAX_LENGTH, "URL");
-            Checks.check(URL_PATTERN.matcher(url).matches(), "URL must be a valid http(s) or attachment url.");
+            Checks.check(isValidEmbedUrl(url), "URL must be a valid http(s) or attachment url.");
         }
     }
 }

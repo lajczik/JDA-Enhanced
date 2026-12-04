@@ -48,6 +48,8 @@ public enum ChannelFlag {
      */
     OBFUSCATED(1 << 17);
 
+    private static final ChannelFlag[] VALUES = values();
+
     private final int value;
 
     ChannelFlag(int value) {
@@ -69,7 +71,7 @@ public enum ChannelFlag {
             return set;
         }
 
-        for (ChannelFlag flag : values()) {
+        for (ChannelFlag flag : VALUES) {
             if ((flag.getRaw() & bitset) != 0) {
                 set.add(flag);
             }

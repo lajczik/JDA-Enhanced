@@ -100,8 +100,16 @@ public class SlashBotExample extends ListenerAdapter {
 
     @Override
     public void onSlashCommandInteraction(SlashCommandInteractionEvent event) {
-        // Only accept commands from guilds
+        if ("say".equals(event.getName())) {
+            // content is required so no null-check here; supported in all contexts
+            say(event, event.getOption("content").getAsString());
+            return;
+        }
+        // Remaining commands only accept guilds
         if (event.getGuild() == null) {
+            event.reply("This command can only be used in a server.")
+                    .setEphemeral(true)
+                    .queue();
             return;
         }
         switch (event.getName()) {
@@ -110,10 +118,6 @@ public class SlashBotExample extends ListenerAdapter {
                 Member member = event.getOption("user").getAsMember();
                 User user = event.getOption("user").getAsUser();
                 ban(event, user, member);
-                break;
-            case "say":
-                // content is required so no null-check here
-                say(event, event.getOption("content").getAsString());
                 break;
             case "leave":
                 leave(event);

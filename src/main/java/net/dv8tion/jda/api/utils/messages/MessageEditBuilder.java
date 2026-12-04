@@ -53,7 +53,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
     protected static final int ATTACHMENTS = 1 << 3;
     protected static final int MENTIONS = 1 << 4;
     protected static final int FLAGS = 1 << 5;
-    private final List<AttachedFile> attachments = new ArrayList<>(10);
+    private final List<AttachedFile> attachments = new ArrayList<>(0);
     private boolean replace = false;
     private int configuredFields = 0;
 
@@ -138,8 +138,8 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
 
     @Nonnull
     @Override
-    public MessageEditBuilder mention(@Nonnull Collection<? extends IMentionable> mentions) {
-        super.mention(mentions);
+    public MessageEditBuilder setMentions(@Nullable Collection<? extends IMentionable> mentions) {
+        super.setMentions(mentions);
         configuredFields |= MENTIONS;
         return this;
     }
@@ -174,6 +174,21 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
         super.addMentionedRoles(roleIds);
         configuredFields |= MENTIONS;
         return this;
+    }
+
+    @Nonnull
+    @Override
+    public MessageEditBuilder addMentions(@Nonnull Collection<? extends IMentionable> mentions) {
+        super.addMentions(mentions);
+        configuredFields |= MENTIONS;
+        return this;
+    }
+
+    @Nonnull
+    @Override
+    @Deprecated(since = "6.7.0-enhanced")
+    public MessageEditBuilder mention(@Nonnull Collection<? extends IMentionable> mentions) {
+        return addMentions(mentions);
     }
 
     @Nonnull
@@ -303,7 +318,9 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
     }
 
     private boolean isV1Valid() {
-        if (isSet(CONTENT) && Helpers.codePointLength(content) > Message.MAX_CONTENT_LENGTH) {
+        if (isSet(CONTENT)
+                && content.length() > Message.MAX_CONTENT_LENGTH
+                && Helpers.codePointLength(content) > Message.MAX_CONTENT_LENGTH) {
             return false;
         }
         if (isSet(EMBEDS) && embeds.size() > Message.MAX_EMBED_COUNT) {
@@ -350,16 +367,22 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
     @Nonnull
     private MessageEditData buildV1() {
         // Copy to prevent modifying data after building
-        String content = this.content.toString().trim();
-        List<MessageEmbed> embeds = new ArrayList<>(this.embeds);
-        List<AttachedFile> attachments = new ArrayList<>(this.attachments);
-        List<MessageTopLevelComponentUnion> components = new ArrayList<>(this.components);
+        String content = !isSet(CONTENT) || this.content.isEmpty()
+                ? ""
+                : this.content.toString().trim();
+        List<MessageEmbed> embeds = !isSet(EMBEDS) || this.embeds.isEmpty() ? List.of() : new ArrayList<>(this.embeds);
+        List<AttachedFile> attachments =
+                !isSet(ATTACHMENTS) || this.attachments.isEmpty() ? List.of() : new ArrayList<>(this.attachments);
+        List<MessageTopLevelComponentUnion> components =
+                !isSet(COMPONENTS) || this.components.isEmpty() ? List.of() : new ArrayList<>(this.components);
         AllowedMentionsData mentions = this.mentions.copy();
 
-        int length = isSet(CONTENT) ? Helpers.codePointLength(content) : 0;
-        if (length > Message.MAX_CONTENT_LENGTH) {
-            throw new IllegalStateException("Message content is too long! Max length is " + Message.MAX_CONTENT_LENGTH
-                    + " characters, provided " + length);
+        if (isSet(CONTENT) && content.length() > Message.MAX_CONTENT_LENGTH) {
+            int length = Helpers.codePointLength(content);
+            if (length > Message.MAX_CONTENT_LENGTH) {
+                throw new IllegalStateException("Message content is too long! Max length is "
+                        + Message.MAX_CONTENT_LENGTH + " characters, provided " + length);
+            }
         }
 
         if (isSet(EMBEDS) && embeds.size() > Message.MAX_EMBED_COUNT) {
@@ -372,8 +395,8 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
                 throw new IllegalStateException("Cannot build message with over " + Message.MAX_COMPONENT_COUNT
                         + " top-level components, provided " + components.size());
             }
-            List<? extends Component> illegalComponents = ComponentsUtil.getIllegalV1Components(components);
-            if (!illegalComponents.isEmpty()) {
+            if (ComponentsUtil.hasIllegalV1Components(components)) {
+                List<? extends Component> illegalComponents = ComponentsUtil.getIllegalV1Components(components);
                 throw new IllegalStateException(
                         "Cannot build message with components other than ActionRow while using components V1, see #useComponentsV2, provided: "
                                 + illegalComponents);
@@ -387,8 +410,10 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
     @Nonnull
     private MessageEditData buildV2() {
         // Copy to prevent modifying data after building
-        List<AttachedFile> attachments = new ArrayList<>(this.attachments);
-        List<MessageTopLevelComponentUnion> components = new ArrayList<>(this.components);
+        List<AttachedFile> attachments =
+                !isSet(ATTACHMENTS) || this.attachments.isEmpty() ? List.of() : new ArrayList<>(this.attachments);
+        List<MessageTopLevelComponentUnion> components =
+                !isSet(COMPONENTS) || this.components.isEmpty() ? List.of() : new ArrayList<>(this.components);
         AllowedMentionsData mentions = this.mentions.copy();
 
         if ((isSet(CONTENT) && !content.isEmpty()) || (isSet(EMBEDS) && !embeds.isEmpty())) {

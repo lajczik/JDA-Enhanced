@@ -352,9 +352,11 @@ public interface Webhook extends ISnowflake, WebhookClient<Message> {
         @CheckReturnValue
         public RestAction<Webhook> resolve() {
             Route.CompiledRoute route = Route.Webhooks.GET_WEBHOOK.compile(getId());
-            return new RestActionImpl<>(api, route, (response, request) -> request.getJDA()
-                    .getEntityBuilder()
-                    .createWebhook(response.getObject(), true));
+            return new RestActionImpl<>(
+                    api,
+                    route,
+                    (response, request) ->
+                            request.getJDA().getEntityBuilder().createWebhook(response.getObject(), true));
         }
     }
 

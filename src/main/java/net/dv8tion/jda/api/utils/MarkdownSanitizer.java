@@ -16,12 +16,7 @@
 
 package net.dv8tion.jda.api.utils;
 
-import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
-import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
-import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import net.dv8tion.jda.internal.utils.Checks;
-
-import java.util.regex.Pattern;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -67,29 +62,6 @@ public class MarkdownSanitizer {
     private static final int ESCAPED_UNDERLINE = Integer.MIN_VALUE | UNDERLINE;
     private static final int ESCAPED_STRIKE = Integer.MIN_VALUE | STRIKE;
     private static final int ESCAPED_QUOTE = Integer.MIN_VALUE | QUOTE;
-
-    private static final Pattern codeLanguage = Pattern.compile("^\\w+\n.*", Pattern.MULTILINE | Pattern.DOTALL);
-    private static final Pattern quote = Pattern.compile("> +.*", Pattern.DOTALL | Pattern.MULTILINE);
-    private static final Pattern quoteBlock = Pattern.compile(">>>\\s+\\S.*", Pattern.DOTALL | Pattern.MULTILINE);
-
-    private static final Int2ObjectMap<String> tokens;
-
-    static {
-        Int2ObjectOpenHashMap<String> map = new Int2ObjectOpenHashMap<>(11);
-        map.put(NORMAL, "");
-        map.put(BOLD, "**");
-        map.put(ITALICS_U, "_");
-        map.put(ITALICS_A, "*");
-        map.put(BOLD | ITALICS_A, "***");
-        map.put(MONO, "`");
-        map.put(MONO_TWO, "``");
-        map.put(BLOCK, "```");
-        map.put(SPOILER, "||");
-        map.put(UNDERLINE, "__");
-        map.put(STRIKE, "~~");
-        map.trim();
-        tokens = Int2ObjectMaps.unmodifiable(map);
-    }
 
     private int ignored;
     private SanitizationStrategy strategy;
@@ -294,41 +266,16 @@ public class MarkdownSanitizer {
         return this;
     }
 
-    private int getRegion(int index, @Nonnull String sequence) {
-        if (sequence.length() - index >= 3) {
-            String threeChars = sequence.substring(index, index + 3);
-            switch (threeChars) {
-                case "```":
-                    return doesEscape(index, sequence) ? ESCAPED_BLOCK : BLOCK;
-                case "***":
-                    return doesEscape(index, sequence) ? ESCAPED_BOLD | ITALICS_A : BOLD | ITALICS_A;
+    private static boolean isWordChars(String seq, int end) {
+        for (int i = 0; i < end; i++) {
+            char ch = seq.charAt(i);
+            boolean isWord =
+                    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+            if (!isWord) {
+                return false;
             }
         }
-        if (sequence.length() - index >= 2) {
-            String twoChars = sequence.substring(index, index + 2);
-            switch (twoChars) {
-                case "**":
-                    return doesEscape(index, sequence) ? ESCAPED_BOLD : BOLD;
-                case "__":
-                    return doesEscape(index, sequence) ? ESCAPED_UNDERLINE : UNDERLINE;
-                case "~~":
-                    return doesEscape(index, sequence) ? ESCAPED_STRIKE : STRIKE;
-                case "``":
-                    return doesEscape(index, sequence) ? ESCAPED_MONO_TWO : MONO_TWO;
-                case "||":
-                    return doesEscape(index, sequence) ? ESCAPED_SPOILER : SPOILER;
-            }
-        }
-        char current = sequence.charAt(index);
-        switch (current) {
-            case '*':
-                return doesEscape(index, sequence) ? ESCAPED_ITALICS_A : ITALICS_A;
-            case '_':
-                return doesEscape(index, sequence) ? ESCAPED_ITALICS_U : ITALICS_U;
-            case '`':
-                return doesEscape(index, sequence) ? ESCAPED_MONO : MONO;
-        }
-        return NORMAL;
+        return true;
     }
 
     private boolean hasCollision(int index, @Nonnull String sequence, char c) {
@@ -420,17 +367,9 @@ public class MarkdownSanitizer {
         return -1;
     }
 
-    @Nonnull
-    private String handleRegion(int start, int end, @Nonnull String sequence, int region) {
-        String resolved = sequence.substring(start, end);
-        switch (region) {
-            case BLOCK:
-            case MONO:
-            case MONO_TWO:
-                return resolved;
-            default:
-                return new MarkdownSanitizer(ignored, strategy).compute(resolved);
-        }
+    private static boolean matchesQuoteAt(String sequence, int start) {
+        int len = sequence.length();
+        return start + 1 < len && sequence.charAt(start) == '>' && sequence.charAt(start + 1) == ' ';
     }
 
     private int getDelta(int region) {
@@ -464,34 +403,26 @@ public class MarkdownSanitizer {
         }
     }
 
-    private void applyStrategy(int region, @Nonnull String seq, @Nonnull StringBuilder builder) {
-        if (strategy == SanitizationStrategy.REMOVE) {
-            if (codeLanguage.matcher(seq).matches()) {
-                builder.append(seq.substring(seq.indexOf("\n") + 1));
-            } else {
-                builder.append(seq);
-            }
-            return;
+    private static boolean isRegexWhitespace(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == 0x0B;
+    }
+
+    private static boolean matchesQuoteBlockAt(String sequence, int start) {
+        int len = sequence.length();
+        if (start + 4 >= len
+                || sequence.charAt(start) != '>'
+                || sequence.charAt(start + 1) != '>'
+                || sequence.charAt(start + 2) != '>') {
+            return false;
         }
-        String token = tokens.get(region);
-        if (token == null) {
-            throw new IllegalStateException(
-                    "Found illegal region for strategy ESCAPE '" + region + "' with no known format token!");
+        int p = start + 3;
+        if (!isRegexWhitespace(sequence.charAt(p))) {
+            return false;
         }
-        if (region == UNDERLINE) {
-            // UNDERLINE needs special handling because the client thinks
-            // its ITALICS_U if you only escape once
-            token = "_\\_";
-        } else if (region == BOLD) {
-            // BOLD needs special handling because the client thinks
-            // its ITALICS_A if you only escape once
-            token = "*\\*";
-        } else if (region == (BOLD | ITALICS_A)) {
-            // BOLD | ITALICS_A needs special handling because the client thinks
-            // its BOLD if you only escape once
-            token = "*\\*\\*";
+        while (p < len && isRegexWhitespace(sequence.charAt(p))) {
+            p++;
         }
-        builder.append("\\").append(token).append(seq).append("\\").append(token);
+        return p < len;
     }
 
     private boolean doesEscape(int index, @Nonnull String seq) {
@@ -513,6 +444,97 @@ public class MarkdownSanitizer {
         return (nextRegion & ignored) == nextRegion;
     }
 
+    private int getRegion(int index, @Nonnull String sequence) {
+        int len = sequence.length();
+        char current = sequence.charAt(index);
+        switch (current) {
+            case '*':
+                if (len - index >= 3 && sequence.charAt(index + 1) == '*' && sequence.charAt(index + 2) == '*') {
+                    return doesEscape(index, sequence) ? ESCAPED_BOLD | ITALICS_A : BOLD | ITALICS_A;
+                }
+                if (len - index >= 2 && sequence.charAt(index + 1) == '*') {
+                    return doesEscape(index, sequence) ? ESCAPED_BOLD : BOLD;
+                }
+                return doesEscape(index, sequence) ? ESCAPED_ITALICS_A : ITALICS_A;
+            case '_':
+                if (len - index >= 2 && sequence.charAt(index + 1) == '_') {
+                    return doesEscape(index, sequence) ? ESCAPED_UNDERLINE : UNDERLINE;
+                }
+                return doesEscape(index, sequence) ? ESCAPED_ITALICS_U : ITALICS_U;
+            case '`':
+                if (len - index >= 3 && sequence.charAt(index + 1) == '`' && sequence.charAt(index + 2) == '`') {
+                    return doesEscape(index, sequence) ? ESCAPED_BLOCK : BLOCK;
+                }
+                if (len - index >= 2 && sequence.charAt(index + 1) == '`') {
+                    return doesEscape(index, sequence) ? ESCAPED_MONO_TWO : MONO_TWO;
+                }
+                return doesEscape(index, sequence) ? ESCAPED_MONO : MONO;
+            case '~':
+                if (len - index >= 2 && sequence.charAt(index + 1) == '~') {
+                    return doesEscape(index, sequence) ? ESCAPED_STRIKE : STRIKE;
+                }
+                return NORMAL;
+            case '|':
+                if (len - index >= 2 && sequence.charAt(index + 1) == '|') {
+                    return doesEscape(index, sequence) ? ESCAPED_SPOILER : SPOILER;
+                }
+                return NORMAL;
+            default:
+                return NORMAL;
+        }
+    }
+
+    @Nonnull
+    private String handleRegion(int start, int end, @Nonnull String sequence, int region) {
+        String resolved = sequence.substring(start, end);
+        switch (region) {
+            case BLOCK:
+            case MONO:
+            case MONO_TWO:
+                return resolved;
+            default:
+                return compute(resolved);
+        }
+    }
+
+    private void applyStrategy(int region, @Nonnull String seq, @Nonnull StringBuilder builder) {
+        if (strategy == SanitizationStrategy.REMOVE) {
+            if (region == BLOCK) {
+                int nl = seq.indexOf('\n');
+                if (nl > 0 && isWordChars(seq, nl)) {
+                    builder.append(seq, nl + 1, seq.length());
+                    return;
+                }
+            }
+            builder.append(seq);
+            return;
+        }
+        if (region == UNDERLINE) {
+            builder.append("\\_\\_").append(seq).append("\\_\\_");
+            return;
+        } else if (region == BOLD) {
+            builder.append("\\*\\*").append(seq).append("\\*\\*");
+            return;
+        } else if (region == (BOLD | ITALICS_A)) {
+            builder.append("\\*\\*\\*").append(seq).append("\\*\\*\\*");
+            return;
+        }
+        String token = switch (region) {
+            case NORMAL -> "";
+            case ITALICS_U -> "_";
+            case ITALICS_A -> "*";
+            case MONO -> "`";
+            case MONO_TWO -> "``";
+            case BLOCK -> "```";
+            case SPOILER -> "||";
+            case STRIKE -> "~~";
+            default ->
+                throw new IllegalStateException(
+                        "Found illegal region for strategy ESCAPE '" + region + "' with no known format token!");
+        };
+        builder.append('\\').append(token).append(seq).append('\\').append(token);
+    }
+
     /**
      * Computes the provided input.
      * <br>Uses the specified {@link MarkdownSanitizer.SanitizationStrategy} and
@@ -529,14 +551,15 @@ public class MarkdownSanitizer {
     @Nonnull
     public String compute(@Nonnull String sequence) {
         Checks.notNull(sequence, "Input");
-        StringBuilder builder = new StringBuilder();
-        String end = handleQuote(sequence);
+        String end = handleQuote(sequence, 0);
         if (end != null) {
             return end;
         }
 
+        int len = sequence.length();
+        StringBuilder builder = null;
         boolean onlySpacesSinceNewLine = true;
-        for (int i = 0; i < sequence.length(); ) {
+        for (int i = 0; i < len; ) {
             int nextRegion = getRegion(i, sequence);
             char c = sequence.charAt(i);
             boolean isNewLine = c == '\n';
@@ -544,49 +567,67 @@ public class MarkdownSanitizer {
             onlySpacesSinceNewLine = isNewLine || (onlySpacesSinceNewLine && isSpace);
 
             if (nextRegion == NORMAL) {
-                builder.append(sequence.charAt(i++));
-                if ((isNewLine || (isSpace && onlySpacesSinceNewLine)) && i < sequence.length()) {
-                    String result = handleQuote(sequence.substring(i));
+                if (builder != null) {
+                    builder.append(c);
+                }
+                i++;
+                if ((isNewLine || (isSpace && onlySpacesSinceNewLine)) && i < len && sequence.charAt(i) == '>') {
+                    String result = handleQuote(sequence, i);
                     if (result != null) {
+                        if (builder == null) {
+                            builder = new StringBuilder(i + result.length());
+                            builder.append(sequence, 0, i);
+                        }
                         return builder.append(result).toString();
                     }
                 }
                 continue;
             }
 
-            int endRegion = findEndIndex(i, nextRegion, sequence);
-            if (isIgnored(nextRegion) || endRegion == -1) {
+            if (isIgnored(nextRegion)) {
                 int delta = getDelta(nextRegion);
-                for (int j = 0; j < delta; j++) {
-                    builder.append(sequence.charAt(i++));
+                if (builder != null) {
+                    builder.append(sequence, i, i + delta);
                 }
+                i += delta;
                 continue;
             }
+            int endRegion = findEndIndex(i, nextRegion, sequence);
             int delta = getDelta(nextRegion);
+            if (endRegion == -1) {
+                if (builder != null) {
+                    builder.append(sequence, i, i + delta);
+                }
+                i += delta;
+                continue;
+            }
+            if (builder == null) {
+                builder = new StringBuilder(len);
+                if (i > 0) {
+                    builder.append(sequence, 0, i);
+                }
+            }
             applyStrategy(nextRegion, handleRegion(i + delta, endRegion, sequence, nextRegion), builder);
             i = endRegion + delta;
         }
-        return builder.toString();
+        return builder == null ? sequence : builder.toString();
     }
 
-    private String handleQuote(@Nonnull String sequence) {
+    private String handleQuote(@Nonnull String sequence, int offset) {
         // Special handling for quote
-        if (!isIgnored(QUOTE) && quote.matcher(sequence).matches()) {
-            int start = sequence.indexOf('>');
-            if (start < 0) {
-                start = 0;
-            }
-            StringBuilder builder = new StringBuilder(compute(sequence.substring(start + 2)));
+        if (!isIgnored(QUOTE) && matchesQuoteAt(sequence, offset)) {
+            int start = offset + 2;
+            String inner = compute(sequence.substring(start));
             if (strategy == SanitizationStrategy.ESCAPE) {
-                builder.insert(0, "\\> ");
+                return "\\> " + inner;
             }
-            return builder.toString();
+            return inner;
 
-        } else if (!isIgnored(QUOTE_BLOCK) && quoteBlock.matcher(sequence).matches()) {
+        } else if (!isIgnored(QUOTE_BLOCK) && matchesQuoteBlockAt(sequence, offset)) {
             if (strategy == SanitizationStrategy.ESCAPE) {
-                return compute("\\".concat(sequence));
+                return compute("\\".concat(offset == 0 ? sequence : sequence.substring(offset)));
             }
-            return compute(sequence.substring(4));
+            return compute(sequence.substring(offset + 4));
         }
         return null;
     }

@@ -20,6 +20,8 @@ import net.dv8tion.jda.internal.utils.Checks;
 
 import java.util.Collection;
 import java.util.EnumSet;
+import java.util.List;
+import java.util.RandomAccess;
 
 import javax.annotation.Nonnull;
 
@@ -102,6 +104,19 @@ public enum Permission {
     // This is an optimization suggested by Effective Java 3rd Edition - Item 54
     public static final Permission[] EMPTY_PERMISSIONS = new Permission[0];
 
+    private static final Permission[] VALUES = values();
+    private static final Permission[] BY_OFFSET = buildOffsetTable();
+
+    private static Permission[] buildOffsetTable() {
+        Permission[] table = new Permission[64];
+        for (Permission perm : VALUES) {
+            if (perm.offset >= 0 && perm.offset < table.length && table[perm.offset] == null) {
+                table[perm.offset] = perm;
+            }
+        }
+        return table;
+    }
+
     private final int offset;
     private final long raw;
     private final boolean isGuild, isChannel;
@@ -127,12 +142,11 @@ public enum Permission {
      */
     @Nonnull
     public static Permission getFromOffset(int offset) {
-        for (Permission perm : values()) {
-            if (perm.offset == offset) {
-                return perm;
-            }
+        if (offset < 0 || offset >= BY_OFFSET.length) {
+            return UNKNOWN;
         }
-        return UNKNOWN;
+        Permission perm = BY_OFFSET[offset];
+        return perm != null ? perm : UNKNOWN;
     }
 
     /**
@@ -149,13 +163,20 @@ public enum Permission {
      */
     @Nonnull
     public static EnumSet<Permission> getPermissions(long permissions) {
-        if (permissions == 0) {
+        if (permissions == 0L) {
             return EnumSet.noneOf(Permission.class);
         }
         EnumSet<Permission> perms = EnumSet.noneOf(Permission.class);
-        for (Permission perm : Permission.values()) {
-            if (perm != UNKNOWN && (permissions & perm.raw) == perm.raw) {
+        long remaining = permissions;
+        while (remaining != 0L) {
+            int offset = Long.numberOfTrailingZeros(remaining);
+            remaining &= remaining - 1L;
+            Permission perm = BY_OFFSET[offset];
+            if (perm != null) {
                 perms.add(perm);
+                if (offset == 28) {
+                    perms.add(MANAGE_PERMISSIONS);
+                }
             }
         }
         return perms;
@@ -195,8 +216,26 @@ public enum Permission {
      */
     public static long getRaw(@Nonnull Collection<Permission> permissions) {
         Checks.notNull(permissions, "Permission Collection");
+        if (permissions.isEmpty()) {
+            return 0L;
+        }
 
-        return getRaw(permissions.toArray(EMPTY_PERMISSIONS));
+        long raw = 0;
+        if (permissions instanceof List<?> list && list instanceof RandomAccess) {
+            for (int i = 0, size = list.size(); i < size; i++) {
+                Permission perm = (Permission) list.get(i);
+                if (perm != null && perm != UNKNOWN) {
+                    raw |= perm.raw;
+                }
+            }
+            return raw;
+        }
+        for (Permission perm : permissions) {
+            if (perm != null && perm != UNKNOWN) {
+                raw |= perm.raw;
+            }
+        }
+        return raw;
     }
 
     /**

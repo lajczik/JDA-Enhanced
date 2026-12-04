@@ -482,29 +482,110 @@ public interface MessageRequest<R extends MessageRequest<R>> extends MessageData
     R setAllowedMentions(@Nullable Collection<Message.MentionType> allowedMentions);
 
     /**
-     * Used to provide a whitelist for {@link User Users}, {@link Member Members}
-     * and {@link Role Roles} that should be pinged,
+     * Sets the {@link User Users}, {@link Member Members} and {@link Role Roles} that should be pinged,
      * even when they would not be pinged otherwise according to the Set of allowed mention types.
+     * <br>On other types of {@link IMentionable}, this does nothing.
+     * <br>This will replace any previously configured user and role mentions.
+     *
+     * <p><b>Note:</b> When a User/Member is whitelisted this way, then parsing of User mentions is automatically disabled (same applies to Roles).
+     * <br>Also note that whitelisting users or roles implicitly disables parsing of other mentions, if not otherwise set via
+     * {@link #setDefaultMentions(Collection)} or {@link #setAllowedMentions(Collection)}.
+     *
+     * @param mentions Users, Members and Roles that should be explicitly whitelisted to be pingable, or {@code null} to clear.
+     * @return The same instance for chaining
+     * @throws IllegalArgumentException If the collection contains null elements
+     * @see #addMentions(Collection)
+     * @see #setAllowedMentions(Collection)
+     * @see #setDefaultMentions(Collection)
+     */
+    @Nonnull
+    @CheckReturnValue
+    R setMentions(@Nullable Collection<? extends IMentionable> mentions);
+
+    /**
+     * Sets the {@link User Users}, {@link Member Members} and {@link Role Roles} that should be pinged,
+     * even when they would not be pinged otherwise according to the Set of allowed mention types.
+     * <br>On other types of {@link IMentionable}, this does nothing.
+     * <br>This will replace any previously configured user and role mentions.
+     *
+     * <p><b>Note:</b> When a User/Member is whitelisted this way, then parsing of User mentions is automatically disabled (same applies to Roles).
+     * <br>Also note that whitelisting users or roles implicitly disables parsing of other mentions, if not otherwise set via
+     * {@link #setDefaultMentions(Collection)} or {@link #setAllowedMentions(Collection)}.
+     *
+     * @param mentions Users, Members and Roles that should be explicitly whitelisted to be pingable. Providing no arguments will clear the whitelisted mentions.
+     * @return The same instance for chaining
+     * @throws IllegalArgumentException If null is provided or any element is null
+     * @see #addMentions(IMentionable...)
+     * @see #setAllowedMentions(Collection)
+     * @see #setDefaultMentions(Collection)
+     */
+    @Nonnull
+    @CheckReturnValue
+    default R setMentions(@Nonnull IMentionable... mentions) {
+        if (mentions == null) {
+            return setMentions((Collection<? extends IMentionable>) null);
+        }
+        if (mentions.length == 0) {
+            return setMentions(Collections.emptyList());
+        }
+        if (mentions.length == 1) {
+            Checks.notNull(mentions[0], "Mentionable");
+            return setMentions(Collections.singletonList(mentions[0]));
+        }
+        Checks.noneNull(mentions, "Mentions");
+        return setMentions(Arrays.asList(mentions));
+    }
+
+    /**
+     * Adds the provided {@link User Users}, {@link Member Members} and {@link Role Roles} to the whitelist
+     * of mentions that should be pinged, even when they would not be pinged otherwise according to the Set of allowed mention types.
      * <br>On other types of {@link IMentionable}, this does nothing.
      *
      * <p><b>Note:</b> When a User/Member is whitelisted this way, then parsing of User mentions is automatically disabled (same applies to Roles).
      * <br>Also note that whitelisting users or roles implicitly disables parsing of other mentions, if not otherwise set via
      * {@link #setDefaultMentions(Collection)} or {@link #setAllowedMentions(Collection)}.
      *
-     * @param  mentions
-     *         Users, Members and Roles that should be explicitly whitelisted to be pingable.
-     *
-     * @throws IllegalArgumentException
-     *         If null is provided
-     *
+     * @param mentions Users, Members and Roles that should be explicitly whitelisted to be pingable.
      * @return The same instance for chaining
-     *
-     * @see    #setAllowedMentions(Collection)
-     * @see    #setDefaultMentions(Collection)
+     * @throws IllegalArgumentException If null is provided or any element is null
+     * @see #setMentions(Collection)
+     * @see #setAllowedMentions(Collection)
+     * @see #setDefaultMentions(Collection)
      */
     @Nonnull
     @CheckReturnValue
-    R mention(@Nonnull Collection<? extends IMentionable> mentions);
+    R addMentions(@Nonnull Collection<? extends IMentionable> mentions);
+
+    /**
+     * Adds the provided {@link User Users}, {@link Member Members} and {@link Role Roles} to the whitelist
+     * of mentions that should be pinged, even when they would not be pinged otherwise according to the Set of allowed mention types.
+     * <br>On other types of {@link IMentionable}, this does nothing.
+     *
+     * <p><b>Note:</b> When a User/Member is whitelisted this way, then parsing of User mentions is automatically disabled (same applies to Roles).
+     * <br>Also note that whitelisting users or roles implicitly disables parsing of other mentions, if not otherwise set via
+     * {@link #setDefaultMentions(Collection)} or {@link #setAllowedMentions(Collection)}.
+     *
+     * @param mentions Users, Members and Roles that should be explicitly whitelisted to be pingable.
+     * @return The same instance for chaining
+     * @throws IllegalArgumentException If null is provided or any element is null
+     * @see #setMentions(IMentionable...)
+     * @see #setAllowedMentions(Collection)
+     * @see #setDefaultMentions(Collection)
+     */
+    @Nonnull
+    @CheckReturnValue
+    default R addMentions(@Nonnull IMentionable... mentions) {
+        Checks.notNull(mentions, "Mentions");
+        if (mentions.length == 0) {
+            return addMentions(Collections.emptyList());
+        }
+        if (mentions.length == 1) {
+            Checks.notNull(mentions[0], "Mentionable");
+            return addMentions(Collections.singletonList(mentions[0]));
+        }
+        Checks.noneNull(mentions, "Mentions");
+        return addMentions(Arrays.asList(mentions));
+    }
 
     /**
      * Used to provide a whitelist for {@link User Users}, {@link Member Members}
@@ -524,14 +605,52 @@ public interface MessageRequest<R extends MessageRequest<R>> extends MessageData
      *
      * @return The same instance for chaining
      *
+     * @see    #addMentions(Collection)
+     * @see    #setMentions(Collection)
      * @see    #setAllowedMentions(Collection)
      * @see    #setDefaultMentions(Collection)
+     *
+     * @deprecated This method is confusing because it only adds mentions rather than setting them.
+     *             Use {@link #addMentions(Collection)} to add mentions, or {@link #setMentions(Collection)} to set/replace them.
      */
+    @Deprecated(since = "6.7.0-enhanced")
+    @Nonnull
+    @CheckReturnValue
+    default R mention(@Nonnull Collection<? extends IMentionable> mentions) {
+        return addMentions(mentions);
+    }
+
+    /**
+     * Used to provide a whitelist for {@link User Users}, {@link Member Members}
+     * and {@link Role Roles} that should be pinged,
+     * even when they would not be pinged otherwise according to the Set of allowed mention types.
+     * <br>On other types of {@link IMentionable}, this does nothing.
+     *
+     * <p><b>Note:</b> When a User/Member is whitelisted this way, then parsing of User mentions is automatically disabled (same applies to Roles).
+     * <br>Also note that whitelisting users or roles implicitly disables parsing of other mentions, if not otherwise set via
+     * {@link #setDefaultMentions(Collection)} or {@link #setAllowedMentions(Collection)}.
+     *
+     * @param  mentions
+     *         Users, Members and Roles that should be explicitly whitelisted to be pingable.
+     *
+     * @throws IllegalArgumentException
+     *         If null is provided
+     *
+     * @return The same instance for chaining
+     *
+     * @see    #addMentions(IMentionable...)
+     * @see    #setMentions(IMentionable...)
+     * @see    #setAllowedMentions(Collection)
+     * @see    #setDefaultMentions(Collection)
+     *
+     * @deprecated This method is confusing because it only adds mentions rather than setting them.
+     *             Use {@link #addMentions(IMentionable...)} to add mentions, or {@link #setMentions(IMentionable...)} to set/replace them.
+     */
+    @Deprecated(since = "6.7.0-enhanced")
     @Nonnull
     @CheckReturnValue
     default R mention(@Nonnull IMentionable... mentions) {
-        Checks.notNull(mentions, "Mentions");
-        return mention(Arrays.asList(mentions));
+        return addMentions(mentions);
     }
 
     /**

@@ -67,9 +67,10 @@ public interface IThreadContainer extends GuildChannel, IPermissionContainer {
     @Nonnull
     @Unmodifiable
     default List<ThreadChannel> getThreadChannels() {
-        return getGuild().getThreadChannelCache().applyStream(stream -> stream.filter(
-                        thread -> this.equals(thread.getParentChannel()))
-                .toList());
+        return getGuild()
+                .getThreadChannelCache()
+                .applyStream(stream -> stream.filter(thread -> this.equals(thread.getParentChannel()))
+                        .toList());
     }
 
     /**

@@ -250,6 +250,26 @@ public enum MessageType {
      */
     UNKNOWN(-1, false, true);
 
+    private static final MessageType[] BY_ID = buildLookupTable();
+
+    private static MessageType[] buildLookupTable() {
+        MessageType[] values = values();
+        int maxId = 0;
+        for (MessageType type : values) {
+            if (type.id > maxId) {
+                maxId = type.id;
+            }
+        }
+        MessageType[] table = new MessageType[maxId + 1];
+        java.util.Arrays.fill(table, UNKNOWN);
+        for (MessageType type : values) {
+            if (type.id >= 0) {
+                table[type.id] = type;
+            }
+        }
+        return table;
+    }
+
     private final int id;
     private final boolean system;
     private final boolean deletable;
@@ -269,12 +289,7 @@ public enum MessageType {
      */
     @Nonnull
     public static MessageType fromId(int id) {
-        for (MessageType type : values()) {
-            if (type.id == id) {
-                return type;
-            }
-        }
-        return UNKNOWN;
+        return id >= 0 && id < BY_ID.length ? BY_ID[id] : UNKNOWN;
     }
 
     /**

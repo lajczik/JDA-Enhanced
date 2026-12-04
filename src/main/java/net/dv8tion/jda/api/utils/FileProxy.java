@@ -20,8 +20,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufInputStream;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.HttpHeaderNames;
-import io.netty.handler.codec.http.HttpHeaderValues;
-import io.netty.handler.codec.http.HttpMethod;
+import io.netty.util.ReferenceCountUtil;
 import net.dv8tion.jda.api.entities.Icon;
 import net.dv8tion.jda.api.exceptions.HttpException;
 import net.dv8tion.jda.api.requests.RestConfig;
@@ -43,7 +42,7 @@ import java.nio.file.*;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
-import java.util.function.Function;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.annotation.CheckReturnValue;
 import javax.annotation.Nonnull;
@@ -53,7 +52,9 @@ import javax.annotation.Nullable;
  * A utility class to download files.
  */
 public class FileProxy {
+    private static final Object CLIENT_LOCK = new Object();
     private static volatile HttpClient defaultHttpClient;
+    private static final Object CANCELLED_MARKER = new Object();
     private static volatile Scheduler defaultScheduler;
 
     private final String url;
@@ -75,8 +76,10 @@ public class FileProxy {
         this.url = url;
     }
 
+    private static volatile HttpClient.ResponseReceiver<?> defaultGetSender;
+
     /**
-     * Sets the default OkHttpClient used by {@link FileProxy} and {@link ImageProxy}.
+     * Sets the default Reactor Netty {@link HttpClient} used by {@link FileProxy} and {@link ImageProxy}.
      * <br>This can still be overridden on a per-instance basis with {@link #withClient(HttpClient)}.
      *
      * @param  httpClient
@@ -86,20 +89,12 @@ public class FileProxy {
      *         If the provided {@link HttpClient} is null
      */
     public static void setDefaultHttpClient(@Nonnull HttpClient httpClient) {
-        Checks.notNull(httpClient, "Default OkHttpClient");
-        FileProxy.defaultHttpClient = httpClient;
-    }
-
-    /**
-     * Resets the default {@link HttpClient} used by {@link FileProxy} and {@link ImageProxy}
-     * if it matches the expected client, or unconditionally if {@code expected} is null.
-     *
-     * @param expected
-     *        The expected {@link HttpClient} to reset, or {@code null} to reset unconditionally
-     */
-    public static void resetDefaultHttpClient(@Nullable HttpClient expected) {
-        if (expected == null || Objects.equals(defaultHttpClient, expected)) {
-            defaultHttpClient = null;
+        Checks.notNull(httpClient, "Default HttpClient");
+        synchronized (CLIENT_LOCK) {
+            FileProxy.defaultHttpClient = httpClient;
+            FileProxy.defaultGetSender = httpClient
+                    .headers(h -> h.set(HttpHeaderNames.USER_AGENT, RestConfig.USER_AGENT))
+                    .get();
         }
     }
 
@@ -151,21 +146,19 @@ public class FileProxy {
     }
 
     /**
-     * Sets the custom OkHttpClient used by this instance, regardless of if {@link #setDefaultHttpClient(HttpClient)} has been used or not.
+     * Resets the default {@link HttpClient} used by {@link FileProxy} and {@link ImageProxy}
+     * if it matches the expected client, or unconditionally if {@code expected} is null.
      *
-     * @param  customHttpClient
-     *         The custom {@link HttpClient} to use while making HTTP requests
-     *
-     * @throws IllegalArgumentException
-     *         If the provided {@link HttpClient} is null
-     *
-     * @return This proxy for chaining convenience.
+     * @param expected
+     *        The expected {@link HttpClient} to reset, or {@code null} to reset unconditionally
      */
-    @Nonnull
-    public FileProxy withClient(@Nonnull HttpClient customHttpClient) {
-        Checks.notNull(customHttpClient, "Custom HTTP client");
-        this.customHttpClient = customHttpClient;
-        return this;
+    public static void resetDefaultHttpClient(@Nullable HttpClient expected) {
+        synchronized (CLIENT_LOCK) {
+            if (expected == null || Objects.equals(defaultHttpClient, expected)) {
+                defaultHttpClient = null;
+                defaultGetSender = null;
+            }
+        }
     }
 
     /**
@@ -221,6 +214,24 @@ public class FileProxy {
         return FutureUtil.thenApplyCancellable(downloadAsByteBuf(url), Icon::from);
     }
 
+    /**
+     * Sets the custom {@link HttpClient} used by this instance, regardless of if {@link #setDefaultHttpClient(HttpClient)} has been used or not.
+     *
+     * @param  customHttpClient
+     *         The custom {@link HttpClient} to use while making HTTP requests
+     *
+     * @throws IllegalArgumentException
+     *         If the provided {@link HttpClient} is null
+     *
+     * @return This proxy for chaining convenience.
+     */
+    @Nonnull
+    public FileProxy withClient(@Nonnull HttpClient customHttpClient) {
+        Checks.notNull(customHttpClient, "Custom HTTP client");
+        this.customHttpClient = customHttpClient;
+        return this;
+    }
+
     @Nonnull
     @CheckReturnValue
     protected CompletableFuture<Path> downloadToPath(String url) {
@@ -232,48 +243,7 @@ public class FileProxy {
         String fileName = lastSlash >= 0 ? path.substring(lastSlash + 1) : path;
         Checks.check(!fileName.isEmpty(), "URL '%s' has no file name", url);
 
-        return downloadToPath(Paths.get(fileName));
-    }
-
-    @Nonnull
-    @CheckReturnValue
-    protected CompletableFuture<Path> downloadToPath(String url, Path path) {
-        Path absolute = path.toAbsolutePath();
-        Path parent = absolute.getParent();
-        Checks.check(
-                parent != null && Files.exists(parent), "Parent folder of the file '%s' does not exist.", absolute);
-        if (Files.exists(absolute)) {
-            Checks.check(Files.isRegularFile(absolute), "Path '%s' is not a regular file.", absolute);
-            Checks.check(Files.isWritable(absolute), "File at '%s' is not writable.", absolute);
-        }
-
-        return FutureUtil.thenApplyCancellable(downloadAsByteBuf(url), buf -> {
-            Path tmpPath = null;
-            try {
-                tmpPath = Files.createTempFile(absolute.getFileName().toString(), ".part");
-                try (FileChannel channel = FileChannel.open(
-                        tmpPath,
-                        StandardOpenOption.WRITE,
-                        StandardOpenOption.CREATE,
-                        StandardOpenOption.TRUNCATE_EXISTING)) {
-                    while (buf.isReadable()) {
-                        buf.readBytes(channel, buf.readableBytes());
-                    }
-                }
-                Files.move(tmpPath, absolute, StandardCopyOption.REPLACE_EXISTING);
-                return absolute;
-            } catch (IOException e) {
-                if (tmpPath != null) {
-                    try {
-                        Files.deleteIfExists(tmpPath);
-                    } catch (IOException ignored) {
-                    }
-                }
-                throw new UncheckedIOException(e);
-            } finally {
-                buf.release();
-            }
-        });
+        return downloadToPath(url, Paths.get(fileName));
     }
 
     // API DOWNLOAD METHOD
@@ -305,28 +275,107 @@ public class FileProxy {
 
     @Nonnull
     @CheckReturnValue
-    protected Mono<ByteBuf> downloadAsMono(String url) {
-        return this.getHttpClient()
-                .request(HttpMethod.GET)
-                .uri(url)
-                .send((req, out) -> {
-                    req.header(HttpHeaderNames.USER_AGENT, RestConfig.USER_AGENT)
-                            .header(HttpHeaderNames.ACCEPT_ENCODING, HttpHeaderValues.GZIP_DEFLATE);
-                    return out;
-                })
-                .responseSingle((response, byteBufMono) -> {
-                    int code = response.status().code();
-                    if (code >= 200 && code < 300) {
-                        return byteBufMono.retain().defaultIfEmpty(Unpooled.EMPTY_BUFFER);
-                    } else {
-                        return byteBufMono
-                                .asString()
-                                .defaultIfEmpty("")
-                                .flatMap(body -> Mono.error(new HttpException(code + ": "
-                                        + response.status().reasonPhrase() + (body.isEmpty() ? "" : " - " + body))));
+    protected CompletableFuture<Path> downloadToPath(String url, Path path) {
+        Path absolute = path.toAbsolutePath();
+        Path parent = absolute.getParent();
+        Checks.check(
+                parent != null && Files.exists(parent), "Parent folder of the file '%s' does not exist.", absolute);
+        if (Files.exists(absolute)) {
+            Checks.check(Files.isRegularFile(absolute), "Path '%s' is not a regular file.", absolute);
+            Checks.check(Files.isWritable(absolute), "File at '%s' is not writable.", absolute);
+        }
+
+        return FutureUtil.thenApplyCancellable(downloadAsByteBuf(url), buf -> {
+            Path tmpPath = null;
+            try {
+                tmpPath = Files.createTempFile(parent, "jda-", ".part");
+                try (FileChannel channel = FileChannel.open(
+                        tmpPath,
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.TRUNCATE_EXISTING)) {
+                    while (buf.isReadable()) {
+                        buf.readBytes(channel, buf.readableBytes());
                     }
-                })
-                .publishOn(getScheduler());
+                }
+                Files.move(tmpPath, absolute, StandardCopyOption.REPLACE_EXISTING);
+                return absolute;
+            } catch (IOException e) {
+                if (tmpPath != null) {
+                    try {
+                        Files.deleteIfExists(tmpPath);
+                    } catch (IOException ignored) {
+                    }
+                }
+                throw new UncheckedIOException(e);
+            } finally {
+                buf.release();
+            }
+        });
+    }
+
+    @Nonnull
+    @CheckReturnValue
+    protected Mono<ByteBuf> downloadAsMono(String url) {
+        return Mono.defer(() -> {
+            AtomicReference<Object> ownershipState = new AtomicReference<>();
+            HttpClient.ResponseReceiver<?> sender = customHttpClient == null ? defaultGetSender : null;
+            if (sender == null) {
+                sender = this.getHttpClient()
+                        .headers(h -> h.set(HttpHeaderNames.USER_AGENT, RestConfig.USER_AGENT))
+                        .get();
+            }
+            return sender.uri(url)
+                    .responseSingle((response, byteBufMono) -> {
+                        int code = response.status().code();
+                        if (code >= 200 && code < 300) {
+                            return byteBufMono
+                                    .defaultIfEmpty(Unpooled.EMPTY_BUFFER)
+                                    .map(buf -> {
+                                        if (!buf.isReadable()) {
+                                            return Unpooled.EMPTY_BUFFER;
+                                        }
+                                        ByteBuf retained = buf.retain();
+                                        if (ownershipState.compareAndSet(null, retained)) {
+                                            return retained;
+                                        }
+                                        // Downstream already cancelled/errored while in-flight
+                                        ReferenceCountUtil.safeRelease(retained);
+                                        return Unpooled.EMPTY_BUFFER;
+                                    });
+                        } else {
+                            String reason = response.status().reasonPhrase();
+                            return byteBufMono
+                                    .asString()
+                                    .defaultIfEmpty("")
+                                    .flatMap(body -> Mono.error(new HttpException(
+                                            code + ": " + reason + (body.isEmpty() ? "" : " - " + body))));
+                        }
+                    })
+                    .publishOn(getScheduler())
+                    .doOnNext(buf -> {
+                        if (buf.isReadable()) {
+                            ownershipState.compareAndSet(buf, null);
+                        }
+                    })
+                    .doOnDiscard(ByteBuf.class, buf -> {
+                        if (ownershipState.compareAndSet(buf, CANCELLED_MARKER)) {
+                            ReferenceCountUtil.safeRelease(buf);
+                        }
+                    })
+                    .doOnError(err -> {
+                        Object leftover = ownershipState.getAndSet(CANCELLED_MARKER);
+                        if (leftover instanceof ByteBuf orphan) {
+                            ReferenceCountUtil.safeRelease(orphan);
+                        }
+                    })
+                    .doOnCancel(() -> {
+                        Object leftover = ownershipState.getAndSet(CANCELLED_MARKER);
+                        if (leftover instanceof ByteBuf orphan) {
+                            ReferenceCountUtil.safeRelease(orphan);
+                        }
+                    });
+        });
     }
 
     /**
@@ -357,11 +406,17 @@ public class FileProxy {
     @Nonnull
     @CheckReturnValue
     protected CompletableFuture<ByteBuf> downloadAsByteBuf(String url) {
-        CompletableFuture<ByteBuf> future = new DownloadFuture<>(getScheduler());
-
-        Disposable disposable = downloadAsMono(url).subscribe(future::complete, future::completeExceptionally);
-
-        return FutureUtil.thenApplyCancellable(future, Function.identity(), disposable::dispose);
+        DownloadFuture<ByteBuf> future = new DownloadFuture<>(getScheduler());
+        Disposable disposable = downloadAsMono(url)
+                .subscribe(
+                        buf -> {
+                            if (!future.complete(buf) && buf.refCnt() > 0) {
+                                buf.release();
+                            }
+                        },
+                        future::completeExceptionally);
+        future.setDisposable(disposable);
+        return future;
     }
 
     /**
@@ -446,9 +501,29 @@ public class FileProxy {
 
     private static class DownloadFuture<T> extends CompletableFuture<T> {
         private final Scheduler scheduler;
+        private volatile Disposable disposable;
 
         private DownloadFuture(Scheduler scheduler) {
             this.scheduler = scheduler;
+        }
+
+        private void setDisposable(Disposable disposable) {
+            this.disposable = disposable;
+            if (isCancelled()) {
+                disposable.dispose();
+            }
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            boolean cancelled = super.cancel(mayInterruptIfRunning);
+            if (cancelled) {
+                Disposable d = this.disposable;
+                if (d != null) {
+                    d.dispose();
+                }
+            }
+            return cancelled;
         }
 
         @Nonnull

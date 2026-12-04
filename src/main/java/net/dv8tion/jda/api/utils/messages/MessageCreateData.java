@@ -61,10 +61,10 @@ public class MessageCreateData implements MessageData, AutoCloseable, Serializab
             boolean tts,
             int flags) {
         this.content = content;
-        this.embeds = Collections.unmodifiableList(embeds);
-        this.files = Collections.unmodifiableList(files);
-        this.allDistinctFiles = createAllDistinctFiles(files, components);
-        this.components = Collections.unmodifiableList(components);
+        this.embeds = embeds.isEmpty() ? List.of() : Collections.unmodifiableList(embeds);
+        this.files = files.isEmpty() ? List.of() : Collections.unmodifiableList(files);
+        this.allDistinctFiles = createAllDistinctFiles(this.files, components);
+        this.components = components.isEmpty() ? List.of() : Collections.unmodifiableList(components);
         this.mentions = mentions;
         this.poll = poll;
         this.tts = tts;
@@ -200,7 +200,13 @@ public class MessageCreateData implements MessageData, AutoCloseable, Serializab
     @Nonnull
     private static Set<FileUpload> createAllDistinctFiles(
             @Nonnull Collection<FileUpload> files, @Nonnull Collection<MessageTopLevelComponentUnion> components) {
-        List<FileUpload> indirectFiles = MessageUtil.getIndirectFiles(components);
+        if (files.isEmpty() && components.isEmpty()) {
+            return Set.of();
+        }
+        List<FileUpload> indirectFiles = components.isEmpty() ? List.of() : MessageUtil.getIndirectFiles(components);
+        if (files.isEmpty() && indirectFiles.isEmpty()) {
+            return Set.of();
+        }
         Set<FileUpload> distinctFiles = new LinkedHashSet<>(files.size() + indirectFiles.size());
         distinctFiles.addAll(files);
         distinctFiles.addAll(indirectFiles);

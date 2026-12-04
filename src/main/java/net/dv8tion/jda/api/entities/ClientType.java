@@ -50,12 +50,12 @@ public enum ClientType {
      */
     @Nonnull
     public static ClientType fromKey(@Nonnull String key) {
-        for (ClientType type : values()) {
-            if (type.key.equals(key)) {
-                return type;
-            }
-        }
-        return UNKNOWN;
+        return switch (key) {
+            case "desktop" -> DESKTOP;
+            case "mobile" -> MOBILE;
+            case "web" -> WEB;
+            default -> UNKNOWN;
+        };
     }
 
     /**

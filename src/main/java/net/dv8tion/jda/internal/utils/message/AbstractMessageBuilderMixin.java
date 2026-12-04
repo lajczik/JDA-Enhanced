@@ -131,8 +131,8 @@ public interface AbstractMessageBuilderMixin<R extends MessageRequest<R>, B exte
 
     @Nonnull
     @Override
-    default R mention(@Nonnull Collection<? extends IMentionable> mentions) {
-        getBuilder().mention(mentions);
+    default R setMentions(@Nullable Collection<? extends IMentionable> mentions) {
+        getBuilder().setMentions(mentions);
         return (R) this;
     }
 
@@ -162,6 +162,20 @@ public interface AbstractMessageBuilderMixin<R extends MessageRequest<R>, B exte
     default R addMentionedRoles(@Nonnull Collection<String> roleIds) {
         getBuilder().addMentionedRoles(roleIds);
         return (R) this;
+    }
+
+    @Nonnull
+    @Override
+    default R addMentions(@Nonnull Collection<? extends IMentionable> mentions) {
+        getBuilder().addMentions(mentions);
+        return (R) this;
+    }
+
+    @Nonnull
+    @Override
+    @Deprecated(since = "6.7.0-enhanced")
+    default R mention(@Nonnull Collection<? extends IMentionable> mentions) {
+        return addMentions(mentions);
     }
 
     @Nonnull

@@ -425,9 +425,11 @@ public interface ScheduledEvent extends ISnowflake, Comparable<ScheduledEvent> {
          *
          * @return The Status related to the provided key, or {@link #UNKNOWN Status.UNKNOWN} if the key is not recognized.
          */
+        private static final Status[] VALUES = values();
+
         @Nonnull
         public static Status fromKey(int key) {
-            for (Status status : Status.values()) {
+            for (Status status : VALUES) {
                 if (status.getKey() == key) {
                     return status;
                 }
@@ -481,9 +483,11 @@ public interface ScheduledEvent extends ISnowflake, Comparable<ScheduledEvent> {
          *
          * @return The Type related to the provided key, or {@link #UNKNOWN Type.UNKNOWN} if the key is not recognized.
          */
+        private static final Type[] VALUES = values();
+
         @Nonnull
         public static Type fromKey(int key) {
-            for (Type type : Type.values()) {
+            for (Type type : VALUES) {
                 if (type.getKey() == key) {
                     return type;
                 }

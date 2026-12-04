@@ -16,7 +16,10 @@
 
 package net.dv8tion.jda.api.utils;
 
-import io.netty.buffer.*;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.ByteBufInputStream;
+import io.netty.buffer.Unpooled;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.ReferenceCounted;
 import net.dv8tion.jda.api.utils.data.DataObject;
@@ -66,12 +69,21 @@ public class FileUpload implements AutoCloseable, AttachedFile {
     private volatile boolean closed = false;
 
     protected FileUpload(InputStream resource, String name) {
+        this(resource, name, true);
+    }
+
+    private FileUpload(InputStream resource, String name, boolean registerCleaner) {
         this.resource = resource;
         this.resourceSupplier = null;
         this.name = name;
         this.spoiler = name != null && name.startsWith("SPOILER_");
-        this.cleanup = new CleanupAction(resource);
-        this.cleanable = CLEANER.register(this, cleanup);
+        if (registerCleaner) {
+            this.cleanup = new CleanupAction(resource);
+            this.cleanable = CLEANER.register(this, cleanup);
+        } else {
+            this.cleanup = null;
+            this.cleanable = null;
+        }
     }
 
     protected FileUpload(Supplier<? extends InputStream> resourceSupplier, String name) {
@@ -79,8 +91,8 @@ public class FileUpload implements AutoCloseable, AttachedFile {
         this.resource = null;
         this.name = name;
         this.spoiler = name != null && name.startsWith("SPOILER_");
-        this.cleanup = new CleanupAction(null);
-        this.cleanable = CLEANER.register(this, cleanup);
+        this.cleanup = null;
+        this.cleanable = null;
     }
 
     /**
@@ -157,8 +169,11 @@ public class FileUpload implements AutoCloseable, AttachedFile {
     @CheckReturnValue
     public static FileUpload fromData(@Nonnull byte[] data, @Nonnull String name) {
         Checks.notNull(data, "Data");
-        Checks.notNull(name, "Name");
-        return fromData(Unpooled.wrappedBuffer(data), name);
+        Checks.notBlank(name, "Name");
+        ByteBuf wrapped = Unpooled.wrappedBuffer(data);
+        FileUpload upload = new FileUpload(new ByteBufInputStream(wrapped.duplicate(), false), name, false);
+        upload.body = new ByteBufRequestBody(wrapped, MediaType.OCTET);
+        return upload;
     }
 
     /**
@@ -266,7 +281,12 @@ public class FileUpload implements AutoCloseable, AttachedFile {
         Checks.notNull(options, "OpenOptions");
         try {
             ByteBuf buffer = IOUtil.readIntoByteBuf(path, NettyConfig.getGlobalAllocator(), options);
-            return fromData(buffer, name);
+            try {
+                return fromData(buffer, name);
+            } catch (Throwable t) {
+                buffer.release();
+                throw t;
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -578,9 +598,11 @@ public class FileUpload implements AutoCloseable, AttachedFile {
         if (resource == null) {
             body = new DataSupplierBody(type, resourceSupplier);
         } else {
-            body = IOUtil.createRequestBody(type, resource, UnpooledByteBufAllocator.DEFAULT);
+            body = IOUtil.createRequestBody(type, resource, NettyConfig.getGlobalAllocator());
         }
-        cleanup.setBody(body);
+        if (cleanup != null) {
+            cleanup.setBody(body);
+        }
         return body;
     }
 
@@ -589,8 +611,9 @@ public class FileUpload implements AutoCloseable, AttachedFile {
         Checks.notNull(builder, "Builder");
         Checks.notNull(partName, "Part name");
         Checks.notNull(type, "Type");
+        boolean shouldRetain = this.body == null || type.equals(this.body.contentType());
         RequestBody requestBody = getRequestBody(type);
-        if (requestBody instanceof ReferenceCounted refCounted) {
+        if (shouldRetain && requestBody instanceof ReferenceCounted refCounted) {
             refCounted.retain();
         }
         if (singleUse) {
@@ -642,7 +665,9 @@ public class FileUpload implements AutoCloseable, AttachedFile {
             }
         } finally {
             this.body = null;
-            cleanable.clean();
+            if (cleanable != null) {
+                cleanable.clean();
+            }
         }
     }
 
@@ -681,6 +706,7 @@ public class FileUpload implements AutoCloseable, AttachedFile {
     private static class SingleUseRequestBody extends RequestBody implements ReferenceCounted, AutoCloseable {
         private final RequestBody delegate;
         private final FileUpload upload;
+        private int partRefCnt = 1;
 
         SingleUseRequestBody(RequestBody delegate, FileUpload upload) {
             this.delegate = delegate;
@@ -733,28 +759,27 @@ public class FileUpload implements AutoCloseable, AttachedFile {
         }
 
         @Override
-        public int refCnt() {
+        public synchronized int refCnt() {
             if (delegate instanceof ReferenceCounted refCounted) {
                 return refCounted.refCnt();
             }
-            return 1;
+            return partRefCnt;
         }
 
         @Nonnull
         @Override
-        public ReferenceCounted retain() {
-            if (delegate instanceof ReferenceCounted refCounted) {
-                refCounted.retain();
-            }
-            return this;
+        public synchronized ReferenceCounted retain() {
+            return retain(1);
         }
 
         @Nonnull
         @Override
-        public ReferenceCounted retain(int increment) {
+        public synchronized ReferenceCounted retain(int increment) {
+            Checks.check(increment > 0, "increment: %d (expected: > 0)", increment);
             if (delegate instanceof ReferenceCounted refCounted) {
                 refCounted.retain(increment);
             }
+            partRefCnt += increment;
             return this;
         }
 
@@ -782,19 +807,34 @@ public class FileUpload implements AutoCloseable, AttachedFile {
         }
 
         @Override
-        public boolean release(int decrement) {
+        public synchronized boolean release(int decrement) {
+            Checks.check(decrement > 0, "decrement: %d (expected: > 0)", decrement);
+            if (partRefCnt <= 0) {
+                return true;
+            }
+            int nextPartRefCnt = Math.max(0, partRefCnt - decrement);
+            partRefCnt = nextPartRefCnt;
+            boolean released = true;
             try {
                 if (delegate instanceof ReferenceCounted refCounted) {
-                    return refCounted.release(decrement);
+                    released = refCounted.release(decrement);
                 }
-                return true;
+                return released;
             } finally {
-                upload.close();
+                if (nextPartRefCnt == 0) {
+                    upload.close();
+                }
             }
         }
 
         @Override
         public void close() {
+            synchronized (this) {
+                if (partRefCnt <= 0) {
+                    return;
+                }
+                partRefCnt = 0;
+            }
             try {
                 if (delegate instanceof AutoCloseable closeable) {
                     IOUtil.silentClose(closeable);

@@ -27,7 +27,6 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.Base64;
 import java.util.Locale;
 
 import javax.annotation.Nonnull;
@@ -45,11 +44,18 @@ import javax.annotation.Nonnull;
  * @see #from(InputStream, IconType)
  */
 public class Icon {
+    private static final byte[] BASE64_ALPHABET =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".getBytes(StandardCharsets.US_ASCII);
+
     protected final String encoding;
 
     protected Icon(@Nonnull IconType type, @Nonnull String base64Encoding) {
         // Note: the usage of `image/jpeg` does not mean png/gif are not supported!
         this.encoding = type.getHeader() + base64Encoding;
+    }
+
+    private Icon(@Nonnull String fullEncoding) {
+        this.encoding = fullEncoding;
     }
 
     /**
@@ -69,12 +75,12 @@ public class Icon {
     @Nonnull
     public static Icon from(@Nonnull File file) throws IOException {
         Checks.notNull(file, "Provided File");
-        Checks.check(file.exists(), "Provided file does not exist!");
-        int index = file.getName().lastIndexOf('.');
+        String fileName = file.getName();
+        int index = fileName.lastIndexOf('.');
         if (index < 0) {
             return from(file, IconType.JPEG);
         }
-        String ext = file.getName().substring(index + 1);
+        String ext = fileName.substring(index + 1);
         IconType type = IconType.fromExtension(ext);
         return from(file, type);
     }
@@ -188,8 +194,16 @@ public class Icon {
     public static Icon from(@Nonnull byte[] data, @Nonnull IconType type) {
         Checks.notNull(data, "Provided byte[]");
         Checks.notNull(type, "IconType");
-
-        return new Icon(type, Base64.getEncoder().encodeToString(data));
+        String header = type.getHeader();
+        int headerLen = header.length();
+        int len = data.length;
+        int b64Len = ((len + 2) / 3) * 4;
+        byte[] combined = new byte[headerLen + b64Len];
+        for (int i = 0; i < headerLen; i++) {
+            combined[i] = (byte) header.charAt(i);
+        }
+        encodeBase64(data, len, combined, headerLen);
+        return new Icon(new String(combined, StandardCharsets.US_ASCII));
     }
 
     /**
@@ -232,15 +246,87 @@ public class Icon {
         Checks.notNull(buffer, "ByteBuf");
         Checks.notNull(type, "IconType");
         try {
-            ByteBuf encoded = io.netty.handler.codec.base64.Base64.encode(buffer);
-            try {
-                String base64 = encoded.toString(StandardCharsets.US_ASCII);
-                return new Icon(type, base64);
-            } finally {
-                encoded.release();
+            int len = buffer.readableBytes();
+            String header = type.getHeader();
+            int headerLen = header.length();
+            int b64Len = ((len + 2) / 3) * 4;
+            byte[] combined = new byte[headerLen + b64Len];
+            for (int i = 0; i < headerLen; i++) {
+                combined[i] = (byte) header.charAt(i);
             }
+            if (buffer.hasArray()) {
+                encodeBase64Range(
+                        buffer.array(), buffer.arrayOffset() + buffer.readerIndex(), len, combined, headerLen);
+            } else {
+                encodeBase64Buf(buffer, buffer.readerIndex(), len, combined, headerLen);
+            }
+            return new Icon(new String(combined, StandardCharsets.US_ASCII));
         } finally {
             buffer.release();
+        }
+    }
+
+    private static void encodeBase64(byte[] src, int len, byte[] dst, int dstOff) {
+        encodeBase64Range(src, 0, len, dst, dstOff);
+    }
+
+    private static void encodeBase64Range(byte[] src, int srcOff, int len, byte[] dst, int dstOff) {
+        int end = srcOff + (len / 3) * 3;
+        int si = srcOff;
+        int di = dstOff;
+        while (si < end) {
+            int bits = ((src[si] & 0xFF) << 16) | ((src[si + 1] & 0xFF) << 8) | (src[si + 2] & 0xFF);
+            dst[di++] = BASE64_ALPHABET[(bits >>> 18) & 0x3F];
+            dst[di++] = BASE64_ALPHABET[(bits >>> 12) & 0x3F];
+            dst[di++] = BASE64_ALPHABET[(bits >>> 6) & 0x3F];
+            dst[di++] = BASE64_ALPHABET[bits & 0x3F];
+            si += 3;
+        }
+        int rem = (srcOff + len) - si;
+        if (rem == 1) {
+            int b0 = src[si] & 0xFF;
+            dst[di++] = BASE64_ALPHABET[b0 >>> 2];
+            dst[di++] = BASE64_ALPHABET[(b0 & 0x03) << 4];
+            dst[di++] = '=';
+            dst[di] = '=';
+        } else if (rem == 2) {
+            int b0 = src[si] & 0xFF;
+            int b1 = src[si + 1] & 0xFF;
+            dst[di++] = BASE64_ALPHABET[b0 >>> 2];
+            dst[di++] = BASE64_ALPHABET[((b0 & 0x03) << 4) | (b1 >>> 4)];
+            dst[di++] = BASE64_ALPHABET[(b1 & 0x0F) << 2];
+            dst[di] = '=';
+        }
+    }
+
+    private static void encodeBase64Buf(ByteBuf src, int srcOff, int len, byte[] dst, int dstOff) {
+        int end = srcOff + (len / 3) * 3;
+        int si = srcOff;
+        int di = dstOff;
+        while (si < end) {
+            int bits = ((src.getByte(si) & 0xFF) << 16)
+                    | ((src.getByte(si + 1) & 0xFF) << 8)
+                    | (src.getByte(si + 2) & 0xFF);
+            dst[di++] = BASE64_ALPHABET[(bits >>> 18) & 0x3F];
+            dst[di++] = BASE64_ALPHABET[(bits >>> 12) & 0x3F];
+            dst[di++] = BASE64_ALPHABET[(bits >>> 6) & 0x3F];
+            dst[di++] = BASE64_ALPHABET[bits & 0x3F];
+            si += 3;
+        }
+        int rem = (srcOff + len) - si;
+        if (rem == 1) {
+            int b0 = src.getByte(si) & 0xFF;
+            dst[di++] = BASE64_ALPHABET[b0 >>> 2];
+            dst[di++] = BASE64_ALPHABET[(b0 & 0x03) << 4];
+            dst[di++] = '=';
+            dst[di] = '=';
+        } else if (rem == 2) {
+            int b0 = src.getByte(si) & 0xFF;
+            int b1 = src.getByte(si + 1) & 0xFF;
+            dst[di++] = BASE64_ALPHABET[b0 >>> 2];
+            dst[di++] = BASE64_ALPHABET[((b0 & 0x03) << 4) | (b1 >>> 4)];
+            dst[di++] = BASE64_ALPHABET[(b1 & 0x0F) << 2];
+            dst[di] = '=';
         }
     }
 
@@ -270,6 +356,8 @@ public class Icon {
         /** Placeholder for unsupported IconTypes */
         UNKNOWN("image/jpeg");
 
+        private static final IconType[] VALUES = values();
+
         private final String mime;
         private final String header;
 
@@ -290,7 +378,7 @@ public class Icon {
         @Nonnull
         public static IconType fromMIME(@Nonnull String mime) {
             Checks.notNull(mime, "MIME Type");
-            for (IconType type : values()) {
+            for (IconType type : VALUES) {
                 if (type.mime.equalsIgnoreCase(mime)) {
                     return type;
                 }

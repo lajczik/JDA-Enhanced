@@ -23,10 +23,8 @@ import net.dv8tion.jda.api.interactions.commands.build.*;
 import net.dv8tion.jda.api.interactions.commands.localization.LocalizationFunction;
 import net.dv8tion.jda.api.interactions.commands.localization.ResourceBundleLocalizationFunction;
 
-import javax.security.auth.login.LoginException;
-
 public class LocalizationExample {
-    public static void main(String[] args) throws LoginException {
+    public static void main(String[] args) {
         String token = "BOT_TOKEN_HERE";
 
         // Pretty standard JDA instance creation
