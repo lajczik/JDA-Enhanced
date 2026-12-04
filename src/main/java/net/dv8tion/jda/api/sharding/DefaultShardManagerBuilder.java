@@ -43,11 +43,11 @@ import net.dv8tion.jda.api.utils.cache.CacheFlag;
 import net.dv8tion.jda.api.utils.data.DataObject;
 import net.dv8tion.jda.internal.JDAImpl;
 import net.dv8tion.jda.internal.utils.Checks;
-import net.dv8tion.jda.internal.utils.concurrent.CountingThreadFactory;
 import net.dv8tion.jda.internal.utils.config.ThreadingConfig;
 import net.dv8tion.jda.internal.utils.config.flags.ConfigFlag;
 import net.dv8tion.jda.internal.utils.config.flags.ShardingConfigFlag;
 import net.dv8tion.jda.internal.utils.config.sharding.*;
+import net.dv8tion.jda.internal.utils.json.StringDeduplicator;
 import org.slf4j.MDC;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.resources.ConnectionProvider;
@@ -102,14 +102,12 @@ public class DefaultShardManagerBuilder {
     protected IntFunction<? extends ConcurrentMap<String, String>> contextProvider = null;
     protected IntFunction<? extends IEventManager> eventManagerProvider = null;
     protected ThreadPoolProvider<? extends ScheduledExecutorService> rateLimitSchedulerProvider =
-            ThreadPoolProvider.lazy((total) -> Executors.newScheduledThreadPool(
-                    Math.max(2, 2 * (int) Math.log(total)),
-                    new CountingThreadFactory(() -> "JDA", "RateLimit-Scheduler", true)));
+            ThreadPoolProvider.lazy((total) -> ThreadingConfig.newScheduler(
+                    Math.max(2, 2 * (int) Math.log(total)), () -> "JDA", "RateLimit-Scheduler", true));
     protected ThreadPoolProvider<? extends ExecutorService> rateLimitElasticProvider =
             ThreadPoolProvider.lazy((total) -> ThreadingConfig.newVirtualThreadExecutor("JDA-RateLimit-Elastic"));
-    protected ThreadPoolProvider<? extends ScheduledExecutorService> gatewayPoolProvider =
-            ThreadPoolProvider.lazy((total) -> Executors.newScheduledThreadPool(
-                    Math.max(1, (int) Math.log(total)), new CountingThreadFactory(() -> "JDA", "Gateway")));
+    protected ThreadPoolProvider<? extends ScheduledExecutorService> gatewayPoolProvider = ThreadPoolProvider.lazy(
+            (total) -> ThreadingConfig.newScheduler(Math.max(1, (int) Math.log(total)), () -> "JDA", "Gateway", true));
     protected ThreadPoolProvider<? extends ExecutorService> callbackPoolProvider =
             ThreadPoolProvider.lazy((total) -> ThreadingConfig.newVirtualThreadExecutor("JDA-Callback"));
     protected ThreadPoolProvider<? extends ExecutorService> eventPoolProvider =
@@ -120,7 +118,7 @@ public class DefaultShardManagerBuilder {
     protected AudioModuleConfig audioModuleConfig = null;
 
     protected ByteBufAllocator byteBufAllocator = null;
-    protected boolean useNativeTransport = true;
+    protected SocketTransport socketTransport = null;
     protected boolean tcpNoDelay = true;
     protected int websocketEventLoopThreads = NettyConfig.DEFAULT_WEBSOCKET_EVENT_LOOP_THREADS;
     protected int httpClientEventLoopThreads = NettyConfig.DEFAULT_HTTP_CLIENT_EVENT_LOOP_THREADS;
@@ -992,7 +990,7 @@ public class DefaultShardManagerBuilder {
 
     /**
      * Sets the JSON engine to use for serialization and deserialization.
-     * <br>By default, JDA uses {@link JsonEngineType#NANOJSON}.
+     * <br>By default, JDA uses {@link JsonEngineType#BUILTIN}.
      *
      * @param  jsonEngine
      *         The JSON engine to use
@@ -2453,7 +2451,7 @@ public class DefaultShardManagerBuilder {
     public DefaultShardManagerBuilder setNettyConfig(@Nullable NettyConfig config) {
         if (config != null) {
             this.byteBufAllocator = config.getByteBufAllocator();
-            this.useNativeTransport = config.isUseNativeTransport();
+            this.socketTransport = config.getTransport();
             this.tcpNoDelay = config.isTcpNoDelay();
             this.httpCompression = config.isHttpCompression();
             this.websocketEventLoopThreads = config.getWebsocketEventLoopThreads();
@@ -2470,7 +2468,7 @@ public class DefaultShardManagerBuilder {
             this.httpClient = config.getHttpClient();
         } else {
             this.byteBufAllocator = null;
-            this.useNativeTransport = true;
+            this.socketTransport = null;
             this.tcpNoDelay = true;
             this.httpCompression = NettyConfig.DEFAULT_HTTP_COMPRESSION;
             this.websocketEventLoopThreads = NettyConfig.DEFAULT_WEBSOCKET_EVENT_LOOP_THREADS;
@@ -2504,17 +2502,23 @@ public class DefaultShardManagerBuilder {
     }
 
     /**
-     * Sets whether native transport (Epoll on Linux, KQueue on macOS) should be
-     * used if available.
+     * Sets the {@link SocketTransport} backend to use across all shards.
+     * <br>
+     * Defaults to {@code null} (automatically picks the best available transport in order:
+     * {@link SocketTransport#EPOLL}, {@link SocketTransport#KQUEUE}, {@link SocketTransport#IO_URING},
+     * {@link SocketTransport#NIO}). If an explicit transport is not supported on the current
+     * platform, an error is logged and JDA falls back to {@link SocketTransport#NIO}.
      *
-     * @param useNative
-     *                  True to enable native transport, false to force NIO
+     * @param transport
+     *                  The {@link SocketTransport} to use, or {@code null} for automatic selection
      *
      * @return The DefaultShardManagerBuilder instance. Useful for chaining.
+     *
+     * @see NettyConfig#getTransport()
      */
     @Nonnull
-    public DefaultShardManagerBuilder setUseNativeTransport(boolean useNative) {
-        this.useNativeTransport = useNative;
+    public DefaultShardManagerBuilder setSocketTransport(@Nullable SocketTransport transport) {
+        this.socketTransport = transport;
         return this;
     }
 
@@ -2759,7 +2763,10 @@ public class DefaultShardManagerBuilder {
      * (such as snowflake IDs, keys, statuses, and common values) across entities
      * and events.
      * <br>
-     * <b>Default: {@code true}</b>
+     * <b>Default: {@code false}</b>
+     * <br>
+     * Note: If the JVM flag {@code -XX:+UseStringDeduplication} is enabled, JDA automatically keeps
+     * its own string deduplication disabled and logs a warning if enabled explicitly.
      *
      * @param enable
      *               True, if JDA should deduplicate strings
@@ -2768,7 +2775,22 @@ public class DefaultShardManagerBuilder {
      */
     @Nonnull
     public DefaultShardManagerBuilder setStringDeduplication(boolean enable) {
-        return setFlag(ConfigFlag.STRING_DEDUPLICATION, enable);
+        return setFlag(ConfigFlag.STRING_DEDUPLICATION, StringDeduplicator.resolveBuilderOption(enable, JDAImpl.LOG));
+    }
+
+    /**
+     * Whether JDA should lazily parse nested JSON objects and ETF containers from WebSocket events.
+     * <br>When enabled, nested objects and arrays are validated structurally on arrival and only decoded
+     * into Java collections on demand. Disable if every incoming payload is always traversed completely
+     * and eager materialization is preferred.
+     * <br><b>Default: {@code false}</b>
+     *
+     * @param enable True, if JDA should use lazy JSON/ETF parsing
+     * @return The DefaultShardManagerBuilder instance. Useful for chaining.
+     */
+    @Nonnull
+    public DefaultShardManagerBuilder setLazyParsing(boolean enable) {
+        return setFlag(ConfigFlag.LAZY_PARSING, enable);
     }
 
     /**
@@ -3247,7 +3269,7 @@ public class DefaultShardManagerBuilder {
                 maxBufferSize, contextProvider, cacheFlags, flags, compression, encoding, jsonEngine);
         NettyConfig nettyConfig = new NettyConfig(
                 this.byteBufAllocator,
-                this.useNativeTransport,
+                this.socketTransport,
                 this.tcpNoDelay,
                 this.websocketEventLoopThreads,
                 this.httpClientEventLoopThreads,

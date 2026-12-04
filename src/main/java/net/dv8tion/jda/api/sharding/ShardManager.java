@@ -535,10 +535,11 @@ public interface ShardManager extends IGuildChannelContainer<Channel> {
      */
     @Nullable
     default User getUserByTag(@Nonnull String tag) {
-        return getShardCache().applyStream(stream -> stream.map(jda -> jda.getUserByTag(tag))
-                .filter(Objects::nonNull)
-                .findFirst()
-                .orElse(null));
+        return getShardCache()
+                .applyStream(stream -> stream.map(jda -> jda.getUserByTag(tag))
+                        .filter(Objects::nonNull)
+                        .findFirst()
+                        .orElse(null));
     }
 
     /**
@@ -565,10 +566,11 @@ public interface ShardManager extends IGuildChannelContainer<Channel> {
      */
     @Nullable
     default User getUserByTag(@Nonnull String username, @Nonnull String discriminator) {
-        return getShardCache().applyStream(stream -> stream.map(jda -> jda.getUserByTag(username, discriminator))
-                .filter(Objects::nonNull)
-                .findFirst()
-                .orElse(null));
+        return getShardCache()
+                .applyStream(stream -> stream.map(jda -> jda.getUserByTag(username, discriminator))
+                        .filter(Objects::nonNull)
+                        .findFirst()
+                        .orElse(null));
     }
 
     /**
@@ -988,11 +990,13 @@ public interface ShardManager extends IGuildChannelContainer<Channel> {
      * @see    Activity#streaming(String, String)
      */
     default void setActivityProvider(@Nullable IntFunction<? extends Activity> activityProvider) {
-        this.getShardCache().forEach(jda -> jda.getPresence()
-                .setActivity(
-                        activityProvider == null
-                                ? null
-                                : activityProvider.apply(jda.getShardInfo().getShardId())));
+        this.getShardCache()
+                .forEach(jda -> jda.getPresence()
+                        .setActivity(
+                                activityProvider == null
+                                        ? null
+                                        : activityProvider.apply(
+                                                jda.getShardInfo().getShardId())));
     }
 
     /**
@@ -1019,8 +1023,9 @@ public interface ShardManager extends IGuildChannelContainer<Channel> {
      *        Provider for a boolean
      */
     default void setIdleProvider(@Nonnull IntFunction<Boolean> idleProvider) {
-        this.getShardCache().forEach(jda -> jda.getPresence()
-                .setIdle(idleProvider.apply(jda.getShardInfo().getShardId())));
+        this.getShardCache()
+                .forEach(jda -> jda.getPresence()
+                        .setIdle(idleProvider.apply(jda.getShardInfo().getShardId())));
     }
 
     /**
@@ -1065,14 +1070,17 @@ public interface ShardManager extends IGuildChannelContainer<Channel> {
     default void setPresenceProvider(
             @Nullable IntFunction<OnlineStatus> statusProvider,
             @Nullable IntFunction<? extends Activity> activityProvider) {
-        this.getShardCache().forEach(jda -> jda.getPresence()
-                .setPresence(
-                        statusProvider == null
-                                ? null
-                                : statusProvider.apply(jda.getShardInfo().getShardId()),
-                        activityProvider == null
-                                ? null
-                                : activityProvider.apply(jda.getShardInfo().getShardId())));
+        this.getShardCache()
+                .forEach(jda -> jda.getPresence()
+                        .setPresence(
+                                statusProvider == null
+                                        ? null
+                                        : statusProvider.apply(
+                                                jda.getShardInfo().getShardId()),
+                                activityProvider == null
+                                        ? null
+                                        : activityProvider.apply(
+                                                jda.getShardInfo().getShardId())));
     }
 
     /**
@@ -1104,11 +1112,13 @@ public interface ShardManager extends IGuildChannelContainer<Channel> {
      *         If the provided OnlineStatus is {@link OnlineStatus#UNKNOWN UNKNOWN}
      */
     default void setStatusProvider(@Nullable IntFunction<OnlineStatus> statusProvider) {
-        this.getShardCache().forEach(jda -> jda.getPresence()
-                .setStatus(
-                        statusProvider == null
-                                ? null
-                                : statusProvider.apply(jda.getShardInfo().getShardId())));
+        this.getShardCache()
+                .forEach(jda -> jda.getPresence()
+                        .setStatus(
+                                statusProvider == null
+                                        ? null
+                                        : statusProvider.apply(
+                                                jda.getShardInfo().getShardId())));
     }
 
     /**

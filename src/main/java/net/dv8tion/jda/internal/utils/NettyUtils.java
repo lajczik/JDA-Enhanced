@@ -17,32 +17,29 @@
 package net.dv8tion.jda.internal.utils;
 
 import io.netty.bootstrap.Bootstrap;
-import io.netty.channel.ChannelOption;
-import io.netty.channel.EventLoopGroup;
-import io.netty.channel.IoHandlerFactory;
-import io.netty.channel.MultiThreadIoEventLoopGroup;
-import io.netty.channel.nio.NioIoHandler;
+import io.netty.channel.*;
 import io.netty.channel.socket.DatagramChannel;
 import io.netty.channel.socket.SocketChannel;
-import io.netty.channel.socket.nio.NioDatagramChannel;
-import io.netty.channel.socket.nio.NioSocketChannel;
-import io.netty.handler.codec.http.FullHttpRequest;
-import io.netty.handler.codec.http.HttpHeaderNames;
-import io.netty.handler.codec.http.HttpHeaders;
+import io.netty.handler.codec.http.*;
+import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketClientHandshaker;
 import io.netty.handler.codec.http.websocketx.WebSocketClientHandshaker13;
 import io.netty.handler.codec.http.websocketx.WebSocketVersion;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslProvider;
+import io.netty.handler.timeout.IdleStateHandler;
 import net.dv8tion.jda.api.utils.NettyConfig;
+import net.dv8tion.jda.api.utils.SocketTransport;
 import org.slf4j.Logger;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.resources.ConnectionProvider;
 import reactor.netty.resources.LoopResources;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -50,57 +47,11 @@ import javax.net.ssl.SSLException;
 
 public class NettyUtils {
     private static final Logger log = JDALogger.getLog(NettyUtils.class);
-
-    private static final boolean EPOLL_AVAILABLE;
-    private static final boolean KQUEUE_AVAILABLE;
-
-    static {
-        boolean epoll = false;
-        try {
-            Class<?> epollClass = Class.forName("io.netty.channel.epoll.Epoll");
-            epoll = (boolean) epollClass.getMethod("isAvailable").invoke(null);
-            if (epoll) {
-                log.debug("Netty Epoll native transport is available.");
-            } else {
-                Throwable cause =
-                        (Throwable) epollClass.getMethod("unavailabilityCause").invoke(null);
-                log.debug(
-                        "Netty Epoll native transport is not available: {}",
-                        cause != null ? cause.getMessage() : "unknown");
-            }
-        } catch (Throwable t) {
-            log.debug("Netty Epoll check failed: {}", t.getMessage());
-        }
-        EPOLL_AVAILABLE = epoll;
-
-        boolean kqueue = false;
-        try {
-            Class<?> kqueueClass = Class.forName("io.netty.channel.kqueue.KQueue");
-            kqueue = (boolean) kqueueClass.getMethod("isAvailable").invoke(null);
-            if (kqueue) {
-                log.debug("Netty KQueue native transport is available.");
-            } else {
-                Throwable cause =
-                        (Throwable) kqueueClass.getMethod("unavailabilityCause").invoke(null);
-                log.debug(
-                        "Netty KQueue native transport is not available: {}",
-                        cause != null ? cause.getMessage() : "unknown");
-            }
-        } catch (Throwable t) {
-            log.debug("Netty KQueue check failed: {}", t.getMessage());
-        }
-        KQUEUE_AVAILABLE = kqueue;
-    }
+    private static volatile SslContext defaultSslContext;
 
     @Nonnull
-    public static String getTransportName(boolean useNative) {
-        if (useNative && EPOLL_AVAILABLE) {
-            return "Epoll (Linux native)";
-        }
-        if (useNative && KQUEUE_AVAILABLE) {
-            return "KQueue (macOS/BSD native)";
-        }
-        return "NIO (standard Java)";
+    public static String getTransportName(@Nullable SocketTransport transport) {
+        return SocketTransport.resolve(transport).getDisplayName();
     }
 
     @Nonnull
@@ -108,118 +59,118 @@ public class NettyUtils {
         return "JDK";
     }
 
-    public static boolean isEpollAvailable() {
-        return EPOLL_AVAILABLE;
-    }
-
-    public static boolean isKQueueAvailable() {
-        return KQUEUE_AVAILABLE;
-    }
-
     @Nonnull
     public static Class<? extends SocketChannel> getSocketChannelClass() {
-        return getSocketChannelClass(true);
+        return getSocketChannelClass(null);
     }
 
     @Nonnull
-    @SuppressWarnings("unchecked")
-    public static Class<? extends SocketChannel> getSocketChannelClass(boolean useNative) {
-        if (useNative && EPOLL_AVAILABLE) {
-            try {
-                return (Class<? extends SocketChannel>) Class.forName("io.netty.channel.epoll.EpollSocketChannel");
-            } catch (Throwable ignored) {
-            }
-        }
-        if (useNative && KQUEUE_AVAILABLE) {
-            try {
-                return (Class<? extends SocketChannel>) Class.forName("io.netty.channel.kqueue.KQueueSocketChannel");
-            } catch (Throwable ignored) {
-            }
-        }
-        return NioSocketChannel.class;
+    public static Class<? extends SocketChannel> getSocketChannelClass(@Nullable SocketTransport transport) {
+        return SocketTransport.resolve(transport).getSocketChannelClass();
     }
 
     @Nonnull
     public static Class<? extends DatagramChannel> getDatagramChannelClass() {
-        return getDatagramChannelClass(true);
+        return getDatagramChannelClass(null);
     }
 
     @Nonnull
-    @SuppressWarnings("unchecked")
-    public static Class<? extends DatagramChannel> getDatagramChannelClass(boolean useNative) {
-        if (useNative && EPOLL_AVAILABLE) {
-            try {
-                return (Class<? extends DatagramChannel>) Class.forName("io.netty.channel.epoll.EpollDatagramChannel");
-            } catch (Throwable ignored) {
-            }
-        }
-        if (useNative && KQUEUE_AVAILABLE) {
-            try {
-                return (Class<? extends DatagramChannel>)
-                        Class.forName("io.netty.channel.kqueue.KQueueDatagramChannel");
-            } catch (Throwable ignored) {
-            }
-        }
-        return NioDatagramChannel.class;
+    public static Class<? extends DatagramChannel> getDatagramChannelClass(@Nullable SocketTransport transport) {
+        return SocketTransport.resolve(transport).getDatagramChannelClass();
     }
 
     @Nonnull
     public static IoHandlerFactory getIoHandlerFactory() {
-        return getIoHandlerFactory(true);
+        return getIoHandlerFactory(null);
     }
 
     @Nonnull
-    public static IoHandlerFactory getIoHandlerFactory(boolean useNative) {
-        if (useNative && EPOLL_AVAILABLE) {
-            try {
-                Class<?> epollIoHandler = Class.forName("io.netty.channel.epoll.EpollIoHandler");
-                return (IoHandlerFactory) epollIoHandler.getMethod("newFactory").invoke(null);
-            } catch (Throwable ignored) {
-            }
-        }
-        if (useNative && KQUEUE_AVAILABLE) {
-            try {
-                Class<?> kqueueIoHandler = Class.forName("io.netty.channel.kqueue.KQueueIoHandler");
-                return (IoHandlerFactory)
-                        kqueueIoHandler.getMethod("newFactory").invoke(null);
-            } catch (Throwable ignored) {
-            }
-        }
-        return NioIoHandler.newFactory();
+    public static IoHandlerFactory getIoHandlerFactory(@Nullable SocketTransport transport) {
+        return SocketTransport.resolve(transport).createIoHandlerFactory();
     }
 
     @Nonnull
     public static EventLoopGroup createEventLoopGroup(int nThreads, @Nonnull ThreadFactory threadFactory) {
-        return createEventLoopGroup(nThreads, threadFactory, true);
+        return createEventLoopGroup(nThreads, threadFactory, null);
     }
 
     @Nonnull
     public static EventLoopGroup createEventLoopGroup(
-            int nThreads, @Nonnull ThreadFactory threadFactory, boolean useNative) {
-        EventLoopGroup group = new MultiThreadIoEventLoopGroup(nThreads, threadFactory, getIoHandlerFactory(useNative));
+            int nThreads, @Nonnull ThreadFactory threadFactory, @Nullable SocketTransport transport) {
+        SocketTransport resolved = SocketTransport.resolve(transport);
+        EventLoopGroup group =
+                new MultiThreadIoEventLoopGroup(nThreads, threadFactory, resolved.createIoHandlerFactory());
         if (Boolean.getBoolean("jda.reactor.debug")) {
-            log.debug("Created EventLoopGroup {} with {} threads (native={})", group, nThreads, useNative);
+            log.debug("Created EventLoopGroup {} with {} threads (transport={})", group, nThreads, resolved);
         }
         return group;
     }
 
     @Nonnull
     public static SslContext createSslContext() throws SSLException {
-        return SslContextBuilder.forClient().sslProvider(SslProvider.JDK).build();
+        SslContext ctx = defaultSslContext;
+        if (ctx == null) {
+            synchronized (NettyUtils.class) {
+                ctx = defaultSslContext;
+                if (ctx == null) {
+                    ctx = defaultSslContext = SslContextBuilder.forClient()
+                            .sslProvider(SslProvider.JDK)
+                            .build();
+                }
+            }
+        }
+        return ctx;
     }
 
     public static void configureBootstrap(@Nonnull Bootstrap bootstrap) {
-        configureBootstrap(bootstrap, NettyConfig.getDefault());
+        Checks.notNull(bootstrap, "Bootstrap");
+        bootstrap
+                .channel(getSocketChannelClass(null))
+                .option(ChannelOption.TCP_NODELAY, true)
+                .option(ChannelOption.SO_KEEPALIVE, true)
+                .option(ChannelOption.ALLOCATOR, NettyConfig.getGlobalAllocator())
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, NettyConfig.DEFAULT_CONNECT_TIMEOUT_MILLIS);
     }
 
     public static void configureBootstrap(@Nonnull Bootstrap bootstrap, @Nonnull NettyConfig nettyConfig) {
         Checks.notNull(nettyConfig, "NettyConfig");
         bootstrap
-                .channel(getSocketChannelClass(nettyConfig.isUseNativeTransport()))
+                .channel(getSocketChannelClass(nettyConfig.getResolvedTransport()))
                 .option(ChannelOption.TCP_NODELAY, nettyConfig.isTcpNoDelay())
                 .option(ChannelOption.SO_KEEPALIVE, true)
                 .option(ChannelOption.ALLOCATOR, nettyConfig.getByteBufAllocator())
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, nettyConfig.getConnectTimeoutMillis());
+    }
+
+    public static void completeWebSocketHandshake(
+            @Nonnull ChannelHandlerContext ctx,
+            @Nonnull WebSocketClientHandshaker handshaker,
+            @Nonnull FullHttpResponse response,
+            int maxFramePayloadLength,
+            @Nonnull Logger handlerLog) {
+        if (!response.status().equals(HttpResponseStatus.SWITCHING_PROTOCOLS)) {
+            String body = response.content().toString(StandardCharsets.UTF_8);
+            handlerLog.error(
+                    "WebSocket handshake failed with status {}: {}\nHeaders: {}",
+                    response.status(),
+                    body,
+                    response.headers());
+        }
+        handshaker.finishHandshake(ctx.channel(), response);
+        ChannelPipeline pipeline = ctx.pipeline();
+        ChannelHandler httpAggregator = pipeline.get("http-aggregator");
+        if (httpAggregator != null) {
+            pipeline.remove(httpAggregator);
+        }
+        if (pipeline.get("ws-aggregator") == null) {
+            if (pipeline.get("ws-decoder") != null) {
+                pipeline.addAfter(
+                        "ws-decoder", "ws-aggregator", new FastWebSocketFrameAggregator(maxFramePayloadLength));
+            } else {
+                pipeline.addBefore(
+                        ctx.name(), "ws-aggregator", new FastWebSocketFrameAggregator(maxFramePayloadLength));
+            }
+        }
     }
 
     @Nonnull
@@ -234,6 +185,46 @@ public class NettyUtils {
                 return request;
             }
         };
+    }
+
+    public static void closeWebSocket(@Nullable Channel channel, int code, @Nullable String reason) {
+        if (channel != null && channel.isActive()) {
+            if (channel.pipeline().get("ws-encoder") != null) {
+                channel.writeAndFlush(new CloseWebSocketFrame(code, reason)).addListener(ChannelFutureListener.CLOSE);
+            } else {
+                channel.close();
+            }
+        }
+    }
+
+    public static void ackCloseFrame(@Nonnull ChannelHandlerContext ctx, @Nonnull CloseWebSocketFrame closeFrame) {
+        if (ctx.channel().isActive() && ctx.pipeline().get("ws-encoder") != null) {
+            int rawCode = closeFrame.statusCode();
+            int echoCode = (rawCode == 1000 || (rawCode >= 3000 && rawCode <= 4999)) ? rawCode : 1000;
+            ctx.writeAndFlush(new CloseWebSocketFrame(echoCode, "")).addListener(ChannelFutureListener.CLOSE);
+        } else {
+            ctx.close();
+        }
+    }
+
+    @SuppressWarnings("ReferenceEquality")
+    public static boolean isSameChannel(@Nullable Channel a, @Nullable Channel b) {
+        return a == b;
+    }
+
+    public static void configureReaderIdleTimeout(@Nullable Channel channel, long timeoutMillis) {
+        if (channel == null || !channel.isActive() || timeoutMillis <= 0) {
+            return;
+        }
+        ChannelPipeline pipeline = channel.pipeline();
+        IdleStateHandler idleHandler = new IdleStateHandler(timeoutMillis, 0, 0, TimeUnit.MILLISECONDS);
+        if (pipeline.get("idle-handler") != null) {
+            pipeline.replace("idle-handler", "idle-handler", idleHandler);
+        } else if (pipeline.get("ssl") != null) {
+            pipeline.addAfter("ssl", "idle-handler", idleHandler);
+        } else {
+            pipeline.addFirst("idle-handler", idleHandler);
+        }
     }
 
     // Disposes an HttpClient by disposing its underlying connection provider and loop resources.

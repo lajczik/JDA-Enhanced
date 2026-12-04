@@ -16,12 +16,13 @@
 
 package net.dv8tion.jda.api.sharding;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoopGroup;
 import io.netty.handler.codec.http.HttpHeaderNames;
-import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpMethod;
+import io.netty.util.ReferenceCountUtil;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.OnlineStatus;
@@ -47,8 +48,10 @@ import net.dv8tion.jda.internal.utils.config.AuthorizationConfig;
 import net.dv8tion.jda.internal.utils.config.MetaConfig;
 import net.dv8tion.jda.internal.utils.config.SessionConfig;
 import net.dv8tion.jda.internal.utils.config.ThreadingConfig;
+import net.dv8tion.jda.internal.utils.config.flags.ConfigFlag;
 import net.dv8tion.jda.internal.utils.config.sharding.*;
 import org.slf4j.Logger;
+import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.http.client.HttpClientRequest;
@@ -74,7 +77,7 @@ import javax.annotation.Nullable;
 public class DefaultShardManager implements ShardManager {
     public static final Logger LOG = JDALogger.getLog(ShardManager.class);
     public static final ThreadFactory DEFAULT_THREAD_FACTORY =
-            Thread.ofPlatform().name("DefaultShardManager").factory();
+            Thread.ofPlatform().name("DefaultShardManager-", 0).factory();
 
     /**
      * The executor that is used by the ShardManager internally to create new JDA
@@ -152,7 +155,10 @@ public class DefaultShardManager implements ShardManager {
      * The worker running on the {@link #executor ScheduledExecutorService} that
      * spawns new shards.
      */
-    protected Future<?> worker;
+    @Nullable
+    protected final Scheduler defaultScheduler;
+
+    protected volatile Future<?> worker;
     /**
      * The gateway url for JDA to use. Will be {@code nul} until the first shard is
      * created.
@@ -225,7 +231,10 @@ public class DefaultShardManager implements ShardManager {
         FileProxy.setDefaultHttpClient(this.httpClient);
         ExecutorPair<ExecutorService> callbackPair = resolveExecutor(this.threadingConfig.getCallbackPoolProvider(), 0);
         if (callbackPair.executor != null) {
-            FileProxy.setDefaultScheduler(Schedulers.fromExecutorService(callbackPair.executor));
+            this.defaultScheduler = Schedulers.fromExecutorService(callbackPair.executor);
+            FileProxy.setDefaultScheduler(this.defaultScheduler);
+        } else {
+            this.defaultScheduler = null;
         }
         NettyConfig.setGlobalAllocator(this.nettyConfig.getByteBufAllocator());
         if (this.metaConfig.getJsonEngine() != null) {
@@ -373,7 +382,9 @@ public class DefaultShardManager implements ShardManager {
             throw e;
         }
 
-        runQueueWorker();
+        synchronized (queue) {
+            runQueueWorker();
+        }
         // this.worker = this.executor.scheduleWithFixedDelay(this::processQueue, 5000,
         // 5000,
         // TimeUnit.MILLISECONDS); // 5s for ratelimit
@@ -439,16 +450,24 @@ public class DefaultShardManager implements ShardManager {
                     queue.clear();
                 }
                 this.executor.shutdown();
+                this.threadingConfig.shutdown();
+                FileProxy.resetDefaultHttpClient(this.httpClient);
+                if (this.defaultScheduler != null) {
+                    FileProxy.resetDefaultScheduler(this.defaultScheduler);
+                    this.defaultScheduler.dispose();
+                }
+                this.nettyConfig.close();
             });
         } else {
             this.executor.shutdown();
+            this.threadingConfig.shutdown();
+            FileProxy.resetDefaultHttpClient(this.httpClient);
+            if (this.defaultScheduler != null) {
+                FileProxy.resetDefaultScheduler(this.defaultScheduler);
+                this.defaultScheduler.dispose();
+            }
+            this.nettyConfig.close();
         }
-
-        // Shutdown shared pools
-        this.threadingConfig.shutdown();
-        FileProxy.resetDefaultHttpClient(this.httpClient);
-        FileProxy.resetDefaultScheduler(null);
-        this.nettyConfig.close();
     }
 
     @Override
@@ -473,7 +492,9 @@ public class DefaultShardManager implements ShardManager {
     protected void enqueueShard(int shardId) {
         synchronized (queue) {
             queue.add(shardId);
-            runQueueWorker();
+            synchronized (queue) {
+                runQueueWorker();
+            }
         }
     }
 
@@ -492,7 +513,9 @@ public class DefaultShardManager implements ShardManager {
             synchronized (queue) {
                 worker = null;
                 if (!shutdown.get() && !queue.isEmpty()) {
-                    runQueueWorker();
+                    synchronized (queue) {
+                        runQueueWorker();
+                    }
                 }
             }
         });
@@ -593,12 +616,16 @@ public class DefaultShardManager implements ShardManager {
         threadingConfig.setCallbackPool(callbackPool, shutdownCallbackPool);
         threadingConfig.setEventPool(eventPool, shutdownEventPool);
         threadingConfig.setAudioPool(audioPool, shutdownAudioPool);
+        EnumSet<ConfigFlag> shardFlags = this.sessionConfig.getFlags().isEmpty()
+                ? EnumSet.noneOf(ConfigFlag.class)
+                : EnumSet.copyOf(this.sessionConfig.getFlags());
+        shardFlags.remove(ConfigFlag.SHUTDOWN_HOOK);
         MetaConfig metaConfig = new MetaConfig(
                 this.metaConfig.getMaxBufferSize(),
                 this.metaConfig.getContextMap(shardId),
                 this.metaConfig.getCacheFlags(),
-                this.sessionConfig.getFlags(),
-                this.metaConfig.getJsonEngine());
+                shardFlags,
+                null);
         RestConfig restConfig = this.restConfigProvider.apply(shardId);
         if (restConfig == null) {
             restConfig = new RestConfig();
@@ -659,9 +686,10 @@ public class DefaultShardManager implements ShardManager {
         JDA.ShardInfo shardInfo = new JDA.ShardInfo(shardId, getShardsTotal());
 
         // Initialize SelfUser instance before logging in
-        SelfUser selfUser = getShardCache().applyStream(s -> s.map(JDA::getSelfUser) // this should never throw!
-                .findFirst()
-                .orElse(null));
+        SelfUser selfUser = getShardCache()
+                .applyStream(s -> s.map(JDA::getSelfUser) // this should never throw!
+                        .findFirst()
+                        .orElse(null));
 
         // Copy from other JDA instance or do initial fetch
         if (selfUser == null) {
@@ -688,8 +716,10 @@ public class DefaultShardManager implements ShardManager {
 
     private SelfUser retrieveSelfUser(JDAImpl jda) {
         Route.CompiledRoute route = Route.Self.GET_SELF.compile();
-        return new RestActionImpl<SelfUser>(jda, route, (response, request) -> jda.getEntityBuilder()
-                        .createSelfUser(response.getObject()))
+        return new RestActionImpl<SelfUser>(
+                        jda,
+                        route,
+                        (response, request) -> jda.getEntityBuilder().createSelfUser(response.getObject()))
                 .complete();
     }
 
@@ -824,7 +854,6 @@ public class DefaultShardManager implements ShardManager {
                         .uri(url)
                         .send((req, out) -> {
                             req.header(HttpHeaderNames.AUTHORIZATION, "Bot " + token)
-                                    .header(HttpHeaderNames.ACCEPT_ENCODING, HttpHeaderValues.GZIP)
                                     .header(HttpHeaderNames.USER_AGENT, config.getUserAgent());
                             if (customBuilder != null) {
                                 try {
@@ -838,13 +867,20 @@ public class DefaultShardManager implements ShardManager {
                         .responseSingle((res, byteBufMono) -> {
                             int status = res.status().code();
                             String message = res.status().reasonPhrase();
-                            HttpHeaders headers = res.responseHeaders().copy();
+                            HttpHeaders headers = res.responseHeaders();
                             return byteBufMono
-                                    .retain()
-                                    .map(buf -> new Response(status, message, -1, buf, headers, url, Set.of()))
-                                    .defaultIfEmpty(new Response(
-                                            status, message, -1, Unpooled.EMPTY_BUFFER, headers, url, Set.of()));
+                                    .defaultIfEmpty(Unpooled.EMPTY_BUFFER)
+                                    .map(buf -> new Response(
+                                            status,
+                                            message,
+                                            -1,
+                                            buf.isReadable() ? buf.retain() : Unpooled.EMPTY_BUFFER,
+                                            headers,
+                                            url,
+                                            Set.of()));
                         })
+                        .doOnDiscard(Response.class, Response::close)
+                        .doOnDiscard(ByteBuf.class, ReferenceCountUtil::safeRelease)
                         .block();
 
                 if (response == null) {

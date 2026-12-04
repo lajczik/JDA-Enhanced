@@ -48,6 +48,7 @@ import net.dv8tion.jda.internal.utils.config.MetaConfig;
 import net.dv8tion.jda.internal.utils.config.SessionConfig;
 import net.dv8tion.jda.internal.utils.config.ThreadingConfig;
 import net.dv8tion.jda.internal.utils.config.flags.ConfigFlag;
+import net.dv8tion.jda.internal.utils.json.StringDeduplicator;
 import org.slf4j.MDC;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.resources.ConnectionProvider;
@@ -120,7 +121,7 @@ public class JDABuilder {
     protected AudioModuleConfig audioModuleConfig = null;
 
     protected ByteBufAllocator byteBufAllocator = null;
-    protected boolean useNativeTransport = true;
+    protected SocketTransport socketTransport = null;
     protected boolean tcpNoDelay = true;
     protected int websocketEventLoopThreads = NettyConfig.DEFAULT_WEBSOCKET_EVENT_LOOP_THREADS;
     protected int httpClientEventLoopThreads = NettyConfig.DEFAULT_HTTP_CLIENT_EVENT_LOOP_THREADS;
@@ -919,7 +920,7 @@ public class JDABuilder {
 
     /**
      * Sets the JSON engine to use for serialization and deserialization.
-     * <br>By default, JDA uses {@link JsonEngineType#NANOJSON}.
+     * <br>By default, JDA uses {@link JsonEngineType#BUILTIN}.
      *
      * @param  jsonEngine
      *         The JSON engine to use
@@ -967,7 +968,9 @@ public class JDABuilder {
      * Whether JDA should intern/deduplicate Strings during JSON and ETF parsing from WebSocket events.
      * <br>This significantly reduces memory footprint and Garbage Collection pressure by deduplicating duplicate Strings
      * (such as snowflake IDs, keys, statuses, and common values) across entities and events.
-     * <br><b>Default: {@code true}</b>
+     * <b>Default: {@code false}</b>
+     * <br>Note: If the JVM flag {@code -XX:+UseStringDeduplication} is enabled, JDA automatically keeps
+     * its own string deduplication disabled and logs a warning if enabled explicitly.
      *
      * @param  enable
      *         True, if JDA should deduplicate strings
@@ -976,7 +979,22 @@ public class JDABuilder {
      */
     @Nonnull
     public JDABuilder setStringDeduplication(boolean enable) {
-        return setFlag(ConfigFlag.STRING_DEDUPLICATION, enable);
+        return setFlag(ConfigFlag.STRING_DEDUPLICATION, StringDeduplicator.resolveBuilderOption(enable, JDAImpl.LOG));
+    }
+
+    /**
+     * Whether JDA should lazily parse nested JSON objects and ETF containers from WebSocket events.
+     * <br>When enabled, nested objects and arrays are validated structurally on arrival and only decoded
+     * into Java collections on demand. Disable if every incoming payload is always traversed completely
+     * and eager materialization is preferred.
+     * <br><b>Default: {@code false}</b>
+     *
+     * @param enable True, if JDA should use lazy JSON/ETF parsing
+     * @return The JDABuilder instance. Useful for chaining.
+     */
+    @Nonnull
+    public JDABuilder setLazyParsing(boolean enable) {
+        return setFlag(ConfigFlag.LAZY_PARSING, enable);
     }
 
     /**
@@ -1127,7 +1145,7 @@ public class JDABuilder {
     public JDABuilder setNettyConfig(@Nullable NettyConfig config) {
         if (config != null) {
             this.byteBufAllocator = config.getByteBufAllocator();
-            this.useNativeTransport = config.isUseNativeTransport();
+            this.socketTransport = config.getTransport();
             this.tcpNoDelay = config.isTcpNoDelay();
             this.httpCompression = config.isHttpCompression();
             this.websocketEventLoopThreads = config.getWebsocketEventLoopThreads();
@@ -1144,7 +1162,7 @@ public class JDABuilder {
             this.httpClient = config.getHttpClient();
         } else {
             this.byteBufAllocator = null;
-            this.useNativeTransport = true;
+            this.socketTransport = null;
             this.tcpNoDelay = true;
             this.httpCompression = NettyConfig.DEFAULT_HTTP_COMPRESSION;
             this.websocketEventLoopThreads = NettyConfig.DEFAULT_WEBSOCKET_EVENT_LOOP_THREADS;
@@ -1182,20 +1200,23 @@ public class JDABuilder {
     }
 
     /**
-     * Sets whether native transport (Epoll on Linux, KQueue on macOS) should be used if available.
+     * Sets the {@link SocketTransport} backend to use for socket networking.
      * <br>
-     * Defaults to {@code true}.
+     * Defaults to {@code null} (automatically picks the best available transport in order:
+     * {@link SocketTransport#EPOLL}, {@link SocketTransport#KQUEUE}, {@link SocketTransport#IO_URING},
+     * {@link SocketTransport#NIO}). If an explicit transport is not supported on the current
+     * platform, an error is logged and JDA falls back to {@link SocketTransport#NIO}.
      *
-     * @param  useNativeTransport
-     *         True to enable native transport, false to force NIO
+     * @param  transport
+     *         The {@link SocketTransport} to use, or {@code null} for automatic selection
      *
      * @return The JDABuilder instance. Useful for chaining.
      *
-     * @see    NettyConfig#isUseNativeTransport()
+     * @see    NettyConfig#getTransport()
      */
     @Nonnull
-    public JDABuilder setUseNativeTransport(boolean useNativeTransport) {
-        this.useNativeTransport = useNativeTransport;
+    public JDABuilder setSocketTransport(@Nullable SocketTransport transport) {
+        this.socketTransport = transport;
         return this;
     }
 
@@ -1444,6 +1465,9 @@ public class JDABuilder {
         if (direct) {
             this.eventPool = null;
             this.shutdownEventPool = false;
+            this.explicitEventPool = true;
+        } else if (this.eventPool == null) {
+            this.explicitEventPool = false;
         }
         return this;
     }
@@ -2629,7 +2653,7 @@ public class JDABuilder {
 
         NettyConfig nettyConfig = new NettyConfig(
                 this.byteBufAllocator,
-                this.useNativeTransport,
+                this.socketTransport,
                 this.tcpNoDelay,
                 this.websocketEventLoopThreads,
                 this.httpClientEventLoopThreads,

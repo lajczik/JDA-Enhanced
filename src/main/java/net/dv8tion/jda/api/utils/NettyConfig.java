@@ -31,6 +31,7 @@ import net.dv8tion.jda.internal.utils.concurrent.CountingThreadFactory;
 import net.dv8tion.jda.internal.utils.concurrent.HttpClientThread;
 import net.dv8tion.jda.internal.utils.concurrent.WebSocketThread;
 import reactor.core.scheduler.Schedulers;
+import reactor.netty.http.HttpProtocol;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.resources.ConnectionProvider;
 import reactor.netty.resources.LoopResources;
@@ -38,6 +39,7 @@ import reactor.netty.resources.LoopResources;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -91,9 +93,9 @@ public class NettyConfig implements AutoCloseable {
     public static final int DEFAULT_HTTP_AGGREGATOR_MAX_CONTENT_LENGTH = 65536;
 
     /**
-     * The default maximum idle time for pooled HTTP connections (60 seconds).
+     * The default maximum idle time for pooled HTTP connections (30 seconds).
      */
-    public static final Duration DEFAULT_MAX_CONNECTION_IDLE_TIME = Duration.ofSeconds(60);
+    public static final Duration DEFAULT_MAX_CONNECTION_IDLE_TIME = Duration.ofSeconds(30);
 
     /**
      * The default maximum life time for pooled HTTP connections (5 minutes).
@@ -111,13 +113,15 @@ public class NettyConfig implements AutoCloseable {
     public static final boolean DEFAULT_HTTP_CLIENT_COMPRESSION = true;
 
     /**
-     * The default {@link ByteBufAllocator} used across JDA for high throughput and low GC pressure.
+     * The default {@link ByteBufAllocator} used across JDA for high throughput and compact memory footprint.
      */
-    public static final ByteBufAllocator DEFAULT_ALLOCATOR = PooledByteBufAllocator.DEFAULT;
+    public static final ByteBufAllocator DEFAULT_ALLOCATOR = createDefaultAllocator();
+
+    private final SocketTransport transport;
 
     private static volatile ByteBufAllocator globalAllocator = DEFAULT_ALLOCATOR;
-
-    private final boolean useNativeTransport;
+    private final SocketTransport resolvedTransport;
+    private final ReentrantLock configLock = new ReentrantLock();
     private final int websocketEventLoopThreads;
     private final int httpClientEventLoopThreads;
     private final int audioEventLoopThreads;
@@ -126,23 +130,14 @@ public class NettyConfig implements AutoCloseable {
     private final EventLoopGroup audioLoopGroup;
     private final LoopResources loopResources;
     private final ConnectionProvider connectionProvider;
+    private volatile boolean tcpNoDelay;
     private volatile HttpClient httpClient;
 
     private volatile ByteBufAllocator allocator;
-    private boolean tcpNoDelay;
-    private int connectTimeoutMillis;
-    private int maxFramePayloadLength;
-    private int httpAggregatorMaxContentLength;
-    private boolean httpCompression;
-
-    /**
-     * Creates a new {@link NettyConfig} initialized with default configuration
-     * values.
-     */
-    public NettyConfig() {
-        this(DEFAULT_HTTP_COMPRESSION);
-    }
-
+    private volatile int connectTimeoutMillis;
+    private volatile int maxFramePayloadLength;
+    private volatile int httpAggregatorMaxContentLength;
+    private volatile boolean httpCompression;
     /**
      * Creates a new {@link NettyConfig} initialized with default configuration
      * values and specified HTTP client compression setting.
@@ -152,8 +147,8 @@ public class NettyConfig implements AutoCloseable {
      */
     public NettyConfig(boolean httpCompression) {
         this(
-                PooledByteBufAllocator.DEFAULT,
-                true,
+                DEFAULT_ALLOCATOR,
+                null,
                 true,
                 DEFAULT_WEBSOCKET_EVENT_LOOP_THREADS,
                 DEFAULT_HTTP_CLIENT_EVENT_LOOP_THREADS,
@@ -169,15 +164,23 @@ public class NettyConfig implements AutoCloseable {
     }
 
     /**
+     * Creates a new {@link NettyConfig} initialized with default configuration
+     * values.
+     */
+    public NettyConfig() {
+        this(DEFAULT_HTTP_COMPRESSION);
+    }
+
+    /**
      * Constructs a new {@link NettyConfig} with custom parameters, sharing the WebSocket event loop group for audio.
      *
      * @param allocator
      *                                       The {@link ByteBufAllocator} to use, or
      *                                       {@code null} to use
-     *                                       {@link PooledByteBufAllocator#DEFAULT}
-     * @param useNativeTransport
-     *                                       Whether to use native transport
-     *                                       (Epoll/KQueue) if available
+     *                                       {@link #DEFAULT_ALLOCATOR}
+     * @param transport
+     *                                       The {@link SocketTransport} to use, or {@code null} to auto-select
+     *                                       the best available transport (Epoll, KQueue, io_uring, or NIO)
      * @param tcpNoDelay
      *                                       Whether TCP_NODELAY is enabled
      * @param websocketEventLoopThreads
@@ -219,7 +222,7 @@ public class NettyConfig implements AutoCloseable {
      */
     public NettyConfig(
             @Nullable ByteBufAllocator allocator,
-            boolean useNativeTransport,
+            @Nullable SocketTransport transport,
             boolean tcpNoDelay,
             int websocketEventLoopThreads,
             int httpClientEventLoopThreads,
@@ -233,7 +236,7 @@ public class NettyConfig implements AutoCloseable {
             @Nullable HttpClient httpClient) {
         this(
                 allocator,
-                useNativeTransport,
+                transport,
                 tcpNoDelay,
                 websocketEventLoopThreads,
                 httpClientEventLoopThreads,
@@ -256,10 +259,10 @@ public class NettyConfig implements AutoCloseable {
      * @param allocator
      *                                       The {@link ByteBufAllocator} to use, or
      *                                       {@code null} to use
-     *                                       {@link PooledByteBufAllocator#DEFAULT}
-     * @param useNativeTransport
-     *                                       Whether to use native transport
-     *                                       (Epoll/KQueue) if available
+     *                                       {@link #DEFAULT_ALLOCATOR}
+     * @param transport
+     *                                       The {@link SocketTransport} to use, or {@code null} to auto-select
+     *                                       the best available transport (Epoll, KQueue, io_uring, or NIO)
      * @param tcpNoDelay
      *                                       Whether TCP_NODELAY is enabled
      * @param websocketEventLoopThreads
@@ -303,7 +306,7 @@ public class NettyConfig implements AutoCloseable {
      */
     public NettyConfig(
             @Nullable ByteBufAllocator allocator,
-            boolean useNativeTransport,
+            @Nullable SocketTransport transport,
             boolean tcpNoDelay,
             int websocketEventLoopThreads,
             int httpClientEventLoopThreads,
@@ -318,7 +321,7 @@ public class NettyConfig implements AutoCloseable {
             boolean httpCompression) {
         this(
                 allocator,
-                useNativeTransport,
+                transport,
                 tcpNoDelay,
                 websocketEventLoopThreads,
                 httpClientEventLoopThreads,
@@ -349,10 +352,10 @@ public class NettyConfig implements AutoCloseable {
      * @param allocator
      *                                       The {@link ByteBufAllocator} to use, or
      *                                       {@code null} to use
-     *                                       {@link PooledByteBufAllocator#DEFAULT}
-     * @param useNativeTransport
-     *                                       Whether to use native transport
-     *                                       (Epoll/KQueue) if available
+     *                                       {@link #DEFAULT_ALLOCATOR}
+     * @param transport
+     *                                       The {@link SocketTransport} to use, or {@code null} to auto-select
+     *                                       the best available transport (Epoll, KQueue, io_uring, or NIO)
      * @param tcpNoDelay
      *                                       Whether TCP_NODELAY is enabled
      * @param websocketEventLoopThreads
@@ -403,7 +406,7 @@ public class NettyConfig implements AutoCloseable {
      */
     public NettyConfig(
             @Nullable ByteBufAllocator allocator,
-            boolean useNativeTransport,
+            @Nullable SocketTransport transport,
             boolean tcpNoDelay,
             int websocketEventLoopThreads,
             int httpClientEventLoopThreads,
@@ -419,7 +422,7 @@ public class NettyConfig implements AutoCloseable {
             @Nullable HttpClient httpClient) {
         this(
                 allocator,
-                useNativeTransport,
+                transport,
                 tcpNoDelay,
                 websocketEventLoopThreads,
                 httpClientEventLoopThreads,
@@ -451,10 +454,10 @@ public class NettyConfig implements AutoCloseable {
      * @param allocator
      *                                       The {@link ByteBufAllocator} to use, or
      *                                       {@code null} to use
-     *                                       {@link PooledByteBufAllocator#DEFAULT}
-     * @param useNativeTransport
-     *                                       Whether to use native transport
-     *                                       (Epoll/KQueue) if available
+     *                                       {@link #DEFAULT_ALLOCATOR}
+     * @param transport
+     *                                       The {@link SocketTransport} to use, or {@code null} to auto-select
+     *                                       the best available transport (Epoll, KQueue, io_uring, or NIO)
      * @param tcpNoDelay
      *                                       Whether TCP_NODELAY is enabled
      * @param websocketEventLoopThreads
@@ -507,7 +510,7 @@ public class NettyConfig implements AutoCloseable {
      */
     public NettyConfig(
             @Nullable ByteBufAllocator allocator,
-            boolean useNativeTransport,
+            @Nullable SocketTransport transport,
             boolean tcpNoDelay,
             int websocketEventLoopThreads,
             int httpClientEventLoopThreads,
@@ -522,8 +525,9 @@ public class NettyConfig implements AutoCloseable {
             @Nullable ConnectionProvider connectionProvider,
             @Nullable HttpClient httpClient,
             boolean httpCompression) {
-        this.allocator = allocator != null ? allocator : PooledByteBufAllocator.DEFAULT;
-        this.useNativeTransport = useNativeTransport;
+        this.allocator = allocator != null ? allocator : DEFAULT_ALLOCATOR;
+        this.transport = transport;
+        this.resolvedTransport = SocketTransport.resolve(transport);
         this.tcpNoDelay = tcpNoDelay;
         this.httpCompression = httpCompression;
         Checks.positive(websocketEventLoopThreads, "WebSocket event loop threads");
@@ -544,13 +548,13 @@ public class NettyConfig implements AutoCloseable {
                 : NettyUtils.createEventLoopGroup(
                         this.websocketEventLoopThreads,
                         new CountingThreadFactory(() -> "JDA", "WebSocket", WebSocketThread::new),
-                        this.useNativeTransport);
+                        this.resolvedTransport);
         this.httpClientLoopGroup = httpClientLoopGroup != null
                 ? httpClientLoopGroup
                 : NettyUtils.createEventLoopGroup(
                         this.httpClientEventLoopThreads,
                         new CountingThreadFactory(() -> "JDA", "HttpClient", HttpClientThread::new),
-                        this.useNativeTransport);
+                        this.resolvedTransport);
 
         if (audioLoopGroup != null) {
             this.audioLoopGroup = audioLoopGroup;
@@ -558,7 +562,7 @@ public class NettyConfig implements AutoCloseable {
             this.audioLoopGroup = NettyUtils.createEventLoopGroup(
                     this.audioEventLoopThreads,
                     new CountingThreadFactory(() -> "JDA", "Audio", AudioThread::new),
-                    this.useNativeTransport);
+                    this.resolvedTransport);
         } else {
             this.audioLoopGroup = this.websocketLoopGroup;
         }
@@ -566,6 +570,13 @@ public class NettyConfig implements AutoCloseable {
         this.loopResources = loopResources;
         this.connectionProvider = connectionProvider;
         this.httpClient = httpClient != null ? httpClient : buildHttpClient(this, this.httpClientLoopGroup);
+    }
+
+    private static ByteBufAllocator createDefaultAllocator() {
+        int cores = Runtime.getRuntime().availableProcessors();
+        int nHeapArena = Math.clamp(cores / 4, 1, 2);
+        int nDirectArena = Math.clamp(cores / 2, 2, 4);
+        return new PooledByteBufAllocator(true, nHeapArena, nDirectArena, 8192, 7, 128, 32, false);
     }
 
     private static HttpClient buildHttpClient(NettyConfig config, EventLoopGroup loopGroup) {
@@ -577,7 +588,8 @@ public class NettyConfig implements AutoCloseable {
                     .pendingAcquireTimeout(Duration.ofSeconds(45))
                     .maxIdleTime(DEFAULT_MAX_CONNECTION_IDLE_TIME)
                     .maxLifeTime(DEFAULT_MAX_CONNECTION_LIFE_TIME)
-                    .evictInBackground(Duration.ofSeconds(60), Schedulers.single())
+                    .evictInBackground(DEFAULT_MAX_CONNECTION_IDLE_TIME, Schedulers.single())
+                    .lifo()
                     .build();
         }
 
@@ -586,7 +598,8 @@ public class NettyConfig implements AutoCloseable {
             client = client.compress(true);
         }
 
-        return client.responseTimeout(Duration.ofSeconds(20))
+        return client.protocol(HttpProtocol.HTTP11, HttpProtocol.H2)
+                .responseTimeout(Duration.ofSeconds(20))
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, config.connectTimeoutMillis)
                 .option(ChannelOption.ALLOCATOR, config.allocator)
                 .option(ChannelOption.TCP_NODELAY, config.tcpNoDelay)
@@ -645,7 +658,7 @@ public class NettyConfig implements AutoCloseable {
     public static NettyConfig lowMemory(boolean httpCompression) {
         return new NettyConfig(
                 UnpooledByteBufAllocator.DEFAULT,
-                true,
+                null,
                 true,
                 1,
                 DEFAULT_HTTP_CLIENT_EVENT_LOOP_THREADS,
@@ -664,7 +677,7 @@ public class NettyConfig implements AutoCloseable {
      * Gets the global {@link ByteBufAllocator} used across JDA components when no
      * specific allocator is provided.
      * <br>
-     * Defaults to {@link #DEFAULT_ALLOCATOR} ({@link PooledByteBufAllocator#DEFAULT}).
+     * Defaults to {@link #DEFAULT_ALLOCATOR}.
      *
      * @return The global ByteBufAllocator
      */
@@ -711,23 +724,40 @@ public class NettyConfig implements AutoCloseable {
      * @return This NettyConfig instance for chaining
      */
     @Nonnull
-    public synchronized NettyConfig setByteBufAllocator(@Nullable ByteBufAllocator allocator) {
+    public NettyConfig setByteBufAllocator(@Nullable ByteBufAllocator allocator) {
         ByteBufAllocator target = allocator != null ? allocator : DEFAULT_ALLOCATOR;
-        if (!Objects.equals(this.allocator, target)) {
-            this.allocator = target;
-            this.httpClient = this.httpClient.option(ChannelOption.ALLOCATOR, target);
-            setGlobalAllocator(target);
+        configLock.lock();
+        try {
+            if (!Objects.equals(this.allocator, target)) {
+                this.allocator = target;
+                this.httpClient = this.httpClient.option(ChannelOption.ALLOCATOR, target);
+                setGlobalAllocator(target);
+            }
+            return this;
+        } finally {
+            configLock.unlock();
         }
-        return this;
     }
 
     /**
-     * Whether native transport (Epoll on Linux, KQueue on macOS) is enabled.
+     * Configured {@link SocketTransport} backend, or {@code null} for automatic selection.
      *
-     * @return True if native transport is enabled
+     * @return The configured transport, or {@code null} if automatic selection is enabled
      */
-    public boolean isUseNativeTransport() {
-        return useNativeTransport;
+    @Nullable
+    public SocketTransport getTransport() {
+        return transport;
+    }
+
+    /**
+     * Actual {@link SocketTransport} resolved for this configuration (after auto-selection or
+     * fallback to {@link SocketTransport#NIO} when the requested transport is unsupported).
+     *
+     * @return The resolved {@link SocketTransport}
+     */
+    @Nonnull
+    public SocketTransport getResolvedTransport() {
+        return resolvedTransport;
     }
 
     /**
@@ -772,14 +802,19 @@ public class NettyConfig implements AutoCloseable {
      * @return This NettyConfig instance for chaining
      */
     @Nonnull
-    public synchronized NettyConfig setHttpCompression(boolean httpCompression) {
-        if (this.httpCompression != httpCompression) {
-            this.httpCompression = httpCompression;
-            if (this.httpClient != null) {
-                this.httpClient = this.httpClient.compress(httpCompression);
+    public NettyConfig setHttpCompression(boolean httpCompression) {
+        configLock.lock();
+        try {
+            if (this.httpCompression != httpCompression) {
+                this.httpCompression = httpCompression;
+                if (this.httpClient != null) {
+                    this.httpClient = this.httpClient.compress(httpCompression);
+                }
             }
+            return this;
+        } finally {
+            configLock.unlock();
         }
-        return this;
     }
 
     /**
@@ -800,7 +835,7 @@ public class NettyConfig implements AutoCloseable {
      * @return This NettyConfig instance for chaining
      */
     @Nonnull
-    public synchronized NettyConfig setHttpClientCompression(boolean httpClientCompression) {
+    public NettyConfig setHttpClientCompression(boolean httpClientCompression) {
         return setHttpCompression(httpClientCompression);
     }
 
@@ -1115,7 +1150,7 @@ public class NettyConfig implements AutoCloseable {
     public boolean equals(Object o) {
         if (this == o) return true;
         if (!(o instanceof NettyConfig that)) return false;
-        return useNativeTransport == that.useNativeTransport
+        return transport == that.transport
                 && tcpNoDelay == that.tcpNoDelay
                 && httpCompression == that.httpCompression
                 && websocketEventLoopThreads == that.websocketEventLoopThreads
@@ -1137,7 +1172,7 @@ public class NettyConfig implements AutoCloseable {
     public int hashCode() {
         return Objects.hash(
                 allocator,
-                useNativeTransport,
+                transport,
                 tcpNoDelay,
                 httpCompression,
                 websocketEventLoopThreads,
