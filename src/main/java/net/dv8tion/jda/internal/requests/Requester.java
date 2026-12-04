@@ -27,6 +27,7 @@ import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.timeout.ReadTimeoutException;
 import io.netty.util.AsciiString;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.ReferenceCounted;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.requests.*;
 import net.dv8tion.jda.api.utils.data.DataObject;
@@ -37,7 +38,8 @@ import net.dv8tion.jda.internal.utils.requestbody.ByteBufRequestBody;
 import net.dv8tion.jda.internal.utils.requestbody.RequestBody;
 import org.slf4j.Logger;
 import org.slf4j.MDC;
-import reactor.netty.ByteBufMono;
+import reactor.core.publisher.Mono;
+import reactor.netty.channel.AbortedException;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.http.client.HttpClientRequest;
 
@@ -45,6 +47,7 @@ import java.io.IOException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map.Entry;
@@ -84,6 +87,8 @@ public class Requester {
     private final Consumer<? super HttpClientRequest> customBuilder;
 
     private final HttpClient httpClient;
+    private final HttpClient configuredHttpClient;
+    private final HttpClient.RequestSender[] methodSenders;
 
     // when we actually set the shard info we can also set the mdc context map,
     // before it makes no sense
@@ -104,6 +109,22 @@ public class Requester {
         this.userAgent = config.getUserAgent();
         this.customBuilder = config.getCustomBuilder();
         this.httpClient = this.api.getHttpClient();
+        HttpClient prepared = null;
+        if (this.httpClient != null) {
+            prepared = this.httpClient.headers(headers -> headers.set(HttpHeaderNames.USER_AGENT, this.userAgent)
+                    .set(HttpHeaderNames.AUTHORIZATION, this.authConfig.getToken())
+                    .set(X_RATELIMIT_PRECISION, MILLISECOND));
+        }
+        this.configuredHttpClient = prepared != null ? prepared : this.httpClient;
+        if (this.configuredHttpClient != null) {
+            Method[] methods = Method.values();
+            this.methodSenders = new HttpClient.RequestSender[methods.length];
+            for (Method m : methods) {
+                this.methodSenders[m.ordinal()] = this.configuredHttpClient.request(toNettyMethod(m));
+            }
+        } else {
+            this.methodSenders = null;
+        }
     }
 
     private static boolean isRetry(Throwable e) {
@@ -111,7 +132,16 @@ public class Requester {
                 || e instanceof SocketTimeoutException // Connection timed out
                 || e instanceof ConnectTimeoutException
                 || e instanceof ReadTimeoutException
-                || e instanceof SSLPeerUnverifiedException; // SSL Certificate was wrong
+                || e instanceof SSLPeerUnverifiedException // SSL Certificate was wrong
+                || e instanceof AbortedException
+                || AbortedException.isConnectionReset(e);
+    }
+
+    private static boolean isConnectionReset(Throwable e, Throwable cause) {
+        return e instanceof AbortedException
+                || cause instanceof AbortedException
+                || AbortedException.isConnectionReset(e)
+                || AbortedException.isConnectionReset(cause);
     }
 
     private static boolean shouldRetry(int code) {
@@ -177,13 +207,24 @@ public class Requester {
         return execute(task, false, handleOnRateLimit);
     }
 
+    private static HttpMethod toNettyMethod(Method method) {
+        return switch (method) {
+            case GET -> HttpMethod.GET;
+            case POST -> HttpMethod.POST;
+            case PATCH -> HttpMethod.PATCH;
+            case PUT -> HttpMethod.PUT;
+            case DELETE -> HttpMethod.DELETE;
+            case HEAD -> HttpMethod.HEAD;
+            case OPTIONS -> HttpMethod.OPTIONS;
+        };
+    }
+
     private Response execute(WorkTask task, boolean retried, boolean handleOnRatelimit) {
         Route.CompiledRoute route = task.getRoute();
         String url = route.toUrl(baseUrl);
         Request<?> apiRequest = task.request;
 
         Method method = apiRequest.getRoute().getMethod();
-        HttpMethod nettyMethod = HttpMethod.valueOf(method.toString());
 
         RequestBody body = apiRequest.getBody();
         if (body == null && method.requiresRequestBody()) {
@@ -198,16 +239,45 @@ public class Requester {
                     apiRequest.getRawBody());
         }
 
-        final RequestBody finalBody = body;
-        HttpClient.ResponseReceiver<?> receiver = httpClient
-                .request(nettyMethod)
-                .uri(url)
-                .send((req, out) -> {
-                    req.header(HttpHeaderNames.USER_AGENT, userAgent)
-                            .header(HttpHeaderNames.ACCEPT_ENCODING, HttpHeaderValues.GZIP)
-                            .header(HttpHeaderNames.AUTHORIZATION, authConfig.getToken())
-                            .header(X_RATELIMIT_PRECISION, MILLISECOND);
+        Set<String> rays = Collections.emptySet();
+        RawHttpResponse lastRaw = null;
+        ByteBuf bodyBuf = null;
 
+        try {
+            if (apiRequest.isSkipped()) {
+                return null;
+            }
+
+            if (body != null) {
+                RequestBody activeBody = body;
+                boolean retained = false;
+                if (apiRequest.getBody() != null) {
+                    activeBody = apiRequest.retainBodyIfActive();
+                    if (activeBody == null) {
+                        return null;
+                    }
+                    retained = true;
+                }
+                try {
+                    ByteBufAllocator allocator = this.api.getNettyConfig().getByteBufAllocator();
+                    bodyBuf = activeBody.getByteBuf(allocator);
+                } finally {
+                    if (retained && activeBody instanceof ReferenceCounted refCounted) {
+                        ReferenceCountUtil.safeRelease(refCounted);
+                    }
+                }
+            }
+
+            final RequestBody finalBody = body;
+            final ByteBuf finalBodyBuf = bodyBuf;
+            final HttpClient.RequestSender requestSender = methodSenders != null
+                    ? methodSenders[method.ordinal()].uri(url)
+                    : configuredHttpClient.request(toNettyMethod(method)).uri(url);
+            final HttpClient.ResponseReceiver<?> receiver;
+            if (finalBody == null && apiRequest.getHeaders() == null && customBuilder == null) {
+                receiver = requestSender;
+            } else {
+                receiver = requestSender.send((req, out) -> {
                     if (apiRequest.getHeaders() != null) {
                         for (Entry<String, String> header :
                                 apiRequest.getHeaders().entrySet()) {
@@ -222,30 +292,18 @@ public class Requester {
                             LOG.error("Custom request builder caused exception", e);
                         }
                     }
-                    if (finalBody != null) {
+                    if (finalBody != null && finalBodyBuf != null) {
                         String contentType = finalBody.contentTypeHeader();
                         if (contentType != null) {
                             req.header(HttpHeaderNames.CONTENT_TYPE, contentType);
                         }
-                        try {
-                            long contentLength = finalBody.contentLength();
-                            if (contentLength >= 0) {
-                                req.header(HttpHeaderNames.CONTENT_LENGTH, Long.toString(contentLength));
-                            }
-                        } catch (IOException e) {
-                            LOG.warn("Failed to determine content length for request body", e);
-                        }
-                        ByteBufAllocator allocator = this.api.getNettyConfig().getByteBufAllocator();
-                        return out.send(ByteBufMono.fromCallable(() -> finalBody.getByteBuf(allocator))
-                                .subscribeOn(this.api.getCallbackScheduler()));
+                        req.header(HttpHeaderNames.CONTENT_LENGTH, Integer.toString(finalBodyBuf.readableBytes()));
+                        return out.sendObject(finalBodyBuf.retainedDuplicate());
                     }
                     return out;
                 });
+            }
 
-        Set<String> rays = new LinkedHashSet<>();
-        RawHttpResponse lastRaw = null;
-
-        try {
             LOG.trace("Executing request {} {}", route.getMethod(), url);
             int code = 0;
             for (int attempt = 0; attempt < 4; attempt++) {
@@ -267,17 +325,34 @@ public class Requester {
                     lastRaw = null;
                 }
 
-                lastRaw = receiver.responseSingle((httpRes, byteBufMono) -> {
-                            int status = httpRes.status().code();
-                            String message = httpRes.status().reasonPhrase();
-                            HttpHeaders respHeaders = httpRes.responseHeaders().copy();
-                            return byteBufMono
-                                    .retain()
-                                    .map(buf -> new RawHttpResponse(status, message, respHeaders, buf, url))
-                                    .defaultIfEmpty(new RawHttpResponse(
-                                            status, message, respHeaders, Unpooled.EMPTY_BUFFER, url));
-                        })
-                        .block();
+                try {
+                    Mono<RawHttpResponse> requestMono = receiver.responseSingle((httpRes, byteBufMono) -> {
+                                int status = httpRes.status().code();
+                                String message = httpRes.status().reasonPhrase();
+                                HttpHeaders respHeaders = httpRes.responseHeaders();
+                                return byteBufMono
+                                        .defaultIfEmpty(Unpooled.EMPTY_BUFFER)
+                                        .map(buf -> {
+                                            ByteBuf retained = buf.isReadable() ? buf.retain() : Unpooled.EMPTY_BUFFER;
+                                            return new RawHttpResponse(status, message, respHeaders, retained, url);
+                                        });
+                            })
+                            .doOnDiscard(RawHttpResponse.class, raw -> ReferenceCountUtil.safeRelease(raw.byteBuf))
+                            .doOnDiscard(ByteBuf.class, ReferenceCountUtil::safeRelease);
+                    lastRaw = requestMono.block();
+                } catch (Exception e) {
+                    Throwable cause = e.getCause() != null ? e.getCause() : e;
+                    if (attempt < 3 && isConnectionReset(e, cause)) {
+                        LOG.debug(
+                                "Connection reset/aborted while requesting {} -> {}... retrying (attempt {})",
+                                apiRequest.getRoute().getMethod(),
+                                url,
+                                attempt + 1,
+                                e);
+                        continue;
+                    }
+                    throw e;
+                }
 
                 if (lastRaw == null) {
                     break;
@@ -286,7 +361,16 @@ public class Requester {
                 code = lastRaw.code;
                 String cfRay = lastRaw.headers.get(CF_RAY);
                 if (cfRay != null) {
-                    rays.add(cfRay);
+                    if (rays.isEmpty()) {
+                        rays = Set.of(cfRay);
+                    } else if (!rays.contains(cfRay)) {
+                        if (rays.size() == 1) {
+                            Set<String> multi = new LinkedHashSet<>(4);
+                            multi.addAll(rays);
+                            rays = multi;
+                        }
+                        rays.add(cfRay);
+                    }
                 }
 
                 // Retry a few specific server errors that are related to server issues (stop if reached attempt 3)
@@ -337,16 +421,17 @@ public class Requester {
             } else if (getContentType(lastRaw).startsWith(HttpHeaderValues.APPLICATION_JSON.toString())) {
                 // On 429, replace the retry-after header if its wrong (discord moment)
                 // We just pick whichever is bigger between body and header
+                long retryAfter = parseRetry(lastRaw);
                 try {
                     long retryAfterBody = (long) Math.ceil(
-                            DataObject.fromJson(lastRaw.byteBuf.slice()).getDouble("retry_after", 0) * 1000);
-                    long retryAfterHeader = parseRetry(lastRaw);
-                    long retryAfter = Math.max(retryAfterHeader, retryAfterBody);
-                    lastRaw.headers.set(HttpHeaderNames.RETRY_AFTER, Long.toString(retryAfter / 1000));
+                            DataObject.fromJson(lastRaw.byteBuf.slice(), false).getDouble("retry_after", 0) * 1000);
+                    retryAfter = Math.max(retryAfter, retryAfterBody);
+                    lastRaw.headers = lastRaw.headers.copy();
+                    lastRaw.headers.set(HttpHeaderNames.RETRY_AFTER, Double.toString(retryAfter / 1000.0));
                 } catch (Exception e) {
                     LOG.warn("Failed to parse retry-after response body", e);
                 }
-                return toResponse(lastRaw, parseRetry(lastRaw), rays);
+                return toResponse(lastRaw, retryAfter, rays);
             }
 
             return toResponse(lastRaw, -1, rays);
@@ -357,23 +442,36 @@ public class Requester {
                 }
                 lastRaw = null;
             }
+            if (bodyBuf != null) {
+                if (bodyBuf.refCnt() > 0) {
+                    ReferenceCountUtil.safeRelease(bodyBuf);
+                }
+                bodyBuf = null;
+            }
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             if (cause instanceof UnknownHostException) {
                 LOG.error("DNS resolution failed: {}", cause.getMessage());
                 task.handleResponse((Exception) cause, rays);
                 return null;
             }
-            if (retryOnTimeout && !retried && isRetry(cause)) {
+            if (retryOnTimeout && !retried && (isRetry(e) || isRetry(cause))) {
                 return execute(task, true, handleOnRatelimit);
             }
-            if (cause instanceof IOException) {
+            if (cause instanceof IOException || isConnectionReset(e, cause)) {
                 LOG.error("There was an I/O error while executing a REST request: {}", cause.getMessage());
-                task.handleResponse((Exception) cause, rays);
+                task.handleResponse(cause instanceof Exception ? (Exception) cause : e, rays);
                 return null;
             }
             LOG.error("There was an unexpected error while executing a REST request", e);
             task.handleResponse(e, rays);
             return null;
+        } finally {
+            if (bodyBuf != null) {
+                if (bodyBuf.refCnt() > 0) {
+                    ReferenceCountUtil.safeRelease(bodyBuf);
+                }
+                bodyBuf = null;
+            }
         }
     }
 
@@ -413,7 +511,11 @@ public class Requester {
             return 0;
         }
         try {
-            return (long) (Double.parseDouble(retryAfter) * 1000);
+            double seconds = Double.parseDouble(retryAfter.trim());
+            if (!Double.isFinite(seconds) || seconds <= 0.0) {
+                return 0;
+            }
+            return (long) Math.ceil(seconds * 1000.0);
         } catch (NumberFormatException e) {
             return 0;
         }
@@ -422,7 +524,7 @@ public class Requester {
     private static class RawHttpResponse {
         final int code;
         final String message;
-        final HttpHeaders headers;
+        HttpHeaders headers;
         final ByteBuf byteBuf;
         final String url;
 

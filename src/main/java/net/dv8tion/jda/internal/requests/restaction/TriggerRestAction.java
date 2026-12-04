@@ -72,6 +72,7 @@ public class TriggerRestAction<T> extends RestActionImpl<T> {
         MiscUtil.locked(mutex, () -> {
             isReady = true;
             callbacks.forEach(Runnable::run);
+            callbacks.clear();
         });
     }
 
@@ -79,6 +80,7 @@ public class TriggerRestAction<T> extends RestActionImpl<T> {
         MiscUtil.locked(mutex, () -> {
             exception = throwable;
             callbacks.forEach(Runnable::run);
+            callbacks.clear();
         });
     }
 
@@ -119,6 +121,9 @@ public class TriggerRestAction<T> extends RestActionImpl<T> {
         Consumer<? super Throwable> onFailure = wrapContext(future::completeExceptionally);
 
         onReady(() -> {
+            if (future.isCancelled()) {
+                return;
+            }
             if (exception != null) {
                 onFailure.accept(exception);
                 return;

@@ -259,6 +259,11 @@ public abstract class PaginationActionImpl<T, M extends PaginationAction<T, M>> 
         List<T> list = new ArrayList<>(amount);
         CompletableFuture<?> promise = converter.apply(task, list);
         promise.thenRun(() -> task.complete(list));
+        task.whenComplete((r, e) -> {
+            if (task.isCancelled()) {
+                promise.cancel(true);
+            }
+        });
         return task;
     }
 

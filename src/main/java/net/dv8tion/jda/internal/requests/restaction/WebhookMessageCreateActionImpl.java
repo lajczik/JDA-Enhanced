@@ -24,11 +24,11 @@ import net.dv8tion.jda.api.requests.Response;
 import net.dv8tion.jda.api.requests.Route;
 import net.dv8tion.jda.api.requests.restaction.ThreadCreateMetadata;
 import net.dv8tion.jda.api.requests.restaction.WebhookMessageCreateAction;
+import net.dv8tion.jda.api.utils.data.DataArray;
 import net.dv8tion.jda.api.utils.data.DataObject;
 import net.dv8tion.jda.api.utils.messages.MessageCreateBuilder;
 import net.dv8tion.jda.api.utils.messages.MessageCreateData;
 import net.dv8tion.jda.internal.utils.Checks;
-import net.dv8tion.jda.internal.utils.Helpers;
 import net.dv8tion.jda.internal.utils.message.MessageCreateBuilderMixin;
 import net.dv8tion.jda.internal.utils.requestbody.RequestBody;
 
@@ -151,9 +151,11 @@ public class WebhookMessageCreateActionImpl<T>
             json.put("thread_name", threadMetadata.getName());
             List<ForumTagSnowflake> tags = threadMetadata.getAppliedTags();
             if (!tags.isEmpty()) {
-                json.put(
-                        "applied_tags",
-                        tags.stream().map(ForumTagSnowflake::getId).collect(Helpers.toDataArray()));
+                DataArray tagArray = DataArray.empty(tags.size());
+                for (int i = 0; i < tags.size(); i++) {
+                    tagArray.add(tags.get(i).getId());
+                }
+                json.put("applied_tags", tagArray);
             }
         }
 

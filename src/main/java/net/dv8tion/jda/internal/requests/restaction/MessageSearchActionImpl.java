@@ -511,7 +511,7 @@ public class MessageSearchActionImpl extends RestActionImpl<MessageSearchRespons
         if (!includedHasTypes.isEmpty()) {
             route = appendList(route, "has", includedHasTypes, HasType::getValue);
         } else if (!excludedHasTypes.isEmpty()) {
-            route = appendList(route, "has", includedHasTypes, hasType -> "-" + hasType.getValue());
+            route = appendList(route, "has", excludedHasTypes, hasType -> "-" + hasType.getValue());
         }
         if (!embedTypes.isEmpty()) {
             route = appendList(route, "embed_type", embedTypes, EmbedType::getValue);

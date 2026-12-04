@@ -66,8 +66,6 @@ import javax.annotation.Nonnull;
  */
 public final class SequentialRestRateLimiter implements RestRateLimiter {
     private static final Logger log = JDALogger.getLog(RestRateLimiter.class);
-    private static final String UNINIT_BUCKET =
-            "uninit"; // we generate an uninit bucket for every major parameter configuration
 
     private static final AsciiString GLOBAL_HEADER_ASCII = AsciiString.cached(GLOBAL_HEADER);
     private static final AsciiString HASH_HEADER_ASCII = AsciiString.cached(HASH_HEADER);
@@ -76,6 +74,7 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
     private static final AsciiString REMAINING_HEADER_ASCII = AsciiString.cached(REMAINING_HEADER);
     private static final AsciiString RESET_AFTER_HEADER_ASCII = AsciiString.cached(RESET_AFTER_HEADER);
     private static final AsciiString RESET_HEADER_ASCII = AsciiString.cached(RESET_HEADER);
+    private static final Future<?> IMMEDIATE_MARKER = CompletableFuture.completedFuture(null);
 
     private final CompletableFuture<?> shutdownHandle;
 
@@ -86,10 +85,11 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
     private final Set<Route> hitRatelimit = new HashSet<>(5);
     // Route -> Hash
     private final Map<Route, String> hashes = new HashMap<>();
-    // Hash + Major Parameter -> Bucket
-    private final Map<String, Bucket> buckets = new HashMap<>();
+    // Hash -> (Major Parameter -> Bucket)
+    private final Map<String, Map<String, Bucket>> bucketsByHash = new HashMap<>();
     // Bucket -> Rate-Limit Worker
     private final Map<Bucket, Future<?>> rateLimitQueue = new HashMap<>();
+    private int totalBuckets = 0;
     private boolean isStopped, isShutdown;
 
     public SequentialRestRateLimiter(@Nonnull RateLimitConfig config) {
@@ -100,24 +100,36 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
 
     @Override
     public void enqueue(@Nonnull RestRateLimiter.Work task) {
-        MiscUtil.locked(lock, () -> {
-            Bucket bucket = getBucket(task.getRoute());
+        Bucket bucket;
+        boolean runNow;
+        MiscUtil.tryLock(lock);
+        try {
+            bucket = getBucketLocked(task.getRoute());
             bucket.enqueue(task);
-            runBucket(bucket);
-        });
+            runNow = runBucketLocked(bucket);
+        } finally {
+            lock.unlock();
+        }
+        if (runNow) {
+            scheduleElastic(bucket);
+        }
     }
 
     @Override
     public void stop(boolean shutdown, @Nonnull Runnable callback) {
-        MiscUtil.locked(lock, () -> {
+        MiscUtil.tryLock(lock);
+        try {
             boolean doShutdown = shutdown;
             if (!isStopped) {
                 isStopped = true;
                 shutdownHandle.thenRun(callback);
                 if (!doShutdown) {
-                    int count = buckets.values().stream()
-                            .mapToInt(bucket -> bucket.getRequests().size())
-                            .sum();
+                    int count = 0;
+                    for (Map<String, Bucket> byMajor : bucketsByHash.values()) {
+                        for (Bucket bucket : byMajor.values()) {
+                            count += bucket.getRequests().size();
+                        }
+                    }
 
                     if (count > 0) {
                         log.info("Waiting for {} requests to finish.", count);
@@ -128,7 +140,9 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
             if (doShutdown && !isShutdown) {
                 shutdown();
             }
-        });
+        } finally {
+            lock.unlock();
+        }
     }
 
     @Override
@@ -138,15 +152,21 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
 
     @Override
     public int cancelRequests() {
-        return MiscUtil.locked(lock, () -> {
+        MiscUtil.tryLock(lock);
+        try {
             // Empty buckets will be removed by the cleanup worker,
             // which also checks for rate limit parameters
-            int cancelled = (int) buckets.values().stream()
-                    .map(Bucket::getRequests)
-                    .flatMap(Collection::stream)
-                    .filter(request -> !request.isPriority() && !request.isCancelled())
-                    .peek(Work::cancel)
-                    .count();
+            int cancelled = 0;
+            for (Map<String, Bucket> byMajor : bucketsByHash.values()) {
+                for (Bucket bucket : byMajor.values()) {
+                    for (Work request : bucket.getRequests()) {
+                        if (!request.isPriority() && !request.isCancelled()) {
+                            request.cancel();
+                            cancelled++;
+                        }
+                    }
+                }
+            }
 
             if (cancelled == 1) {
                 log.warn("Cancelled 1 request!");
@@ -154,7 +174,9 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
                 log.warn("Cancelled {} requests!", cancelled);
             }
             return cancelled;
-        });
+        } finally {
+            lock.unlock();
+        }
     }
 
     private void shutdown() {
@@ -169,62 +191,75 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
         // to avoid memory leakage
         // We will keep the hashes in memory since they are very limited
         // (by the amount of possible routes)
-        MiscUtil.locked(lock, () -> {
-            int size = buckets.size();
-            Iterator<Map.Entry<String, Bucket>> entries = buckets.entrySet().iterator();
+        MiscUtil.tryLock(lock);
+        try {
+            int removed = 0;
+            Iterator<Map.Entry<String, Map<String, Bucket>>> outerEntries =
+                    bucketsByHash.entrySet().iterator();
 
-            while (entries.hasNext()) {
-                Map.Entry<String, Bucket> entry = entries.next();
-                Bucket bucket = entry.getValue();
-                if (isShutdown) {
-                    bucket.requests.forEach(Work::cancel); // Cancel all requests
-                }
-                bucket.requests.removeIf(Work::isSkipped); // Remove cancelled requests
-
-                // Check if the bucket is empty
-                if (bucket.requests.isEmpty() && !rateLimitQueue.containsKey(bucket)) {
-                    // remove uninit if requests are empty
-                    if (bucket.isUninit()) {
-                        entries.remove();
-                        // If the requests of the bucket are drained and the reset is expired the
-                        // bucket has no valuable information
-                    } else if (bucket.reset <= getNow()) {
-                        entries.remove();
-                        // Remove empty buckets when the rate limiter is stopped
-                    } else if (isStopped) {
-                        entries.remove();
+            while (outerEntries.hasNext()) {
+                Map<String, Bucket> byMajor = outerEntries.next().getValue();
+                Iterator<Bucket> entries = byMajor.values().iterator();
+                while (entries.hasNext()) {
+                    Bucket bucket = entries.next();
+                    if (!bucket.requests.isEmpty()) {
+                        if (isShutdown) {
+                            bucket.requests.forEach(Work::cancel); // Cancel all requests
+                        }
+                        bucket.requests.removeIf(Work::isSkipped); // Remove cancelled requests
                     }
+
+                    // Check if the bucket is empty
+                    if (bucket.requests.isEmpty() && !rateLimitQueue.containsKey(bucket)) {
+                        // remove uninit if requests are empty
+                        if (bucket.isUninit() || bucket.reset <= getNow() || isStopped) {
+                            entries.remove();
+                            totalBuckets--;
+                            removed++;
+                        }
+                    }
+                }
+                if (byMajor.isEmpty()) {
+                    outerEntries.remove();
                 }
             }
 
-            // Log how many buckets were removed
-            size -= buckets.size();
-            if (size > 0) {
-                log.debug("Removed {} expired buckets", size);
+            if (removed > 0) {
+                log.debug("Removed {} expired buckets", removed);
             } else if (isStopped && !isShutdown) {
                 shutdown();
             }
-        });
+        } finally {
+            lock.unlock();
+        }
     }
 
-    private String getRouteHash(Route route) {
-        return hashes.getOrDefault(route, UNINIT_BUCKET + "+" + route);
+    private Bucket getBucketLocked(Route.CompiledRoute route) {
+        Route baseRoute = route.getBaseRoute();
+        String knownHash = hashes.get(baseRoute);
+        boolean uninit = knownHash == null;
+        String hash = uninit ? baseRoute.getUninitHash() : knownHash;
+        String majorParams = route.getMajorParameters();
+        Map<String, Bucket> byMajor = bucketsByHash.computeIfAbsent(hash, k -> new HashMap<>(2));
+        Bucket bucket = byMajor.get(majorParams);
+        if (bucket == null) {
+            bucket = baseRoute.isInteractionBucket()
+                    ? new InteractionBucket(hash, majorParams, uninit)
+                    : new ClassicBucket(hash, majorParams, uninit);
+            byMajor.put(majorParams, bucket);
+            totalBuckets++;
+        }
+        return bucket;
     }
 
-    private Bucket getBucket(Route.CompiledRoute route) {
-        return MiscUtil.locked(lock, () -> {
-            // Retrieve the hash via the route
-            String hash = getRouteHash(route.getBaseRoute());
-            // Get or create a bucket for the hash + major parameters
-            String bucketId = hash + ":" + route.getMajorParameters();
-            return this.buckets.computeIfAbsent(bucketId, (id) -> {
-                if (route.getBaseRoute().isInteractionBucket()) {
-                    return new InteractionBucket(id);
-                } else {
-                    return new ClassicBucket(id);
-                }
-            });
-        });
+    private void removeBucketLocked(Bucket bucket) {
+        Map<String, Bucket> byMajor = bucketsByHash.get(bucket.hash);
+        if (byMajor != null && byMajor.remove(bucket.majorParams, bucket)) {
+            totalBuckets--;
+            if (byMajor.isEmpty()) {
+                bucketsByHash.remove(bucket.hash);
+            }
+        }
     }
 
     @SuppressWarnings("ReferenceEquality")
@@ -244,6 +279,12 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
                 elastic.execute(bucket);
             }
         } catch (RejectedExecutionException ex) {
+            MiscUtil.tryLock(lock);
+            try {
+                rateLimitQueue.remove(bucket);
+            } finally {
+                lock.unlock();
+            }
             if (!isShutdown) {
                 log.error("Failed to execute bucket worker", ex);
             }
@@ -255,25 +296,51 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
         }
     }
 
-    private void runBucket(Bucket bucket) {
+    private boolean runBucketLocked(Bucket bucket) {
         if (isShutdown) {
-            return;
+            return false;
         }
         // Schedule a new bucket worker if no worker is running
-        MiscUtil.locked(
-                lock,
-                () -> rateLimitQueue.computeIfAbsent(bucket, k -> config.getScheduler()
-                        .schedule(() -> scheduleElastic(bucket), bucket.getRateLimit(), TimeUnit.MILLISECONDS)));
+        if (!rateLimitQueue.containsKey(bucket)) {
+            long delay = bucket.getRateLimit();
+            if (delay <= 0L) {
+                rateLimitQueue.put(bucket, IMMEDIATE_MARKER);
+                return true;
+            } else {
+                rateLimitQueue.put(
+                        bucket,
+                        config.getScheduler().schedule(() -> scheduleElastic(bucket), delay, TimeUnit.MILLISECONDS));
+            }
+        }
+        return false;
     }
 
     private long parseLong(String input) {
-        return input == null ? 0L : Long.parseLong(input);
+        if (input == null) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(input.trim());
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
     }
 
     private long parseDouble(String input) {
         // The header value is using a double to represent milliseconds and seconds:
         // 5.250 this is 5 seconds and 250 milliseconds (5250 milliseconds)
-        return input == null ? 0L : (long) (Double.parseDouble(input) * 1000);
+        if (input == null) {
+            return 0L;
+        }
+        try {
+            double seconds = Double.parseDouble(input.trim());
+            if (!Double.isFinite(seconds) || seconds <= 0.0) {
+                return 0L;
+            }
+            return Math.max(0L, (long) Math.ceil(seconds * 1000.0));
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
     }
 
     private long getNow() {
@@ -281,12 +348,13 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
     }
 
     private void updateBucket(Route.CompiledRoute route, Response response) {
-        MiscUtil.locked(lock, () -> {
+        MiscUtil.tryLock(lock);
+        try {
             try {
-                Bucket bucket = getBucket(route);
+                Bucket bucket = getBucketLocked(route);
                 HttpHeaders headers = response.getHeaders();
                 if (headers == null) {
-                    return bucket;
+                    return;
                 }
 
                 boolean global = headers.get(GLOBAL_HEADER_ASCII) != null;
@@ -298,17 +366,19 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
                 // Create a new bucket for the hash if needed
                 Route baseRoute = route.getBaseRoute();
                 if (hash != null) {
-                    if (!this.hashes.containsKey(baseRoute)) {
-                        this.hashes.put(baseRoute, hash);
+                    String existing = this.hashes.putIfAbsent(baseRoute, hash);
+                    if (existing == null) {
                         log.debug("Caching bucket hash {} -> {}", baseRoute, hash);
+                        bucket = getBucketLocked(route);
+                    } else if (!existing.equals(hash)) {
+                        this.hashes.put(baseRoute, hash);
+                        bucket = getBucketLocked(route);
                     }
-
-                    bucket = getBucket(route);
                 }
 
                 if (response.code == 429) {
                     String retryAfterHeader = headers.get(HttpHeaderNames.RETRY_AFTER);
-                    long retryAfter = parseLong(retryAfterHeader) * 1000; // seconds precision
+                    long retryAfter = response.retryAfter > 0 ? response.retryAfter : parseDouble(retryAfterHeader);
                     // Handle global rate limit if necessary
                     if (global) {
                         config.getGlobalRateLimit().setClassic(now + retryAfter);
@@ -333,50 +403,52 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
                             log.debug(
                                     "Encountered 429 on route {} with bucket {} Retry-After: {} ms Scope: {}",
                                     baseRoute,
-                                    bucket.bucketId,
+                                    bucket.getBucketId(),
                                     retryAfter,
                                     scope);
                         } else {
                             log.warn(
                                     "Encountered 429 on route {} with bucket {} Retry-After: {} ms Scope: {}",
                                     baseRoute,
-                                    bucket.bucketId,
+                                    bucket.getBucketId(),
                                     retryAfter,
                                     scope);
                         }
                     }
 
-                    log.trace("Updated bucket {} to retry after {}", bucket.bucketId, bucket.reset - now);
-                    return bucket;
+                    if (log.isTraceEnabled()) {
+                        log.trace("Updated bucket {} to retry after {}", bucket.getBucketId(), bucket.reset - now);
+                    }
+                    return;
                 }
 
                 // If hash is null this means we didn't get enough information to update a bucket
                 if (hash == null) {
-                    return bucket;
+                    return;
                 }
 
                 // Update the bucket parameters with new information
-                String limitHeader = headers.get(LIMIT_HEADER_ASCII);
                 String remainingHeader = headers.get(REMAINING_HEADER_ASCII);
                 String resetAfterHeader = headers.get(RESET_AFTER_HEADER_ASCII);
                 String resetHeader = headers.get(RESET_HEADER_ASCII);
 
-                //                bucket.limit = (int) Math.max(1L, parseLong(limitHeader));
                 bucket.remaining = (int) parseLong(remainingHeader);
                 if (config.isRelative()) {
                     bucket.reset = now + parseDouble(resetAfterHeader);
                 } else {
                     bucket.reset = parseDouble(resetHeader);
                 }
-                log.trace(
-                        "Updated bucket {} to ({}/{}, {})",
-                        bucket.bucketId,
-                        bucket.remaining,
-                        limitHeader,
-                        bucket.reset - now);
-                return bucket;
+                if (log.isTraceEnabled()) {
+                    String limitHeader = headers.get(LIMIT_HEADER_ASCII);
+                    log.trace(
+                            "Updated bucket {} to ({}/{}, {})",
+                            bucket.getBucketId(),
+                            bucket.remaining,
+                            limitHeader,
+                            bucket.reset - now);
+                }
             } catch (Exception e) {
-                Bucket bucket = getBucket(route);
+                Bucket bucket = getBucketLocked(route);
                 log.error(
                         "Encountered Exception while updating a bucket. Route: {} Bucket: {} Code: {} Headers:\n{}",
                         route.getBaseRoute(),
@@ -384,9 +456,10 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
                         response.code,
                         response.getHeaders(),
                         e);
-                return bucket;
             }
-        });
+        } finally {
+            lock.unlock();
+        }
     }
 
     private static class RateLimitFuture<T> extends CompletableFuture<T> {
@@ -411,18 +484,34 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
     }
 
     private abstract class Bucket implements Runnable {
-        protected final String bucketId;
+        protected final String hash;
+        protected final String majorParams;
+        protected final boolean uninit;
+        private final int hashCode;
         protected final Deque<Work> requests = new ConcurrentLinkedDeque<>();
+        private String bucketId;
 
         protected long reset = 0;
         protected int remaining = 1;
 
-        public Bucket(@Nonnull String bucketId) {
-            this.bucketId = bucketId;
+        public Bucket(@Nonnull String hash, @Nonnull String majorParams, boolean uninit) {
+            this.hash = hash;
+            this.majorParams = majorParams;
+            this.uninit = uninit;
+            this.hashCode = 31 * hash.hashCode() + majorParams.hashCode();
+        }
+
+        @Nonnull
+        public String getBucketId() {
+            String id = this.bucketId;
+            if (id == null) {
+                this.bucketId = id = hash + ':' + majorParams;
+            }
+            return id;
         }
 
         public boolean isUninit() {
-            return bucketId.startsWith(UNINIT_BUCKET);
+            return uninit;
         }
 
         public void enqueue(@Nonnull Work request) {
@@ -467,17 +556,24 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
 
         protected void backoff() {
             // Schedule backoff if requests are not done
-            MiscUtil.locked(lock, () -> {
+            boolean runNow = false;
+            MiscUtil.tryLock(lock);
+            try {
                 rateLimitQueue.remove(this);
                 if (!requests.isEmpty()) {
-                    runBucket(this);
+                    runNow = runBucketLocked(this);
                 } else if (isStopped) {
-                    buckets.remove(bucketId);
+                    removeBucketLocked(this);
                 }
-                if (isStopped && buckets.isEmpty()) {
+                if (isStopped && totalBuckets == 0) {
                     shutdown();
                 }
-            });
+            } finally {
+                lock.unlock();
+            }
+            if (runNow) {
+                scheduleElastic(this);
+            }
         }
 
         @Nonnull
@@ -487,15 +583,25 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
 
         @SuppressWarnings("ReferenceEquality")
         protected boolean moveRequest(@Nonnull Work request) {
-            return MiscUtil.locked(lock, () -> {
+            Bucket bucket;
+            boolean moved;
+            boolean runNow = false;
+            MiscUtil.tryLock(lock);
+            try {
                 // Attempt moving request to correct bucket if it has been created
-                Bucket bucket = getBucket(request.getRoute());
-                if (bucket != this) {
+                bucket = getBucketLocked(request.getRoute());
+                moved = bucket != this;
+                if (moved) {
                     bucket.enqueue(request);
-                    runBucket(bucket);
+                    runNow = runBucketLocked(bucket);
                 }
-                return bucket != this;
-            });
+            } finally {
+                lock.unlock();
+            }
+            if (runNow) {
+                scheduleElastic(bucket);
+            }
+            return moved;
         }
 
         protected boolean execute(@Nonnull Work request) {
@@ -524,22 +630,28 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
 
         @Override
         public void run() {
-            log.trace("Bucket {} is running {} requests", bucketId, requests.size());
+            if (log.isTraceEnabled()) {
+                log.trace("Bucket {} is running {} requests", getBucketId(), requests.size());
+            }
             while (!requests.isEmpty()) {
                 long rateLimit = getRateLimit();
                 if (rateLimit > 0L) {
                     // We need to backoff since we ran out of remaining uses
                     // or hit the global rate limit
-                    Work request = requests.peekFirst(); // this *should* not be null
-                    String baseRoute =
-                            request != null ? request.getRoute().getBaseRoute().toString() : "N/A";
-                    if (!isGlobalRateLimit() && rateLimit >= 1000 * 60 * 30) { // 30 minutes
-                        log.warn(
-                                "Encountered long {} minutes Rate-Limit on route {}",
-                                TimeUnit.MILLISECONDS.toMinutes(rateLimit),
-                                baseRoute);
+                    boolean highRateLimit = !isGlobalRateLimit() && rateLimit >= 1000 * 60 * 30;
+                    if (highRateLimit || log.isDebugEnabled()) {
+                        Work request = requests.peekFirst(); // this *should* not be null
+                        String baseRoute = request != null
+                                ? request.getRoute().getBaseRoute().toString()
+                                : "N/A";
+                        if (highRateLimit) { // 30 minutes
+                            log.warn(
+                                    "Encountered long {} minutes Rate-Limit on route {}",
+                                    TimeUnit.MILLISECONDS.toMinutes(rateLimit),
+                                    baseRoute);
+                        }
+                        log.debug("Backing off {} ms for bucket {} on route {}", rateLimit, getBucketId(), baseRoute);
                     }
-                    log.debug("Backing off {} ms for bucket {} on route {}", rateLimit, bucketId, baseRoute);
                     break;
                 }
 
@@ -562,12 +674,12 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
 
         @Override
         public String toString() {
-            return bucketId;
+            return getBucketId();
         }
 
         @Override
         public int hashCode() {
-            return bucketId.hashCode();
+            return hashCode;
         }
 
         @Override
@@ -575,16 +687,16 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
             if (obj == this) {
                 return true;
             }
-            if (!(obj instanceof Bucket)) {
+            if (!(obj instanceof Bucket other)) {
                 return false;
             }
-            return this.bucketId.equals(((Bucket) obj).bucketId);
+            return this.hash.equals(other.hash) && this.majorParams.equals(other.majorParams);
         }
     }
 
     private class ClassicBucket extends Bucket {
-        public ClassicBucket(String bucketId) {
-            super(bucketId);
+        public ClassicBucket(String hash, String majorParams, boolean uninit) {
+            super(hash, majorParams, uninit);
         }
 
         @Override
@@ -596,8 +708,8 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
     }
 
     private class InteractionBucket extends Bucket {
-        public InteractionBucket(@Nonnull String bucketId) {
-            super(bucketId);
+        public InteractionBucket(@Nonnull String hash, @Nonnull String majorParams, boolean uninit) {
+            super(hash, majorParams, uninit);
         }
 
         @Override

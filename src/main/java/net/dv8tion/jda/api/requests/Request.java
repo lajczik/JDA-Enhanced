@@ -62,8 +62,9 @@ public class Request<T> {
 
     private final String localReason;
 
-    private boolean done = false;
-    private boolean isCancelled = false;
+    private final Object stateLock = new Object();
+    private volatile boolean done = false;
+    private volatile boolean isCancelled = false;
 
     public Request(
             RestActionImpl<T> restAction,
@@ -108,11 +109,16 @@ public class Request<T> {
     }
 
     public void onSuccess(@Nullable T successObj) {
-        if (done) {
+        synchronized (stateLock) {
+            if (done) {
+                return;
+            }
+            done = true;
+        }
+        cleanup();
+        if (RestActionImpl.isNoOpSuccess(onSuccess)) {
             return;
         }
-        done = true;
-        cleanup();
         RestActionImpl.LOG.trace(
                 "Scheduling success callback for request with route {}/{}",
                 route.getMethod(),
@@ -158,10 +164,12 @@ public class Request<T> {
     }
 
     public void onFailure(@Nonnull Throwable failException) {
-        if (done) {
-            return;
+        synchronized (stateLock) {
+            if (done) {
+                return;
+            }
+            done = true;
         }
-        done = true;
         cleanup();
         RestActionImpl.LOG.trace(
                 "Scheduling failure callback for request with route {}/{}",
@@ -274,11 +282,33 @@ public class Request<T> {
         return shouldQueue;
     }
 
+    @Nullable
+    public RequestBody retainBodyIfActive() {
+        synchronized (stateLock) {
+            if (done || isCancelled || body == null) {
+                return null;
+            }
+            if (body instanceof ReferenceCounted refCounted) {
+                if (refCounted.refCnt() <= 0) {
+                    return null;
+                }
+                refCounted.retain();
+            }
+            return body;
+        }
+    }
+
     public void cancel() {
-        if (!this.isCancelled) {
+        boolean shouldCancel = false;
+        synchronized (stateLock) {
+            if (!this.isCancelled) {
+                this.isCancelled = true;
+                shouldCancel = true;
+            }
+        }
+        if (shouldCancel) {
             onCancelled();
         }
-        this.isCancelled = true;
     }
 
     public boolean isCancelled() {

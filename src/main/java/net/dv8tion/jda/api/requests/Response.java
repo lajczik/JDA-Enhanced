@@ -151,7 +151,7 @@ public class Response implements Closeable {
         if (byteBuf != null && byteBuf.isReadable()) {
             attemptedParsing = true;
             try {
-                DataArray array = DataArray.fromJson(byteBuf.slice());
+                DataArray array = DataArray.fromJson(byteBuf.slice(), false);
                 this.object = array;
                 RestActionImpl.LOG.trace(
                         "Parsed response body for response on url {}\n{}", url != null ? url : "unknown", this.object);
@@ -200,7 +200,7 @@ public class Response implements Closeable {
         if (byteBuf != null && byteBuf.isReadable()) {
             attemptedParsing = true;
             try {
-                DataObject obj = DataObject.fromJson(byteBuf.slice());
+                DataObject obj = DataObject.fromJson(byteBuf.slice(), false);
                 this.object = obj;
                 RestActionImpl.LOG.trace(
                         "Parsed response body for response on url {}\n{}", url != null ? url : "unknown", this.object);

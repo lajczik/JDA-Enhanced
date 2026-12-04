@@ -85,12 +85,13 @@ public class PinnedMessagePaginationActionImpl
                 messages.add(pinnedMessage);
                 this.last = pinnedMessage;
                 this.lastKey = getKey(last);
-                if (useCache) {
-                    this.cached.add(pinnedMessage);
-                }
             } catch (Exception e) {
                 EntityBuilder.LOG.error("Failed to parse pinned message", e);
             }
+        }
+
+        if (useCache && !messages.isEmpty()) {
+            this.cached.addAll(messages);
         }
 
         request.onSuccess(messages);

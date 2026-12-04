@@ -17,7 +17,7 @@
 package net.dv8tion.jda.internal.requests;
 
 public class CallbackContext implements AutoCloseable {
-    private static final ThreadLocal<Boolean> callback = ThreadLocal.withInitial(() -> false);
+    private static final ThreadLocal<Boolean> callback = new ThreadLocal<>();
     private static final CallbackContext instance = new CallbackContext();
 
     public static CallbackContext getInstance() {
@@ -26,15 +26,15 @@ public class CallbackContext implements AutoCloseable {
     }
 
     public static boolean isCallbackContext() {
-        return callback.get();
+        return Boolean.TRUE.equals(callback.get());
     }
 
     private static void startCallback() {
-        callback.set(true);
+        callback.set(Boolean.TRUE);
     }
 
     @Override
     public void close() {
-        callback.set(false);
+        callback.remove();
     }
 }

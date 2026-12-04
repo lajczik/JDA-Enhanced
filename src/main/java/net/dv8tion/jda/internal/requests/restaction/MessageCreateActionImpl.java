@@ -201,9 +201,8 @@ public class MessageCreateActionImpl extends RestActionImpl<Message>
                         guildSticker.getGuildIdLong() == guildChannel.getGuild().getIdLong(),
                         "Sticker must be from the same guild. Cross-guild sticker posting is not supported!");
             }
+            this.stickers.add(sticker.getId());
         }
-
-        this.stickers.addAll(stickers.stream().map(StickerSnowflake::getId).toList());
         return this;
     }
 

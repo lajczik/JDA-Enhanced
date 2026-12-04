@@ -44,7 +44,8 @@ public class RestActionImpl<T> implements RestAction<T> {
     public static final Logger LOG = JDALogger.getLog(RestAction.class);
     protected static boolean passContext = true;
     protected static long defaultTimeout = 0;
-    private static Consumer<Object> DEFAULT_SUCCESS = o -> {};
+    private static final Consumer<Object> NOOP_SUCCESS = o -> {};
+    private static Consumer<Object> DEFAULT_SUCCESS = NOOP_SUCCESS;
     private static Consumer<? super Throwable> DEFAULT_FAILURE = t -> {
         if (t instanceof CancellationException || t instanceof TimeoutException) {
             LOG.debug(t.getMessage());
@@ -132,8 +133,12 @@ public class RestActionImpl<T> implements RestAction<T> {
         return DEFAULT_SUCCESS;
     }
 
+    public static boolean isNoOpSuccess(@Nullable Consumer<?> callback) {
+        return NOOP_SUCCESS.equals(callback);
+    }
+
     public static void setDefaultSuccess(Consumer<Object> callback) {
-        DEFAULT_SUCCESS = callback == null ? t -> {} : callback;
+        DEFAULT_SUCCESS = callback == null ? NOOP_SUCCESS : callback;
     }
 
     public void setErrorMapper(ErrorMapper errorMapper) {

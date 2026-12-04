@@ -118,10 +118,6 @@ public class ThreadChannelPaginationActionImpl
                     ThreadChannel thread =
                             builder.createThreadChannel(threadObj, getGuild().getIdLong());
                     list.add(thread);
-
-                    if (this.useCache) {
-                        this.cached.add(thread);
-                    }
                     this.last = thread;
                     this.lastKey = last.getIdLong();
                 } catch (Exception e) {
@@ -134,6 +130,10 @@ public class ThreadChannelPaginationActionImpl
             } catch (ParsingException | NullPointerException e) {
                 LOG.warn("Encountered exception in ThreadChannelPagination", e);
             }
+        }
+
+        if (this.useCache && !list.isEmpty()) {
+            this.cached.addAll(list);
         }
 
         request.onSuccess(list);

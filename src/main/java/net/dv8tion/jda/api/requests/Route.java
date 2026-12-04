@@ -21,8 +21,8 @@ import net.dv8tion.jda.internal.utils.EncodingUtil;
 import net.dv8tion.jda.internal.utils.EntityString;
 import net.dv8tion.jda.internal.utils.Helpers;
 
-import java.util.*;
-import java.util.stream.Collectors;
+import java.util.Arrays;
+import java.util.List;
 
 import javax.annotation.CheckReturnValue;
 import javax.annotation.Nonnull;
@@ -44,19 +44,39 @@ public class Route {
     public static final List<String> MAJOR_PARAMETER_NAMES =
             List.of("guild_id", "channel_id", "webhook_id", "interaction_token");
 
+    private static final String[] EMPTY_PARAMS = new String[0];
+
     private final Method method;
     private final int paramCount;
     private final String[] template;
+    private final String[] staticSegments;
+    private final String[] majorParamNames;
+    private final int majorParamCount;
     private final boolean isInteraction;
+    private final String routeString;
+    private final String toStringValue;
+    private final String uninitHash;
+    private final int hashCode;
+    private final CompiledRoute zeroParamRoute;
 
     private Route(Method method, String route, boolean isInteraction) {
         this.method = method;
         this.template = Helpers.split(route, "/");
         this.isInteraction = isInteraction;
+        this.routeString = String.join("/", this.template);
+        this.toStringValue = method + "/" + this.routeString;
+        this.uninitHash = "uninit+" + this.toStringValue;
+        this.hashCode = 31 * method.hashCode() + Arrays.hashCode(this.template);
 
-        // Validate route syntax
+        int len = this.template.length;
+        this.staticSegments = new String[len];
+        this.majorParamNames = new String[len];
+
+        // Validate route syntax and pre-cache static segments and major parameter names
         int paramCount = 0;
-        for (String element : this.template) {
+        int majorCount = 0;
+        for (int i = 0; i < len; i++) {
+            String element = this.template[i];
             int opening = Helpers.countMatches(element, '{');
             int closing = Helpers.countMatches(element, '}');
             if (element.startsWith("{") && element.endsWith("}")) {
@@ -66,13 +86,22 @@ public class Route {
                 // Invalid: {{guild_id}}
                 Checks.check(closing == 1 && opening == 1, "Route element has invalid syntax: '%s'", element);
                 paramCount += 1;
+                String name = element.substring(1, element.length() - 1);
+                if (MAJOR_PARAMETER_NAMES.contains(name)) {
+                    this.majorParamNames[i] = name;
+                    majorCount++;
+                }
             } else if (opening > 0 || closing > 0) {
                 // Handle potential stray brackets
                 // Invalid: guilds{/guild_id} -> ["guilds{", "guild_id}"]
                 throw new IllegalArgumentException("Route element has invalid syntax: '" + element + "'");
+            } else {
+                this.staticSegments[i] = element;
             }
         }
         this.paramCount = paramCount;
+        this.majorParamCount = majorCount;
+        this.zeroParamRoute = paramCount == 0 ? new CompiledRoute(this, EMPTY_PARAMS, "n/a") : null;
     }
 
     private Route(Method method, String route) {
@@ -269,17 +298,6 @@ public class Route {
         return custom(GET, route);
     }
 
-    private static String compileRoute(List<PathSegment> path, List<QueryParameter> query) {
-        String compiledRoute = path.stream().map(PathSegment::toString).collect(Collectors.joining("/"));
-
-        if (query == null) {
-            return compiledRoute;
-        }
-
-        String queryString = query.stream().map(QueryParameter::toString).collect(Collectors.joining("&", "?", ""));
-        return compiledRoute + queryString;
-    }
-
     /**
      * Whether this route is a route related to interactions.
      * <br>Interactions have some special handling, since they are exempt from global rate-limits and are limited to 15 minute uptime.
@@ -308,7 +326,11 @@ public class Route {
      */
     @Nonnull
     public String getRoute() {
-        return String.join("/", template);
+        return routeString;
+    }
+
+    String getUninitHash() {
+        return uninitHash;
     }
 
     /**
@@ -333,6 +355,9 @@ public class Route {
      */
     @Nonnull
     public CompiledRoute compile(@Nonnull String... params) {
+        if (paramCount == 0 && params != null && params.length == 0) {
+            return zeroParamRoute;
+        }
         Checks.noneNull(params, "Arguments");
         Checks.check(
                 params.length == paramCount,
@@ -341,49 +366,57 @@ public class Route {
                 paramCount,
                 params.length);
 
-        StringJoiner major = new StringJoiner(":").setEmptyValue("n/a");
-        List<PathSegment> path = new ArrayList<>();
-
-        int paramIndex = 0;
-        for (String element : template) {
-            if (element.charAt(0) == '{') {
-                String name = element.substring(1, element.length() - 1);
-                String value = params[paramIndex++];
-                if (MAJOR_PARAMETER_NAMES.contains(name)) {
-                    if (value.length() > 30) {
-                        // probably a long interaction_token, hash it to keep logs clean (not useful anyway)
-                        major.add(name + "=" + Integer.toUnsignedString(value.hashCode()));
-                    } else {
-                        major.add(name + "=" + value);
-                    }
+        String major = "n/a";
+        if (majorParamCount > 0) {
+            int len = template.length;
+            StringBuilder majorBuilder = majorParamCount > 1 ? new StringBuilder(32) : null;
+            int paramIndex = 0;
+            for (int i = 0; i < len; i++) {
+                if (staticSegments[i] != null) {
+                    continue;
                 }
-                path.add(new PathSegment(value, false));
-            } else {
-                path.add(new PathSegment(element, true));
+                String value = params[paramIndex++];
+                String majorName = majorParamNames[i];
+                if (majorName != null) {
+                    String formattedVal = value.length() > 30 ? Integer.toUnsignedString(value.hashCode()) : value;
+                    if (majorParamCount == 1) {
+                        major = majorName + '=' + formattedVal;
+                        break;
+                    }
+                    if (majorBuilder.length() > 0) {
+                        majorBuilder.append(':');
+                    }
+                    majorBuilder.append(majorName).append('=').append(formattedVal);
+                }
+            }
+            if (majorBuilder != null) {
+                major = majorBuilder.toString();
             }
         }
 
-        return new CompiledRoute(this, path, major.toString());
+        return new CompiledRoute(this, params.clone(), major);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(method, Arrays.hashCode(template));
+        return hashCode;
     }
 
     @Override
     public boolean equals(Object o) {
-        if (!(o instanceof Route)) {
+        if (this == o) {
+            return true;
+        }
+        if (!(o instanceof Route oRoute)) {
             return false;
         }
 
-        Route oRoute = (Route) o;
-        return method.equals(oRoute.method) && Arrays.equals(template, oRoute.template);
+        return hashCode == oRoute.hashCode && method.equals(oRoute.method) && Arrays.equals(template, oRoute.template);
     }
 
     @Override
     public String toString() {
-        return method + "/" + getRoute();
+        return toStringValue;
     }
 
     public static class Misc {
@@ -707,71 +740,6 @@ public class Route {
         public static final Route GET_GUILD_TEMPLATES = new Route(GET, "guilds/{guild_id}/templates");
     }
 
-    private static final class QueryParameter {
-
-        private final String name;
-        private final String value;
-
-        private QueryParameter(String name, String value) {
-            this.name = name;
-            this.value = value;
-        }
-
-        @Override
-        public String toString() {
-            return name + "=" + EncodingUtil.encodeQueryParam(value);
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (!(o instanceof QueryParameter)) {
-                return false;
-            }
-            QueryParameter other = (QueryParameter) o;
-            return Objects.equals(name, other.name) && Objects.equals(value, other.value);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(name, value);
-        }
-    }
-
-    private static final class PathSegment {
-        private final String value;
-        private final boolean encoded;
-
-        private PathSegment(String value, boolean encoded) {
-            this.value = value;
-            this.encoded = encoded;
-        }
-
-        @Override
-        public String toString() {
-            return encoded ? value : EncodingUtil.encodePathSegment(value);
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (o == this) {
-                return true;
-            }
-            if (!(o instanceof PathSegment)) {
-                return false;
-            }
-            PathSegment other = (PathSegment) o;
-            return encoded == other.encoded && Objects.equals(value, other.value);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(value, encoded);
-        }
-    }
-
     /**
      * A route compiled with arguments.
      *
@@ -780,24 +748,39 @@ public class Route {
     public class CompiledRoute {
         private final Route baseRoute;
         private final String major;
-        private final List<PathSegment> path;
-        private final List<QueryParameter> query;
+        private final String[] params;
+        private final boolean hasQuery;
         private final String compiledRoute;
 
-        private CompiledRoute(Route baseRoute, List<PathSegment> path, String major) {
+        private CompiledRoute(Route baseRoute, String[] params, String major) {
             this.baseRoute = baseRoute;
-            this.path = path;
+            this.params = params;
             this.major = major;
-            this.query = null;
-            this.compiledRoute = compileRoute(this.path, this.query);
+            this.hasQuery = false;
+            this.compiledRoute = compilePath(baseRoute, params);
         }
 
-        private CompiledRoute(CompiledRoute original, List<QueryParameter> query) {
+        private CompiledRoute(CompiledRoute original, String compiledRoute) {
             this.baseRoute = original.baseRoute;
-            this.path = original.path;
+            this.params = original.params;
             this.major = original.major;
-            this.query = query;
-            this.compiledRoute = compileRoute(this.path, this.query);
+            this.hasQuery = true;
+            this.compiledRoute = compiledRoute;
+        }
+
+        private static String compilePath(Route baseRoute, String[] params) {
+            String[] staticSegments = baseRoute.staticSegments;
+            int len = staticSegments.length;
+            StringBuilder sb = new StringBuilder(len * 16);
+            int p = 0;
+            for (int i = 0; i < len; i++) {
+                if (i > 0) {
+                    sb.append('/');
+                }
+                String staticSeg = staticSegments[i];
+                sb.append(staticSeg != null ? staticSeg : EncodingUtil.encodePathSegment(params[p++]));
+            }
+            return sb.toString();
         }
 
         /**
@@ -840,22 +823,20 @@ public class Route {
             Checks.check(params.length >= 2, "Params length must be at least 2");
             Checks.check((params.length & 1) == 0, "Params length must be a multiple of 2");
 
-            List<QueryParameter> newQuery;
-            if (query == null) {
-                newQuery = new ArrayList<>(params.length / 2);
-            } else {
-                newQuery = new ArrayList<>(query.size() + params.length / 2);
-                newQuery.addAll(query);
-            }
+            StringBuilder sb = new StringBuilder(compiledRoute.length() + params.length * 16);
+            sb.append(compiledRoute);
 
             // Assuming names don't need encoding
             for (int i = 0; i < params.length; i += 2) {
                 Checks.notEmpty(params[i], "Query key [" + i / 2 + "]");
                 Checks.notNull(params[i + 1], "Query value [" + i / 2 + "]");
-                newQuery.add(new QueryParameter(params[i], params[i + 1]));
+                sb.append(!hasQuery && i == 0 ? '?' : '&')
+                        .append(params[i])
+                        .append('=')
+                        .append(EncodingUtil.encodeQueryParam(params[i + 1]));
             }
 
-            return new CompiledRoute(this, newQuery);
+            return new CompiledRoute(this, sb.toString());
         }
 
         /**
@@ -924,18 +905,19 @@ public class Route {
 
         @Override
         public int hashCode() {
-            return Objects.hash(baseRoute, path);
+            return 31 * baseRoute.hashCode() + Arrays.hashCode(params);
         }
 
         @Override
         public boolean equals(Object o) {
-            if (!(o instanceof CompiledRoute)) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof CompiledRoute oCompiled)) {
                 return false;
             }
 
-            CompiledRoute oCompiled = (CompiledRoute) o;
-
-            return baseRoute.equals(oCompiled.getBaseRoute()) && path.equals(oCompiled.path);
+            return baseRoute.equals(oCompiled.baseRoute) && Arrays.equals(params, oCompiled.params);
         }
 
         @Override

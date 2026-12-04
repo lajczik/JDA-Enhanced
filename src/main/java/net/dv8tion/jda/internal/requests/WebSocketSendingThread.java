@@ -32,11 +32,15 @@ import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 // Helper class delegated to WebSocketClient
 class WebSocketSendingThread implements Runnable {
     private static final Logger LOG = WebSocketClient.LOG;
+    private static final int STATE_IDLE = 0;
+    private static final int STATE_SCHEDULED = 1;
+    private static final int STATE_RUNNING = 2;
 
     private final WebSocketClient client;
     private final JDAImpl api;
@@ -45,11 +49,14 @@ class WebSocketSendingThread implements Runnable {
     private final Queue<DataObject> ratelimitQueue;
     private final Long2ObjectMap<ConnectionRequest> queuedAudioConnections;
     private final ScheduledExecutorService executor;
-    private Future<?> handle;
+    private final AtomicInteger state = new AtomicInteger(STATE_IDLE);
+    private volatile Future<?> handle;
+    private volatile boolean signalPending = false;
+    private volatile boolean idleDelayScheduled = false;
 
     private boolean needRateLimit = false;
     private boolean attemptedToSend = false;
-    private boolean shutdown = false;
+    private volatile boolean shutdown = false;
 
     WebSocketSendingThread(WebSocketClient client) {
         this.client = client;
@@ -63,39 +70,106 @@ class WebSocketSendingThread implements Runnable {
 
     public void shutdown() {
         shutdown = true;
-        if (handle != null) {
-            handle.cancel(false);
+        state.set(STATE_IDLE);
+        Future<?> current = handle;
+        if (current != null) {
+            current.cancel(false);
         }
     }
 
     public void start() {
         shutdown = false;
+        signalPending = true;
+        idleDelayScheduled = false;
+        state.set(STATE_SCHEDULED);
         handle = executor.submit(this);
+    }
+
+    public void signal() {
+        if (shutdown) {
+            return;
+        }
+        signalPending = true;
+        if (state.get() == STATE_IDLE && state.compareAndSet(STATE_IDLE, STATE_SCHEDULED)) {
+            submitImmediate();
+        } else if (idleDelayScheduled && state.get() == STATE_SCHEDULED) {
+            Future<?> current = handle;
+            if (current != null && current.cancel(false)) {
+                idleDelayScheduled = false;
+                submitImmediate();
+            }
+        }
+    }
+
+    private void submitImmediate() {
+        if (shutdown) {
+            state.set(STATE_IDLE);
+            return;
+        }
+        try {
+            handle = executor.submit(this);
+        } catch (RejectedExecutionException ex) {
+            state.set(STATE_IDLE);
+            handleRejectedExecution(ex);
+        }
     }
 
     private void scheduleIdle() {
         if (shutdown) {
+            idleDelayScheduled = false;
+            state.set(STATE_IDLE);
             return;
         }
-        handle = executor.schedule(this, 500, TimeUnit.MILLISECONDS);
+        idleDelayScheduled = true;
+        state.set(STATE_SCHEDULED);
+        Future<?> next;
+        try {
+            next = executor.schedule(this, 500, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException ex) {
+            idleDelayScheduled = false;
+            state.set(STATE_IDLE);
+            return;
+        }
+        handle = next;
+        if (signalPending && next.cancel(false)) {
+            idleDelayScheduled = false;
+            submitImmediate();
+        }
     }
 
     private void scheduleSentMessage() {
         if (shutdown) {
+            idleDelayScheduled = false;
+            state.set(STATE_IDLE);
             return;
         }
+        idleDelayScheduled = false;
+        state.set(STATE_SCHEDULED);
         handle = executor.schedule(this, 10, TimeUnit.MILLISECONDS);
     }
 
     private void scheduleRateLimit() {
         if (shutdown) {
+            idleDelayScheduled = false;
+            state.set(STATE_IDLE);
             return;
         }
+        idleDelayScheduled = false;
+        state.set(STATE_SCHEDULED);
         handle = executor.schedule(this, 1, TimeUnit.MINUTES);
     }
 
     @Override
     public void run() {
+        if (shutdown) {
+            idleDelayScheduled = false;
+            state.set(STATE_IDLE);
+            return;
+        }
+        idleDelayScheduled = false;
+        state.set(STATE_RUNNING);
+        signalPending = false;
+
         // Make sure that we don't send any packets before sending auth info.
         if (!client.sentAuthInfo) {
             scheduleIdle();
@@ -113,7 +187,7 @@ class WebSocketSendingThread implements Runnable {
             needRateLimit = false;
             // We do this outside of the lock because otherwise we could potentially
             // deadlock here
-            audioRequest = client.getNextAudioConnectRequest();
+            audioRequest = client.hasQueuedAudioConnections() ? client.getNextAudioConnectRequest() : null;
 
             hasLock = queueLock.tryLock() || queueLock.tryLock(10, TimeUnit.SECONDS);
             if (!hasLock) {
@@ -131,6 +205,7 @@ class WebSocketSendingThread implements Runnable {
             }
         } catch (InterruptedException ignored) {
             LOG.debug("Main WS send thread interrupted. Most likely JDA is disconnecting the websocket.");
+            state.set(STATE_IDLE);
             return;
         } catch (Throwable ex) {
             // Log error
@@ -147,6 +222,7 @@ class WebSocketSendingThread implements Runnable {
 
             // Rethrow if error to kill thread
             if (ex instanceof Error) {
+                state.set(STATE_IDLE);
                 throw (Error) ex;
             }
         } finally {
@@ -160,29 +236,48 @@ class WebSocketSendingThread implements Runnable {
 
     private void scheduleNext() {
         try {
+            if (shutdown) {
+                state.set(STATE_IDLE);
+                return;
+            }
             if (needRateLimit) {
                 scheduleRateLimit();
-            } else if (!attemptedToSend) {
+            } else if (attemptedToSend) {
+                scheduleSentMessage();
+            } else if (client.hasQueuedAudioConnections()) {
                 scheduleIdle();
             } else {
-                scheduleSentMessage();
+                state.set(STATE_IDLE);
+                if ((signalPending
+                                || !chunkQueue.isEmpty()
+                                || !ratelimitQueue.isEmpty()
+                                || client.hasQueuedAudioConnections())
+                        && state.compareAndSet(STATE_IDLE, STATE_SCHEDULED)) {
+                    handle = executor.submit(this);
+                }
             }
         } catch (RejectedExecutionException ex) {
-            if (api.getStatus() == JDA.Status.SHUTTING_DOWN || api.getStatus() == JDA.Status.SHUTDOWN) {
-                LOG.debug("Rejected task after shutdown", ex);
-            } else {
-                LOG.error("Was unable to schedule next packet due to rejected execution by threadpool", ex);
-            }
+            state.set(STATE_IDLE);
+            handleRejectedExecution(ex);
+        }
+    }
+
+    private void handleRejectedExecution(RejectedExecutionException ex) {
+        if (api.getStatus() == JDA.Status.SHUTTING_DOWN || api.getStatus() == JDA.Status.SHUTDOWN) {
+            LOG.debug("Rejected task after shutdown", ex);
+        } else {
+            LOG.error("Was unable to schedule next packet due to rejected execution by threadpool", ex);
         }
     }
 
     private void handleChunkSync(DataObject chunkOrSyncRequest) {
         LOG.debug("Sending chunk/sync request {}", chunkOrSyncRequest);
-        boolean success = send(
-                DataObject.empty().put("op", WebSocketCode.MEMBER_CHUNK_REQUEST).put("d", chunkOrSyncRequest));
+        boolean success = send(DataObject.empty(4)
+                .put("op", WebSocketCode.MEMBER_CHUNK_REQUEST)
+                .put("d", chunkOrSyncRequest));
 
         if (success) {
-            chunkQueue.remove();
+            chunkQueue.remove(chunkOrSyncRequest);
         }
     }
 
@@ -229,7 +324,7 @@ class WebSocketSendingThread implements Runnable {
         if (message != null) {
             LOG.debug("Sending normal message {}", message);
             if (send(message)) {
-                ratelimitQueue.remove();
+                ratelimitQueue.remove(message);
             }
         }
     }
@@ -242,11 +337,11 @@ class WebSocketSendingThread implements Runnable {
     }
 
     protected DataObject newVoiceClose(long guildId) {
-        return DataObject.empty()
+        return DataObject.empty(4)
                 .put("op", WebSocketCode.VOICE_STATE)
                 .put(
                         "d",
-                        DataObject.empty()
+                        DataObject.empty(4)
                                 .put("guild_id", Long.toUnsignedString(guildId))
                                 .putNull("channel_id")
                                 .put("self_mute", false)
@@ -254,11 +349,11 @@ class WebSocketSendingThread implements Runnable {
     }
 
     protected DataObject newVoiceOpen(AudioManager manager, long channel, long guild) {
-        return DataObject.empty()
+        return DataObject.empty(8)
                 .put("op", WebSocketCode.VOICE_STATE)
                 .put(
                         "d",
-                        DataObject.empty()
+                        DataObject.empty(8)
                                 .put("guild_id", guild)
                                 .put("channel_id", channel)
                                 .put("self_mute", manager.isSelfMuted())

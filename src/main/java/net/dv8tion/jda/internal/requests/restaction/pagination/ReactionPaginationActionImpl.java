@@ -110,19 +110,19 @@ public class ReactionPaginationActionImpl extends PaginationActionImpl<User, Rea
     protected void handleSuccess(Response response, Request<List<User>> request) {
         EntityBuilder builder = api.getEntityBuilder();
         DataArray array = response.getArray();
-        List<User> users = new ArrayList<>();
+        List<User> users = new ArrayList<>(array.length());
         for (int i = 0; i < array.length(); i++) {
             try {
                 User user = builder.createUser(array.getObject(i));
                 users.add(user);
-                if (useCache) {
-                    cached.add(user);
-                }
                 last = user;
                 lastKey = last.getIdLong();
             } catch (ParsingException | NullPointerException e) {
                 LOG.warn("Encountered exception in ReactionPagination", e);
             }
+        }
+        if (useCache && !users.isEmpty()) {
+            cached.addAll(users);
         }
 
         request.onSuccess(users);

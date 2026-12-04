@@ -248,18 +248,18 @@ public class PermissionOverrideActionImpl extends AuditableRestActionImpl<Permis
     }
 
     private long getOriginalDeny() {
-        PermissionOverride override = channel.getPermissionOverrideMap().get(id);
+        PermissionOverride override = channel.getPermissionOverrideMapReadOnly().get(id);
         return override == null ? 0 : override.getDeniedRaw();
     }
 
     private long getOriginalAllow() {
-        PermissionOverride override = channel.getPermissionOverrideMap().get(id);
+        PermissionOverride override = channel.getPermissionOverrideMapReadOnly().get(id);
         return override == null ? 0 : override.getAllowedRaw();
     }
 
     @Override
     protected RequestBody finalizeData() {
-        DataObject object = DataObject.empty();
+        DataObject object = DataObject.empty(4);
         object.put("type", isRole() ? 0 : 1);
         object.put("allow", getCurrentAllow());
         object.put("deny", getCurrentDeny());
