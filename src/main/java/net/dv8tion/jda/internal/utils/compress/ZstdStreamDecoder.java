@@ -18,6 +18,7 @@ package net.dv8tion.jda.internal.utils.compress;
 
 import com.github.luben.zstd.ZstdDecompressCtx;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.CompositeByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.http.websocketx.BinaryWebSocketFrame;
@@ -35,14 +36,21 @@ import java.nio.ByteBuffer;
 public class ZstdStreamDecoder extends ChannelInboundHandlerAdapter {
     private static final int DEFAULT_INITIAL_CAPACITY = 2048;
     private static final int CHUNK_SIZE = 8192;
+    private static final int SCRATCH_OUTPUT_CAPACITY = 64 * 1024;
+    private static final int MAX_INPUT_SCRATCH_CAPACITY = 64 * 1024;
     private static final int MAX_INITIAL_ALLOCATION = 2 * 1024 * 1024; // 2 MB initial allocation ceiling
     private static final int MAX_COMPRESSED_BUFFER_SIZE = 32 * 1024 * 1024; // 32 MB guard against oversized frames
     private static final int MAX_DECOMPRESSED_SIZE = 64 * 1024 * 1024; // 64 MB guard against compression bombs
 
-    private static final ByteBuffer EMPTY_DIRECT_BUFFER = ByteBuffer.allocateDirect(0);
+    private static final ByteBuffer EMPTY_DIRECT_BUFFER =
+            ByteBuffer.allocateDirect(0).asReadOnlyBuffer();
 
     private final int initialCapacity;
     private final ZstdDecompressCtx decompressCtx = new ZstdDecompressCtx();
+    private ByteBuffer outScratch;
+    private ByteBuffer inScratch;
+    private ByteBuf pendingOut;
+    private boolean pendingFinished;
 
     public ZstdStreamDecoder() {
         this(DEFAULT_INITIAL_CAPACITY);
@@ -50,6 +58,33 @@ public class ZstdStreamDecoder extends ChannelInboundHandlerAdapter {
 
     public ZstdStreamDecoder(int initialCapacity) {
         this.initialCapacity = initialCapacity;
+    }
+
+    private ByteBuffer acquireOutScratch() {
+        ByteBuffer scratch = this.outScratch;
+        if (scratch == null) {
+            scratch = ByteBuffer.allocateDirect(SCRATCH_OUTPUT_CAPACITY);
+            this.outScratch = scratch;
+        }
+        scratch.clear();
+        return scratch;
+    }
+
+    private ByteBuffer copyHeapToDirectScratch(ByteBuf content, int compressedLen) {
+        ByteBuffer scratch = this.inScratch;
+        if (scratch == null || scratch.capacity() < compressedLen) {
+            int newCap =
+                    Math.max(4096, Math.min(MAX_INPUT_SCRATCH_CAPACITY, Integer.highestOneBit(compressedLen) << 1));
+            scratch = ByteBuffer.allocateDirect(Math.max(newCap, compressedLen));
+            if (compressedLen <= MAX_INPUT_SCRATCH_CAPACITY) {
+                this.inScratch = scratch;
+            }
+        }
+        scratch.clear();
+        scratch.limit(compressedLen);
+        content.getBytes(content.readerIndex(), scratch);
+        scratch.flip();
+        return scratch;
     }
 
     @Override
@@ -61,87 +96,83 @@ public class ZstdStreamDecoder extends ChannelInboundHandlerAdapter {
                 return;
             }
 
-            int compressedLen = content.readableBytes();
-            if (compressedLen > MAX_COMPRESSED_BUFFER_SIZE) {
-                reset();
-                frame.release();
-                ctx.close();
-                throw new IllegalStateException(
-                        "Compressed frame exceeded maximum limit of " + MAX_COMPRESSED_BUFFER_SIZE + " bytes");
-            }
-
-            ByteBuffer[] srcBuffers;
             ByteBuf directIn = null;
-
-            if (content.isDirect()) {
-                if (content.nioBufferCount() == 1) {
-                    srcBuffers = new ByteBuffer[] {content.nioBuffer()};
-                } else {
-                    // CompositeByteBuf or multi-chunk direct buffer: zero-copy access to underlying slices
-                    srcBuffers = content.nioBuffers();
-                }
-            } else {
-                // If heap buffer, copy to direct memory once as required by JNI
-                directIn = ctx.alloc().directBuffer(compressedLen);
-                directIn.writeBytes(content);
-                srcBuffers = new ByteBuffer[] {directIn.nioBuffer()};
-            }
-
+            ByteBuf out = null;
             try {
-                // Estimate decompressed size (JSON typically expands ~3-6x with zstd).
-                // Avoid tiny clamp limits and prevent IllegalArgumentException if initialCapacity > 64KB.
-                int minAlloc = Math.max(CHUNK_SIZE, initialCapacity);
-                int estimated = Math.clamp(compressedLen * 3L, minAlloc, MAX_DECOMPRESSED_SIZE);
-                int allocSize = Math.min(estimated, MAX_INITIAL_ALLOCATION);
+                int compressedLen = content.readableBytes();
+                if (compressedLen > MAX_COMPRESSED_BUFFER_SIZE) {
+                    reset();
+                    ctx.close();
+                    throw new IllegalStateException(
+                            "Compressed frame exceeded maximum limit of " + MAX_COMPRESSED_BUFFER_SIZE + " bytes");
+                }
 
-                ByteBuf out = ctx.alloc().directBuffer(allocSize);
-                boolean transferred = false;
+                ByteBuffer singleSrc = null;
+                ByteBuffer[] multiSrc = null;
+                CompositeByteBuf compositeSrc = null;
+                if (content instanceof CompositeByteBuf comp) {
+                    compositeSrc = comp;
+                } else if (content.isDirect()) {
+                    if (content.nioBufferCount() == 1) {
+                        singleSrc = content.internalNioBuffer(content.readerIndex(), compressedLen);
+                    } else {
+                        // Multi-chunk direct buffer: zero-copy access to underlying slices
+                        multiSrc = content.nioBuffers();
+                    }
+                } else if (compressedLen <= MAX_INPUT_SCRATCH_CAPACITY) {
+                    singleSrc = copyHeapToDirectScratch(content, compressedLen);
+                } else {
+                    // Huge heap buffer: copy to direct memory once as required by JNI
+                    directIn = ctx.alloc().directBuffer(compressedLen);
+                    directIn.writeBytes(content);
+                    singleSrc = directIn.internalNioBuffer(directIn.readerIndex(), compressedLen);
+                }
 
+                ByteBuffer scratch = acquireOutScratch();
+                this.pendingOut = null;
+                this.pendingFinished = false;
                 try {
-                    boolean frameFinished = false;
-
-                    for (ByteBuffer srcNio : srcBuffers) {
-                        while (srcNio.hasRemaining()) {
-                            out.ensureWritable(CHUNK_SIZE);
-                            int writerIndex = out.writerIndex();
-                            ByteBuffer targetNio = out.internalNioBuffer(writerIndex, out.writableBytes());
-
-                            int targetRemainingBefore = targetNio.remaining();
-                            int srcRemainingBefore = srcNio.remaining();
-
-                            frameFinished = decompressCtx.decompressDirectByteBufferStream(targetNio, srcNio);
-
-                            int written = targetRemainingBefore - targetNio.remaining();
-                            int consumed = srcRemainingBefore - srcNio.remaining();
-
-                            if (written > 0) {
-                                out.writerIndex(writerIndex + written);
-                                if (out.readableBytes() > MAX_DECOMPRESSED_SIZE) {
-                                    throw new IllegalStateException("Decompressed payload exceeded maximum limit of "
-                                            + MAX_DECOMPRESSED_SIZE + " bytes");
+                    if (singleSrc != null) {
+                        decompressBuffer(ctx, compressedLen, scratch, singleSrc);
+                    } else if (compositeSrc != null) {
+                        for (int i = 0, n = compositeSrc.numComponents(); i < n; i++) {
+                            ByteBuf component = compositeSrc.internalComponent(i);
+                            int compLen = component.readableBytes();
+                            if (compLen == 0) {
+                                continue;
+                            }
+                            if (component.isDirect() && component.nioBufferCount() == 1) {
+                                decompressBuffer(
+                                        ctx,
+                                        compressedLen,
+                                        scratch,
+                                        component.internalNioBuffer(component.readerIndex(), compLen));
+                            } else if (!component.isDirect() && compLen <= MAX_INPUT_SCRATCH_CAPACITY) {
+                                decompressBuffer(
+                                        ctx, compressedLen, scratch, copyHeapToDirectScratch(component, compLen));
+                            } else {
+                                for (ByteBuffer srcNio : component.nioBuffers()) {
+                                    decompressBuffer(ctx, compressedLen, scratch, srcNio);
                                 }
                             }
-
-                            if (consumed == 0 && written == 0) {
-                                throw new IllegalStateException("Zstd decompression made no progress");
-                            }
+                        }
+                    } else if (multiSrc != null) {
+                        for (ByteBuffer srcNio : multiSrc) {
+                            decompressBuffer(ctx, compressedLen, scratch, srcNio);
                         }
                     }
 
-                    // If the frame wasn't marked finished by the native stream decoder, flush with empty input
-                    while (!frameFinished) {
-                        out.ensureWritable(CHUNK_SIZE);
-                        int writerIndex = out.writerIndex();
-                        ByteBuffer targetNio = out.internalNioBuffer(writerIndex, out.writableBytes());
-                        int targetRemainingBefore = targetNio.remaining();
-
-                        ByteBuffer empty = EMPTY_DIRECT_BUFFER.duplicate();
-                        frameFinished = decompressCtx.decompressDirectByteBufferStream(targetNio, empty);
-
-                        int written = targetRemainingBefore - targetNio.remaining();
+                    // If scratch filled completely on the final input chunk, drain any remaining buffered output
+                    while (!this.pendingFinished && !scratch.hasRemaining()) {
+                        this.pendingOut = flushScratch(ctx, compressedLen, this.pendingOut, scratch);
+                        int targetRemainingBefore = scratch.remaining();
+                        this.pendingFinished =
+                                decompressCtx.decompressDirectByteBufferStream(scratch, EMPTY_DIRECT_BUFFER);
+                        int written = targetRemainingBefore - scratch.remaining();
                         if (written > 0) {
-                            out.writerIndex(writerIndex + written);
-                            if (out.readableBytes() > MAX_DECOMPRESSED_SIZE) {
+                            int totalOut = (this.pendingOut != null ? this.pendingOut.readableBytes() : 0)
+                                    + scratch.position();
+                            if (totalOut > MAX_DECOMPRESSED_SIZE) {
                                 throw new IllegalStateException("Decompressed payload exceeded maximum limit of "
                                         + MAX_DECOMPRESSED_SIZE + " bytes");
                             }
@@ -150,28 +181,42 @@ public class ZstdStreamDecoder extends ChannelInboundHandlerAdapter {
                         }
                     }
 
-                    if (out.isReadable()) {
-                        transferred = true;
-                        ctx.fireChannelRead(out);
-                    } else {
-                        out.release();
-                        transferred = true;
+                    int remainingInScratch = scratch.position();
+                    if (this.pendingOut == null) {
+                        if (remainingInScratch > 0) {
+                            scratch.flip();
+                            this.pendingOut = ctx.alloc().heapBuffer(remainingInScratch);
+                            this.pendingOut.writeBytes(scratch);
+                        }
+                    } else if (remainingInScratch > 0) {
+                        this.pendingOut = flushScratch(ctx, compressedLen, this.pendingOut, scratch);
                     }
+
+                    out = this.pendingOut;
+                    this.pendingOut = null;
                 } catch (Throwable t) {
+                    if (this.pendingOut != null) {
+                        this.pendingOut.release();
+                        this.pendingOut = null;
+                    }
                     reset();
                     ctx.close();
                     ctx.fireExceptionCaught(t);
                     return;
-                } finally {
-                    if (!transferred) {
-                        out.release();
-                    }
                 }
             } finally {
                 if (directIn != null) {
                     directIn.release();
                 }
                 frame.release();
+            }
+
+            if (out != null) {
+                if (out.isReadable()) {
+                    ctx.fireChannelRead(out);
+                } else {
+                    out.release();
+                }
             }
         } else if (msg instanceof TextWebSocketFrame frame) {
             ByteBuf content = frame.content().retain();
@@ -181,6 +226,58 @@ public class ZstdStreamDecoder extends ChannelInboundHandlerAdapter {
             // Forward other frames (Ping, Pong, Close, Http Responses)
             ctx.fireChannelRead(msg);
         }
+    }
+
+    private ByteBuf flushScratch(ChannelHandlerContext ctx, int compressedLen, ByteBuf out, ByteBuffer scratch) {
+        scratch.flip();
+        int bytes = scratch.remaining();
+        if (bytes > 0) {
+            if (out == null) {
+                int minAlloc = Math.max(CHUNK_SIZE, initialCapacity);
+                int estimated = Math.clamp(compressedLen * 3L, Math.max(bytes, minAlloc), MAX_DECOMPRESSED_SIZE);
+                int allocSize = Math.min(estimated, MAX_INITIAL_ALLOCATION);
+                out = ctx.alloc().heapBuffer(allocSize);
+            }
+            if (out.readableBytes() + bytes > MAX_DECOMPRESSED_SIZE) {
+                throw new IllegalStateException(
+                        "Decompressed payload exceeded maximum limit of " + MAX_DECOMPRESSED_SIZE + " bytes");
+            }
+            out.writeBytes(scratch);
+        }
+        scratch.clear();
+        return out;
+    }
+
+    private void decompressBuffer(ChannelHandlerContext ctx, int compressedLen, ByteBuffer scratch, ByteBuffer srcNio) {
+        if (!srcNio.hasRemaining()) {
+            return;
+        }
+        boolean frameFinished = false;
+        while (srcNio.hasRemaining()) {
+            if (!scratch.hasRemaining()) {
+                this.pendingOut = flushScratch(ctx, compressedLen, this.pendingOut, scratch);
+            }
+            int targetRemainingBefore = scratch.remaining();
+            int srcRemainingBefore = srcNio.remaining();
+
+            frameFinished = decompressCtx.decompressDirectByteBufferStream(scratch, srcNio);
+
+            int written = targetRemainingBefore - scratch.remaining();
+            int consumed = srcRemainingBefore - srcNio.remaining();
+
+            if (written > 0) {
+                int totalOut = (this.pendingOut != null ? this.pendingOut.readableBytes() : 0) + scratch.position();
+                if (totalOut > MAX_DECOMPRESSED_SIZE) {
+                    throw new IllegalStateException(
+                            "Decompressed payload exceeded maximum limit of " + MAX_DECOMPRESSED_SIZE + " bytes");
+                }
+            }
+
+            if (consumed == 0 && written == 0) {
+                throw new IllegalStateException("Zstd decompression made no progress");
+            }
+        }
+        this.pendingFinished = frameFinished;
     }
 
     public void reset() {
@@ -199,6 +296,14 @@ public class ZstdStreamDecoder extends ChannelInboundHandlerAdapter {
     @Override
     public void handlerRemoved(ChannelHandlerContext ctx) throws Exception {
         reset();
+        this.outScratch = null;
+        this.inScratch = null;
+        if (this.pendingOut != null) {
+            if (this.pendingOut.refCnt() > 0) {
+                this.pendingOut.release();
+            }
+            this.pendingOut = null;
+        }
         try {
             decompressCtx.close();
         } catch (Exception ignored) {

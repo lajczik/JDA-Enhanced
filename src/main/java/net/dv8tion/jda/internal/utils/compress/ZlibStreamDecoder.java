@@ -33,6 +33,7 @@ import java.util.zip.Inflater;
 public class ZlibStreamDecoder extends ChannelInboundHandlerAdapter {
     private static final int DEFAULT_MAX_BUFFER_SIZE = 2048;
     private static final int CHUNK_SIZE = 8192;
+    private static final int MAX_INITIAL_ALLOCATION = 512 * 1024; // 512 KB initial allocation ceiling
     private static final int MAX_COMPRESSED_BUFFER_SIZE = 32 * 1024 * 1024; // 32 MB guard against unbounded growth
     // without Z_SYNC_FLUSH
     private static final int MAX_DECOMPRESSED_SIZE = 64 * 1024 * 1024; // 64 MB guard against compression bombs
@@ -68,7 +69,7 @@ public class ZlibStreamDecoder extends ChannelInboundHandlerAdapter {
             try {
                 if (!isFlush(flushBuffer, content)) {
                     if (flushBuffer == null) {
-                        flushBuffer = ctx.alloc().buffer(content.readableBytes());
+                        flushBuffer = ctx.alloc().heapBuffer(content.readableBytes());
                     }
                     if (flushBuffer.readableBytes() + content.readableBytes() > MAX_COMPRESSED_BUFFER_SIZE) {
                         reset();
@@ -95,43 +96,23 @@ public class ZlibStreamDecoder extends ChannelInboundHandlerAdapter {
                 }
 
                 try {
-                    int minAlloc = Math.max(CHUNK_SIZE, maxBufferSize);
-                    int allocSize = Math.clamp(input.readableBytes() * 3L, minAlloc, 65536);
-                    ByteBuf out = ctx.alloc().directBuffer(allocSize);
+                    int capFloor = Math.min(CHUNK_SIZE, Math.clamp(maxBufferSize, 128, 512));
+                    int allocSize = Math.clamp(input.readableBytes() * 4L, capFloor, MAX_INITIAL_ALLOCATION);
+                    ByteBuf out = ctx.alloc().heapBuffer(allocSize);
                     boolean transferred = false;
 
                     try {
-                        ByteBuf directIn = null;
-                        try {
-                            ByteBuffer srcNio;
-                            if (input.isDirect() && input.nioBufferCount() == 1) {
-                                srcNio = input.nioBuffer();
-                            } else {
-                                directIn = ctx.alloc().directBuffer(input.readableBytes());
-                                directIn.writeBytes(input);
-                                srcNio = directIn.nioBuffer();
-                            }
-
-                            inflater.setInput(srcNio);
-                            while (!inflater.needsInput() && !inflater.finished()) {
-                                out.ensureWritable(CHUNK_SIZE);
-                                int writerIndex = out.writerIndex();
-                                ByteBuffer targetNio = out.internalNioBuffer(writerIndex, out.writableBytes());
-                                int bytesInflated = inflater.inflate(targetNio);
-                                if (bytesInflated > 0) {
-                                    out.writerIndex(writerIndex + bytesInflated);
-                                    if (out.readableBytes() > MAX_DECOMPRESSED_SIZE) {
-                                        throw new IllegalStateException(
-                                                "Decompressed payload exceeded maximum limit of "
-                                                        + MAX_DECOMPRESSED_SIZE + " bytes");
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        } finally {
-                            if (directIn != null) {
-                                directIn.release();
+                        if (input.hasArray()) {
+                            inflateBytes(
+                                    out,
+                                    input.array(),
+                                    input.arrayOffset() + input.readerIndex(),
+                                    input.readableBytes());
+                        } else if (input.nioBufferCount() == 1) {
+                            inflateBuffer(out, input.internalNioBuffer(input.readerIndex(), input.readableBytes()));
+                        } else {
+                            for (ByteBuffer srcNio : input.nioBuffers()) {
+                                inflateBuffer(out, srcNio);
                             }
                         }
 
@@ -162,6 +143,42 @@ public class ZlibStreamDecoder extends ChannelInboundHandlerAdapter {
             ctx.fireChannelRead(content);
         } else {
             ctx.fireChannelRead(msg);
+        }
+    }
+
+    private void inflateBytes(ByteBuf out, byte[] src, int offset, int length) throws Exception {
+        inflater.setInput(src, offset, length);
+        drainInflater(out);
+    }
+
+    private void inflateBuffer(ByteBuf out, ByteBuffer srcNio) throws Exception {
+        inflater.setInput(srcNio);
+        drainInflater(out);
+    }
+
+    private void drainInflater(ByteBuf out) throws Exception {
+        while (!inflater.needsInput() && !inflater.finished()) {
+            if (out.writableBytes() < 256) {
+                int grow = Math.min(Math.max(CHUNK_SIZE, out.readableBytes()), 1024 * 1024);
+                out.ensureWritable(grow);
+            }
+            int writerIndex = out.writerIndex();
+            int bytesInflated;
+            if (out.hasArray()) {
+                bytesInflated = inflater.inflate(out.array(), out.arrayOffset() + writerIndex, out.writableBytes());
+            } else {
+                ByteBuffer targetNio = out.internalNioBuffer(writerIndex, out.writableBytes());
+                bytesInflated = inflater.inflate(targetNio);
+            }
+            if (bytesInflated > 0) {
+                out.writerIndex(writerIndex + bytesInflated);
+                if (out.readableBytes() > MAX_DECOMPRESSED_SIZE) {
+                    throw new IllegalStateException(
+                            "Decompressed payload exceeded maximum limit of " + MAX_DECOMPRESSED_SIZE + " bytes");
+                }
+            } else {
+                break;
+            }
         }
     }
 
