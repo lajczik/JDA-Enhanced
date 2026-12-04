@@ -18,9 +18,10 @@ package net.dv8tion.jda.internal.utils;
 
 import io.netty.buffer.ByteBuf;
 import net.dv8tion.jda.api.utils.JsonEngineType;
+import net.dv8tion.jda.internal.utils.json.BuiltinJsonEngine;
 import net.dv8tion.jda.internal.utils.json.Jackson3Engine;
 import net.dv8tion.jda.internal.utils.json.JsonEngine;
-import net.dv8tion.jda.internal.utils.json.NanojsonEngine;
+import net.dv8tion.jda.internal.utils.json.StringDeduplicator;
 import org.slf4j.Logger;
 import tools.jackson.databind.JavaType;
 import tools.jackson.databind.ObjectWriter;
@@ -37,30 +38,16 @@ import javax.annotation.Nonnull;
 
 public class SerializationUtil {
     private static final Logger log = JDALogger.getLog(SerializationUtil.class);
-    private static volatile JsonEngine ENGINE = resolveEngine(System.getProperty("net.dv8tion.jda.json.engine"));
+    private static volatile JsonEngine ENGINE = new BuiltinJsonEngine();
+    private static volatile boolean lazyParsing;
+    private static volatile Jackson3Engine fallbackJackson3;
 
-    public static JsonEngine resolveEngine(String forced) {
-        if (forced != null && !forced.isBlank()) {
-            JsonEngineType type = JsonEngineType.fromKey(forced.trim());
-            if (type != null) {
-                if (type.isSupported()) {
-                    log.info("Using {} for JSON serialization (configured via system property)", type.getKey());
-                    return type.createEngine();
-                } else {
-                    throw new IllegalStateException("JSON engine '" + type
-                            + "' explicitly requested but not available on classpath (missing dependency: "
-                            + type.getDependencyExample() + ")");
-                }
-            } else {
-                log.warn(
-                        "Unknown JSON engine requested via system property: {}. Falling back to default (nanojson).",
-                        forced);
-            }
-        }
+    public static boolean isLazyParsing() {
+        return lazyParsing;
+    }
 
-        // Default from the beginning is nanojson
-        log.debug("Using nanojson for JSON serialization (default)");
-        return new NanojsonEngine();
+    public static void setLazyParsing(boolean lazy) {
+        lazyParsing = lazy;
     }
 
     @SuppressWarnings("UnsafeReflectiveConstructionCast")
@@ -143,114 +130,103 @@ public class SerializationUtil {
         return ENGINE.fromJson(clazz, data);
     }
 
-    @SuppressWarnings("unchecked")
-    private static void deduplicateMap(Map<String, Object> map) {
-        if (map == null || map.isEmpty()) {
-            return;
-        }
-        for (Map.Entry<String, Object> entry : map.entrySet()) {
-            switch (entry.getValue()) {
-                case String s -> entry.setValue(s.intern());
-                case Map<?, ?> m -> deduplicateMap((Map<String, Object>) m);
-                case List<?> l -> deduplicateList((List<Object>) l);
-                case null, default -> {}
+    public static JsonEngine resolveEngine(String forced) {
+        if (forced != null && !forced.isBlank()) {
+            JsonEngineType type = JsonEngineType.fromKey(forced.trim());
+            if (type != null) {
+                if (type.isSupported()) {
+                    log.info("Using {} for JSON serialization", type.getKey());
+                    return type.createEngine();
+                } else {
+                    throw new IllegalStateException("JSON engine '" + type
+                            + "' explicitly requested but not available on classpath (missing dependency: "
+                            + type.getDependencyExample() + ")");
+                }
+            } else {
+                log.warn("Unknown JSON engine key requested: {}. Falling back to default (builtin).", forced);
             }
         }
-    }
 
-    @SuppressWarnings("unchecked")
-    private static void deduplicateList(List<Object> list) {
-        if (list == null || list.isEmpty()) {
-            return;
-        }
-        for (int i = 0; i < list.size(); i++) {
-            switch (list.get(i)) {
-                case String s -> list.set(i, s.intern());
-                case Map<?, ?> m -> deduplicateMap((Map<String, Object>) m);
-                case List<?> l -> deduplicateList((List<Object>) l);
-                case null, default -> {}
-            }
-        }
+        // Default is JDA's built-in BuiltinJsonEngine
+        log.debug("Using BuiltinJsonEngine for JSON serialization (default)");
+        return new BuiltinJsonEngine();
     }
 
     @Nonnull
     public static Map<String, Object> fromJsonMap(@Nonnull ByteBuf data, boolean deduplicateStrings) {
+        return fromJsonMap(data, deduplicateStrings, lazyParsing);
+    }
+
+    @Nonnull
+    public static Map<String, Object> fromJsonMap(@Nonnull ByteBuf data, boolean deduplicateStrings, boolean lazy) {
         Checks.notNull(data, "ByteBuf");
-        Map<String, Object> map = ENGINE.fromJsonMap(data);
-        if (deduplicateStrings) {
-            deduplicateMap(map);
-        }
-        return map;
+        return ENGINE.fromJsonMap(data, StringDeduplicator.resolveExplicitOption(deduplicateStrings, log), lazy);
     }
 
     @Nonnull
     public static Map<String, Object> fromJsonMap(@Nonnull String json, boolean deduplicateStrings) {
+        return fromJsonMap(json, deduplicateStrings, lazyParsing);
+    }
+
+    @Nonnull
+    public static Map<String, Object> fromJsonMap(@Nonnull String json, boolean deduplicateStrings, boolean lazy) {
         Checks.notNull(json, "JSON String");
-        Map<String, Object> map = ENGINE.fromJsonMap(json);
-        if (deduplicateStrings) {
-            deduplicateMap(map);
-        }
-        return map;
+        return ENGINE.fromJsonMap(json, StringDeduplicator.resolveExplicitOption(deduplicateStrings, log), lazy);
     }
 
     @Nonnull
     public static Map<String, Object> fromJsonMap(@Nonnull InputStream stream, boolean deduplicateStrings) {
+        return fromJsonMap(stream, deduplicateStrings, lazyParsing);
+    }
+
+    @Nonnull
+    public static Map<String, Object> fromJsonMap(
+            @Nonnull InputStream stream, boolean deduplicateStrings, boolean lazy) {
         Checks.notNull(stream, "InputStream");
-        Map<String, Object> map = ENGINE.fromJsonMap(stream);
-        if (deduplicateStrings) {
-            deduplicateMap(map);
-        }
-        return map;
+        return ENGINE.fromJsonMap(stream, StringDeduplicator.resolveExplicitOption(deduplicateStrings, log), lazy);
     }
 
     @Nonnull
     public static Map<String, Object> fromJsonMap(@Nonnull Reader reader, boolean deduplicateStrings) {
         Checks.notNull(reader, "Reader");
         Map<String, Object> map = ENGINE.fromJsonMap(reader);
-        if (deduplicateStrings) {
-            deduplicateMap(map);
+        if (StringDeduplicator.resolveExplicitOption(deduplicateStrings, log)) {
+            StringDeduplicator.deduplicateMap(map);
         }
         return map;
     }
 
     @Nonnull
     public static List<Object> fromJsonList(@Nonnull ByteBuf data, boolean deduplicateStrings) {
+        return fromJsonList(data, deduplicateStrings, lazyParsing);
+    }
+
+    @Nonnull
+    public static List<Object> fromJsonList(@Nonnull ByteBuf data, boolean deduplicateStrings, boolean lazy) {
         Checks.notNull(data, "ByteBuf");
-        List<Object> list = ENGINE.fromJsonList(data);
-        if (deduplicateStrings) {
-            deduplicateList(list);
-        }
-        return list;
+        return ENGINE.fromJsonList(data, StringDeduplicator.resolveExplicitOption(deduplicateStrings, log), lazy);
     }
 
     @Nonnull
     public static List<Object> fromJsonList(@Nonnull String json, boolean deduplicateStrings) {
+        return fromJsonList(json, deduplicateStrings, lazyParsing);
+    }
+
+    @Nonnull
+    public static List<Object> fromJsonList(@Nonnull String json, boolean deduplicateStrings, boolean lazy) {
         Checks.notNull(json, "JSON String");
-        List<Object> list = ENGINE.fromJsonList(json);
-        if (deduplicateStrings) {
-            deduplicateList(list);
-        }
-        return list;
+        return ENGINE.fromJsonList(json, StringDeduplicator.resolveExplicitOption(deduplicateStrings, log), lazy);
     }
 
     @Nonnull
     public static List<Object> fromJsonList(@Nonnull InputStream stream, boolean deduplicateStrings) {
-        Checks.notNull(stream, "InputStream");
-        List<Object> list = ENGINE.fromJsonList(stream);
-        if (deduplicateStrings) {
-            deduplicateList(list);
-        }
-        return list;
+        return fromJsonList(stream, deduplicateStrings, lazyParsing);
     }
 
     @Nonnull
-    public static List<Object> fromJsonList(@Nonnull Reader reader, boolean deduplicateStrings) {
-        Checks.notNull(reader, "Reader");
-        List<Object> list = ENGINE.fromJsonList(reader);
-        if (deduplicateStrings) {
-            deduplicateList(list);
-        }
-        return list;
+    public static List<Object> fromJsonList(@Nonnull InputStream stream, boolean deduplicateStrings, boolean lazy) {
+        Checks.notNull(stream, "InputStream");
+        return ENGINE.fromJsonList(stream, StringDeduplicator.resolveExplicitOption(deduplicateStrings, log), lazy);
     }
 
     @Nonnull
@@ -261,14 +237,34 @@ public class SerializationUtil {
 
     // --- Backwards Compatibility for Jackson 3 Types ---
 
+    @Nonnull
+    public static List<Object> fromJsonList(@Nonnull Reader reader, boolean deduplicateStrings) {
+        Checks.notNull(reader, "Reader");
+        List<Object> list = ENGINE.fromJsonList(reader);
+        if (StringDeduplicator.resolveExplicitOption(deduplicateStrings, log)) {
+            StringDeduplicator.deduplicateList(list);
+        }
+        return list;
+    }
+
     private static Jackson3Engine getOrLoadJackson3() {
         if (ENGINE instanceof Jackson3Engine j3) {
             return j3;
         }
-        try {
-            return (Jackson3Engine) instantiateEngine("net.dv8tion.jda.internal.utils.json.Jackson3Engine");
-        } catch (Exception e) {
-            throw new UnsupportedOperationException("Jackson 3.x is not available on the classpath", e);
+        Jackson3Engine cached = fallbackJackson3;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (SerializationUtil.class) {
+            if (fallbackJackson3 == null) {
+                try {
+                    fallbackJackson3 =
+                            (Jackson3Engine) instantiateEngine("net.dv8tion.jda.internal.utils.json.Jackson3Engine");
+                } catch (Exception e) {
+                    throw new UnsupportedOperationException("Jackson 3.x is not available on the classpath", e);
+                }
+            }
+            return fallbackJackson3;
         }
     }
 

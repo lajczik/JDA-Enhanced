@@ -18,8 +18,8 @@ package net.dv8tion.jda.api.utils;
 
 import net.dv8tion.jda.api.JDABuilder;
 import net.dv8tion.jda.api.sharding.DefaultShardManagerBuilder;
+import net.dv8tion.jda.internal.utils.json.BuiltinJsonEngine;
 import net.dv8tion.jda.internal.utils.json.JsonEngine;
-import net.dv8tion.jda.internal.utils.json.NanojsonEngine;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -32,14 +32,13 @@ import javax.annotation.Nullable;
  */
 public enum JsonEngineType {
     /**
-     * The default, lightweight JSON engine using {@code com.grack:nanojson}.
-     * <br>This is bundled with JDA and always available.
+     * The default, zero-dependency JSON engine built into JDA using {@code BuiltinJsonCodec}.
      */
-    NANOJSON(
-            "nanojson",
-            "com.grack.nanojson.JsonParser",
-            "net.dv8tion.jda.internal.utils.json.NanojsonEngine",
-            "com.grack:nanojson"),
+    BUILTIN(
+            "builtin",
+            "net.dv8tion.jda.internal.utils.json.BuiltinJsonEngine",
+            "net.dv8tion.jda.internal.utils.json.BuiltinJsonEngine",
+            "bundled"),
 
     /**
      * Jackson 3.x engine adapter using {@code tools.jackson}.
@@ -57,7 +56,16 @@ public enum JsonEngineType {
             "jackson2",
             "com.fasterxml.jackson.databind.ObjectMapper",
             "net.dv8tion.jda.internal.utils.json.Jackson2Engine",
-            "com.fasterxml.jackson.core:jackson-databind");
+            "com.fasterxml.jackson.core:jackson-databind"),
+
+    /**
+     * Alibaba Fastjson 2.x engine adapter using {@code com.alibaba.fastjson2}.
+     */
+    FASTJSON2(
+            "fastjson2",
+            "com.alibaba.fastjson2.JSON",
+            "net.dv8tion.jda.internal.utils.json.Fastjson2Engine",
+            "com.alibaba.fastjson2:fastjson2");
 
     private final String key;
     private final String probeClassName;
@@ -91,17 +99,23 @@ public enum JsonEngineType {
                 return type;
             }
         }
+        if (name.equalsIgnoreCase("native") || name.equalsIgnoreCase("default") || name.equalsIgnoreCase("jda")) {
+            return BUILTIN;
+        }
         if (name.equalsIgnoreCase("jackson3.x")) {
             return JACKSON3;
         }
         if (name.equalsIgnoreCase("jackson2.x")) {
             return JACKSON2;
         }
+        if (name.equalsIgnoreCase("fastjson2.x")) {
+            return FASTJSON2;
+        }
         return null;
     }
 
     /**
-     * The configuration key for this engine (e.g. used in system property {@code net.dv8tion.jda.json.engine}).
+     * The configuration key for this engine (resolvable via {@link #fromKey(String)}).
      *
      * @return The configuration key
      */
@@ -169,8 +183,8 @@ public enum JsonEngineType {
             throw new IllegalStateException("JSON engine '" + this
                     + "' is not supported on this classpath (missing dependency: " + dependencyExample + ")");
         }
-        if (this == NANOJSON) {
-            return new NanojsonEngine();
+        if (this == BUILTIN) {
+            return new BuiltinJsonEngine();
         }
         try {
             Class<? extends JsonEngine> clazz = Class.forName(engineClassName).asSubclass(JsonEngine.class);

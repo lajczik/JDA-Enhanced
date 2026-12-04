@@ -32,7 +32,7 @@ import javax.annotation.Nonnull;
  */
 public interface JsonEngine {
     /**
-     * The human-readable name of this JSON engine (e.g. "Jackson 3.x", "Jackson 2.x", "nanojson").
+     * The human-readable name of this JSON engine (e.g. "Jackson 3.x", "Jackson 2.x", "builtin").
      *
      * @return The engine name
      */
@@ -250,6 +250,90 @@ public interface JsonEngine {
      */
     @Nonnull
     <T> T fromJson(@Nonnull Class<T> clazz, @Nonnull byte[] data);
+
+    @Nonnull
+    default Map<String, Object> fromJsonMap(@Nonnull ByteBuf data, boolean deduplicateStrings) {
+        return fromJsonMap(data, deduplicateStrings, false);
+    }
+
+    @Nonnull
+    default Map<String, Object> fromJsonMap(@Nonnull ByteBuf data, boolean deduplicateStrings, boolean lazy) {
+        Map<String, Object> map = fromJsonMap(data);
+        if (deduplicateStrings) {
+            StringDeduplicator.deduplicateMap(map);
+        }
+        return map;
+    }
+
+    @Nonnull
+    default Map<String, Object> fromJsonMap(@Nonnull String json, boolean deduplicateStrings) {
+        return fromJsonMap(json, deduplicateStrings, false);
+    }
+
+    @Nonnull
+    default Map<String, Object> fromJsonMap(@Nonnull String json, boolean deduplicateStrings, boolean lazy) {
+        Map<String, Object> map = fromJsonMap(json);
+        if (deduplicateStrings) {
+            StringDeduplicator.deduplicateMap(map);
+        }
+        return map;
+    }
+
+    @Nonnull
+    default Map<String, Object> fromJsonMap(@Nonnull InputStream stream, boolean deduplicateStrings) {
+        return fromJsonMap(stream, deduplicateStrings, false);
+    }
+
+    @Nonnull
+    default Map<String, Object> fromJsonMap(@Nonnull InputStream stream, boolean deduplicateStrings, boolean lazy) {
+        Map<String, Object> map = fromJsonMap(stream);
+        if (deduplicateStrings) {
+            StringDeduplicator.deduplicateMap(map);
+        }
+        return map;
+    }
+
+    @Nonnull
+    default List<Object> fromJsonList(@Nonnull ByteBuf data, boolean deduplicateStrings) {
+        return fromJsonList(data, deduplicateStrings, false);
+    }
+
+    @Nonnull
+    default List<Object> fromJsonList(@Nonnull ByteBuf data, boolean deduplicateStrings, boolean lazy) {
+        List<Object> list = fromJsonList(data);
+        if (deduplicateStrings) {
+            StringDeduplicator.deduplicateList(list);
+        }
+        return list;
+    }
+
+    @Nonnull
+    default List<Object> fromJsonList(@Nonnull String json, boolean deduplicateStrings) {
+        return fromJsonList(json, deduplicateStrings, false);
+    }
+
+    @Nonnull
+    default List<Object> fromJsonList(@Nonnull String json, boolean deduplicateStrings, boolean lazy) {
+        List<Object> list = fromJsonList(json);
+        if (deduplicateStrings) {
+            StringDeduplicator.deduplicateList(list);
+        }
+        return list;
+    }
+
+    @Nonnull
+    default List<Object> fromJsonList(@Nonnull InputStream stream, boolean deduplicateStrings) {
+        return fromJsonList(stream, deduplicateStrings, false);
+    }
+
+    @Nonnull
+    default List<Object> fromJsonList(@Nonnull InputStream stream, boolean deduplicateStrings, boolean lazy) {
+        List<Object> list = fromJsonList(stream);
+        if (deduplicateStrings) {
+            StringDeduplicator.deduplicateList(list);
+        }
+        return list;
+    }
 
     /**
      * Truncates nested objects/arrays to a single level for logging / diagnostic string representation.
