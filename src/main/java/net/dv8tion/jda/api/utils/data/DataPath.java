@@ -69,6 +69,41 @@ public class DataPath {
     private static final Pattern INDEX_EXPRESSION = Pattern.compile("^\\[\\d+].*");
     private static final Pattern NAME_EXPRESSION = Pattern.compile("^[^\\[.].*");
 
+    private static boolean hasLineTerminator(String path, int from) {
+        for (int i = from, len = path.length(); i < len; i++) {
+            char c = path.charAt(i);
+            if (c == '\n' || c == '\r' || c == '\u0085' || c == '\u2028' || c == '\u2029') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isValidNamePath(String path) {
+        char first = path.charAt(0);
+        return first != '[' && first != '.' && !hasLineTerminator(path, 0);
+    }
+
+    private static boolean isValidIndexPath(String path) {
+        int len = path.length();
+        if (len < 3 || path.charAt(0) != '[') {
+            return false;
+        }
+        int i = 1;
+        while (i < len) {
+            char c = path.charAt(i);
+            if (c >= '0' && c <= '9') {
+                i++;
+            } else {
+                break;
+            }
+        }
+        if (i == 1 || i >= len || path.charAt(i) != ']') {
+            return false;
+        }
+        return !hasLineTerminator(path, i + 1);
+    }
+
     /**
      * Parses the given {@code path} and finds the appropriate value within this {@link DataObject}.
      *
@@ -106,7 +141,9 @@ public class DataPath {
             @Nonnull BiFunction<DataObject, String, ? extends T> fromObject,
             @Nonnull BiFunction<DataArray, Integer, ? extends T> fromArray) {
         Checks.notEmpty(path, "Path");
-        Checks.matches(path, NAME_EXPRESSION, "Path");
+        if (!isValidNamePath(path)) {
+            Checks.matches(path, NAME_EXPRESSION, "Path");
+        }
         Checks.notNull(root, "DataObject");
         Checks.notNull(fromObject, "Object Resolver");
         Checks.notNull(fromArray, "Array Resolver");
@@ -196,7 +233,9 @@ public class DataPath {
             @Nonnull BiFunction<DataArray, Integer, ? extends T> fromArray) {
         Checks.notNull(root, "DataArray");
         Checks.notEmpty(path, "Path");
-        Checks.matches(path, INDEX_EXPRESSION, "Path");
+        if (!isValidIndexPath(path)) {
+            Checks.matches(path, INDEX_EXPRESSION, "Path");
+        }
         Checks.notNull(fromObject, "Object Resolver");
         Checks.notNull(fromArray, "Array Resolver");
         return getUnchecked(root, path, fromObject, fromArray);

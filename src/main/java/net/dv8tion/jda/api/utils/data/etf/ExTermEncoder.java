@@ -18,9 +18,14 @@ package net.dv8tion.jda.api.utils.data.etf;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
+import it.unimi.dsi.fastutil.bytes.ByteList;
+import it.unimi.dsi.fastutil.doubles.DoubleList;
+import it.unimi.dsi.fastutil.ints.IntList;
+import it.unimi.dsi.fastutil.longs.LongList;
 import net.dv8tion.jda.api.utils.NettyConfig;
 import net.dv8tion.jda.api.utils.data.DataArray;
 import net.dv8tion.jda.api.utils.data.SerializableData;
+import net.dv8tion.jda.internal.utils.json.*;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -68,9 +73,14 @@ public class ExTermEncoder {
         // Use pooled heap buffer: toETF() callers extract byte[] immediately, so heapBuffer
         // avoids extra copy while still benefiting from the pool.
         ByteBuf buffer = NettyConfig.getGlobalAllocator().heapBuffer(1024);
-        buffer.writeByte(131);
-        pack(buffer, data);
-        return buffer;
+        try {
+            buffer.writeByte(131);
+            pack(buffer, data);
+            return buffer;
+        } catch (Throwable t) {
+            buffer.release();
+            throw t;
+        }
     }
 
     /**
@@ -128,13 +138,62 @@ public class ExTermEncoder {
 
     @Nonnull
     private static ByteBuf packList(@Nonnull ByteBuf buffer, @Nonnull Collection<Object> data) {
-        if (data.isEmpty()) {
+        Collection<?> raw = data instanceof LazyList ll ? ll.materialize() : data;
+        if (raw.isEmpty()) {
             return packNil(buffer);
         }
         buffer.writeByte(LIST);
-        buffer.writeInt(data.size());
-        for (Object element : data) {
-            pack(buffer, element);
+        buffer.writeInt(raw.size());
+        switch (raw) {
+            case CompactLongList cl
+            when cl.hasPrimitives() -> {
+                for (int i = 0, n = cl.size(); i < n; i++) {
+                    packLong(buffer, cl.getPrimitive(i));
+                }
+            }
+            case CompactIntList cil
+            when cil.hasPrimitives() -> {
+                for (int i = 0, n = cil.size(); i < n; i++) {
+                    packInt(buffer, cil.getPrimitive(i));
+                }
+            }
+            case CompactDoubleList cdl
+            when cdl.hasPrimitives() -> {
+                for (int i = 0, n = cdl.size(); i < n; i++) {
+                    packFloat(buffer, cdl.getPrimitive(i));
+                }
+            }
+            case CompactByteList cbl
+            when cbl.hasPrimitives() -> {
+                for (int i = 0, n = cbl.size(); i < n; i++) {
+                    packSmallInt(buffer, cbl.getPrimitive(i));
+                }
+            }
+            case LongList ll -> {
+                for (int i = 0, n = ll.size(); i < n; i++) {
+                    packLong(buffer, ll.getLong(i));
+                }
+            }
+            case IntList il -> {
+                for (int i = 0, n = il.size(); i < n; i++) {
+                    packInt(buffer, il.getInt(i));
+                }
+            }
+            case DoubleList dl -> {
+                for (int i = 0, n = dl.size(); i < n; i++) {
+                    packFloat(buffer, dl.getDouble(i));
+                }
+            }
+            case ByteList bl -> {
+                for (int i = 0, n = bl.size(); i < n; i++) {
+                    packSmallInt(buffer, bl.getByte(i));
+                }
+            }
+            default -> {
+                for (Object element : raw) {
+                    pack(buffer, element);
+                }
+            }
         }
         return packNil(buffer);
     }
@@ -148,9 +207,10 @@ public class ExTermEncoder {
     @Nonnull
     private static ByteBuf packBinary(@Nonnull ByteBuf buffer, @Nonnull String value) {
         buffer.writeByte(BINARY);
-        int utf8Len = ByteBufUtil.utf8Bytes(value);
-        buffer.writeInt(utf8Len);
-        ByteBufUtil.writeUtf8(buffer, value);
+        int lenIdx = buffer.writerIndex();
+        buffer.writeInt(0);
+        int utf8Len = ByteBufUtil.writeUtf8(buffer, value);
+        buffer.setInt(lenIdx, utf8Len);
         return buffer;
     }
 
@@ -173,21 +233,23 @@ public class ExTermEncoder {
 
     @Nonnull
     private static ByteBuf packLong(@Nonnull ByteBuf buffer, long value) {
-        byte bytes = countBytes(value);
-        if (bytes <= 1) {
+        if (value >= 0 && value <= 255) {
             return packSmallInt(buffer, (byte) value);
         }
-        if (bytes <= 4 && value >= 0) {
+        if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
             buffer.writeByte(INT);
             buffer.writeInt((int) value);
             return buffer;
         }
+        int sign = value < 0 ? 1 : 0;
+        long mag = value < 0 ? -value : value;
+        byte bytes = countBytes(mag);
         buffer.writeByte(SMALL_BIGINT);
         buffer.writeByte(bytes);
-        buffer.writeByte(0); // unsigned positive
-        while (value > 0) {
-            buffer.writeByte((byte) value);
-            value >>>= 8;
+        buffer.writeByte(sign);
+        for (int i = 0; i < bytes; i++) {
+            buffer.writeByte((byte) mag);
+            mag >>>= 8;
         }
         return buffer;
     }
@@ -261,6 +323,6 @@ public class ExTermEncoder {
 
     private static byte countBytes(long value) {
         int leadingZeros = Long.numberOfLeadingZeros(value);
-        return (byte) Math.ceil((64 - leadingZeros) / 8.);
+        return (byte) ((64 - leadingZeros + 7) >>> 3);
     }
 }

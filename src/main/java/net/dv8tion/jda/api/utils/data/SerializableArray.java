@@ -16,14 +16,12 @@
 
 package net.dv8tion.jda.api.utils.data;
 
-import com.grack.nanojson.JsonConvertible;
-
 import javax.annotation.Nonnull;
 
 /**
  * Allows custom serialization for JSON payloads of an object.
  */
-public interface SerializableArray extends JsonConvertible {
+public interface SerializableArray {
     /**
      * Serialized {@link DataArray} for this object.
      *
@@ -33,7 +31,6 @@ public interface SerializableArray extends JsonConvertible {
     DataArray toDataArray();
 
     @Nonnull
-    @Override
     default Object toJsonValue() {
         return toDataArray().toList();
     }

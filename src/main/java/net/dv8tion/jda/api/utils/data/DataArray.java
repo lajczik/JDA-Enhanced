@@ -18,10 +18,13 @@ package net.dv8tion.jda.api.utils.data;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
-import it.unimi.dsi.fastutil.longs.LongArrayList;
-import it.unimi.dsi.fastutil.longs.LongList;
-import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import it.unimi.dsi.fastutil.longs.LongSet;
+import it.unimi.dsi.fastutil.bytes.ByteCollection;
+import it.unimi.dsi.fastutil.bytes.ByteList;
+import it.unimi.dsi.fastutil.doubles.DoubleCollection;
+import it.unimi.dsi.fastutil.doubles.DoubleList;
+import it.unimi.dsi.fastutil.ints.IntCollection;
+import it.unimi.dsi.fastutil.ints.IntList;
+import it.unimi.dsi.fastutil.longs.*;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.dv8tion.jda.api.exceptions.DataArrayParsingException;
 import net.dv8tion.jda.api.exceptions.ParsingException;
@@ -32,6 +35,7 @@ import net.dv8tion.jda.api.utils.data.etf.ExTermEncoder;
 import net.dv8tion.jda.internal.utils.Checks;
 import net.dv8tion.jda.internal.utils.Helpers;
 import net.dv8tion.jda.internal.utils.SerializationUtil;
+import net.dv8tion.jda.internal.utils.json.*;
 import org.jetbrains.annotations.Contract;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,7 +47,6 @@ import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.function.BiFunction;
-import java.util.function.Function;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -61,7 +64,7 @@ import javax.annotation.Nullable;
  * This class is not Thread-Safe
  */
 public class DataArray implements Iterable<Object>, SerializableArray {
-    private static final Logger log = LoggerFactory.getLogger(DataObject.class);
+    private static final Logger log = LoggerFactory.getLogger(DataArray.class);
 
     protected final List<Object> data;
 
@@ -78,7 +81,7 @@ public class DataArray implements Iterable<Object>, SerializableArray {
      */
     @Nonnull
     public static DataArray empty() {
-        return new DataArray(new ObjectArrayList<>());
+        return new DataArray(new ObjectArrayList<>(4));
     }
 
     /**
@@ -109,7 +112,14 @@ public class DataArray implements Iterable<Object>, SerializableArray {
     @Nonnull
     public static DataArray fromCollection(@Nonnull Collection<?> col) {
         Checks.notNull(col, "Collection");
-        return empty(col.size()).addAll(col);
+        return switch (col) {
+            case AbstractCompactList cl when cl.hasPrimitives() -> new DataArray(cl.copyCompact());
+            case LongCollection lc -> new DataArray(new CompactLongList(lc.toLongArray(), lc.size()));
+            case IntCollection ic -> new DataArray(new CompactIntList(ic.toIntArray(), ic.size()));
+            case DoubleCollection dc -> new DataArray(new CompactDoubleList(dc.toDoubleArray(), dc.size()));
+            case ByteCollection bc -> new DataArray(new CompactByteList(bc.toByteArray(), bc.size()));
+            default -> empty(col.size()).addAll(col);
+        };
     }
 
     /**
@@ -129,12 +139,17 @@ public class DataArray implements Iterable<Object>, SerializableArray {
      */
     @Nonnull
     public static DataArray fromJson(@Nonnull ByteBuf data) {
-        return fromJson(data, true);
+        return fromJson(data, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
     public static DataArray fromJson(@Nonnull ByteBuf data, boolean deduplicateStrings) {
-        return new DataArray(SerializationUtil.fromJsonList(data, deduplicateStrings));
+        return fromJson(data, deduplicateStrings, SerializationUtil.isLazyParsing());
+    }
+
+    @Nonnull
+    public static DataArray fromJson(@Nonnull ByteBuf data, boolean deduplicateStrings, boolean lazy) {
+        return new DataArray(SerializationUtil.fromJsonList(data, deduplicateStrings, lazy));
     }
 
     /**
@@ -152,12 +167,17 @@ public class DataArray implements Iterable<Object>, SerializableArray {
      */
     @Nonnull
     public static DataArray fromJson(@Nonnull String json) {
-        return fromJson(json, true);
+        return fromJson(json, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
     public static DataArray fromJson(@Nonnull String json, boolean deduplicateStrings) {
-        return new DataArray(SerializationUtil.fromJsonList(json, deduplicateStrings));
+        return fromJson(json, deduplicateStrings, SerializationUtil.isLazyParsing());
+    }
+
+    @Nonnull
+    public static DataArray fromJson(@Nonnull String json, boolean deduplicateStrings, boolean lazy) {
+        return new DataArray(SerializationUtil.fromJsonList(json, deduplicateStrings, lazy));
     }
 
     /**
@@ -176,12 +196,17 @@ public class DataArray implements Iterable<Object>, SerializableArray {
      */
     @Nonnull
     public static DataArray fromJson(@Nonnull InputStream json) {
-        return fromJson(json, true);
+        return fromJson(json, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
     public static DataArray fromJson(@Nonnull InputStream json, boolean deduplicateStrings) {
-        return new DataArray(SerializationUtil.fromJsonList(json, deduplicateStrings));
+        return fromJson(json, deduplicateStrings, SerializationUtil.isLazyParsing());
+    }
+
+    @Nonnull
+    public static DataArray fromJson(@Nonnull InputStream json, boolean deduplicateStrings, boolean lazy) {
+        return new DataArray(SerializationUtil.fromJsonList(json, deduplicateStrings, lazy));
     }
 
     /**
@@ -200,7 +225,7 @@ public class DataArray implements Iterable<Object>, SerializableArray {
      */
     @Nonnull
     public static DataArray fromJson(@Nonnull Reader json) {
-        return fromJson(json, true);
+        return fromJson(json, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
@@ -229,14 +254,19 @@ public class DataArray implements Iterable<Object>, SerializableArray {
      */
     @Nonnull
     public static DataArray fromETF(@Nonnull ByteBuf data) {
-        return fromETF(data, true);
+        return fromETF(data, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
     public static DataArray fromETF(@Nonnull ByteBuf data, boolean deduplicateStrings) {
+        return fromETF(data, deduplicateStrings, ExTermDecoder.isLazyParsing());
+    }
+
+    @Nonnull
+    public static DataArray fromETF(@Nonnull ByteBuf data, boolean deduplicateStrings, boolean lazy) {
         Checks.notNull(data, "Data");
         try {
-            return new DataArray(ExTermDecoder.unpackList(data, deduplicateStrings));
+            return new DataArray(ExTermDecoder.unpackList(data, deduplicateStrings, lazy));
         } catch (Exception ex) {
             log.error("Failed to parse ETF data", ex);
             throw new ParsingException(ex);
@@ -264,14 +294,19 @@ public class DataArray implements Iterable<Object>, SerializableArray {
      */
     @Nonnull
     public static DataArray fromETF(@Nonnull ByteBuffer buffer) {
-        return fromETF(buffer, true);
+        return fromETF(buffer, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
     public static DataArray fromETF(@Nonnull ByteBuffer buffer, boolean deduplicateStrings) {
+        return fromETF(buffer, deduplicateStrings, ExTermDecoder.isLazyParsing());
+    }
+
+    @Nonnull
+    public static DataArray fromETF(@Nonnull ByteBuffer buffer, boolean deduplicateStrings, boolean lazy) {
         Checks.notNull(buffer, "Buffer");
         try {
-            List<Object> list = ExTermDecoder.unpackList(buffer, deduplicateStrings);
+            List<Object> list = ExTermDecoder.unpackList(buffer, deduplicateStrings, lazy);
             return new DataArray(list);
         } catch (Exception ex) {
             log.error("Failed to parse ETF data", ex);
@@ -300,13 +335,18 @@ public class DataArray implements Iterable<Object>, SerializableArray {
      */
     @Nonnull
     public static DataArray fromETF(@Nonnull byte[] data) {
-        return fromETF(data, true);
+        return fromETF(data, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
     public static DataArray fromETF(@Nonnull byte[] data, boolean deduplicateStrings) {
+        return fromETF(data, deduplicateStrings, ExTermDecoder.isLazyParsing());
+    }
+
+    @Nonnull
+    public static DataArray fromETF(@Nonnull byte[] data, boolean deduplicateStrings, boolean lazy) {
         Checks.notNull(data, "Data");
-        return fromETF(ByteBuffer.wrap(data), deduplicateStrings);
+        return fromETF(ByteBuffer.wrap(data), deduplicateStrings, lazy);
     }
 
     /**
@@ -575,6 +615,22 @@ public class DataArray implements Iterable<Object>, SerializableArray {
         };
     }
 
+    private static long parseLongString(String s, boolean throwOnNull, boolean unsigned) {
+        if (unsigned) {
+            return MiscUtil.parseUnsignedLong(s);
+        }
+        if (throwOnNull) {
+            return MiscUtil.parseLong(s);
+        }
+        if (!s.isEmpty() && s.length() <= 19 && s.charAt(0) != '-') {
+            long parsed = MiscUtil.parseUnsignedLong(s);
+            if (parsed >= 0L) {
+                return parsed;
+            }
+        }
+        return Long.parseLong(s);
+    }
+
     /**
      * Resolves the value at the specified index to an int.
      *
@@ -591,16 +647,7 @@ public class DataArray implements Iterable<Object>, SerializableArray {
         if (index < 0 || index >= data.size()) {
             throw new IndexOutOfBoundsException("Index out of range: " + index);
         }
-        Object value = data.get(index);
-        return switch (value) {
-            case null -> throw valueError(index, "int");
-            case Number number -> number.intValue();
-            case String s -> Integer.parseInt(s);
-            default ->
-                throw new ParsingException(Helpers.format(
-                        "Cannot parse value for index %d into type Integer: %s instance of %s",
-                        index, value, value.getClass().getSimpleName()));
-        };
+        return resolveInt(index, 0, true, false);
     }
 
     /**
@@ -622,16 +669,7 @@ public class DataArray implements Iterable<Object>, SerializableArray {
         if (index < 0 || index >= data.size()) {
             return defaultValue;
         }
-        Object value = data.get(index);
-        return switch (value) {
-            case null -> defaultValue;
-            case Number number -> number.intValue();
-            case String s -> Integer.parseInt(s);
-            default ->
-                throw new ParsingException(Helpers.format(
-                        "Cannot parse value for index %d into type Integer: %s instance of %s",
-                        index, value, value.getClass().getSimpleName()));
-        };
+        return resolveInt(index, defaultValue, false, false);
     }
 
     /**
@@ -650,16 +688,7 @@ public class DataArray implements Iterable<Object>, SerializableArray {
         if (index < 0 || index >= data.size()) {
             throw new IndexOutOfBoundsException("Index out of range: " + index);
         }
-        Object value = data.get(index);
-        return switch (value) {
-            case null -> throw valueError(index, "unsigned int");
-            case Number number -> number.intValue();
-            case String s -> Integer.parseUnsignedInt(s);
-            default ->
-                throw new ParsingException(Helpers.format(
-                        "Cannot parse value for index %d into type Integer: %s instance of %s",
-                        index, value, value.getClass().getSimpleName()));
-        };
+        return resolveInt(index, 0, true, true);
     }
 
     /**
@@ -681,16 +710,7 @@ public class DataArray implements Iterable<Object>, SerializableArray {
         if (index < 0 || index >= data.size()) {
             return defaultValue;
         }
-        Object value = data.get(index);
-        return switch (value) {
-            case null -> defaultValue;
-            case Number number -> number.intValue();
-            case String s -> Integer.parseUnsignedInt(s);
-            default ->
-                throw new ParsingException(Helpers.format(
-                        "Cannot parse value for index %d into type Integer: %s instance of %s",
-                        index, value, value.getClass().getSimpleName()));
-        };
+        return resolveInt(index, defaultValue, false, true);
     }
 
     /**
@@ -709,16 +729,7 @@ public class DataArray implements Iterable<Object>, SerializableArray {
         if (index < 0 || index >= data.size()) {
             throw new IndexOutOfBoundsException("Index out of range: " + index);
         }
-        Object value = data.get(index);
-        return switch (value) {
-            case null -> throw valueError(index, "long");
-            case Number number -> number.longValue();
-            case String s -> MiscUtil.parseLong(s);
-            default ->
-                throw new ParsingException(Helpers.format(
-                        "Cannot parse value for index %d into type Long: %s instance of %s",
-                        index, value, value.getClass().getSimpleName()));
-        };
+        return resolveLong(index, 0L, true, false);
     }
 
     /**
@@ -740,16 +751,7 @@ public class DataArray implements Iterable<Object>, SerializableArray {
         if (index < 0 || index >= data.size()) {
             return defaultValue;
         }
-        Object value = data.get(index);
-        return switch (value) {
-            case null -> defaultValue;
-            case Number number -> number.longValue();
-            case String s -> Long.parseLong(s);
-            default ->
-                throw new ParsingException(Helpers.format(
-                        "Cannot parse value for index %d into type Long: %s instance of %s",
-                        index, value, value.getClass().getSimpleName()));
-        };
+        return resolveLong(index, defaultValue, false, false);
     }
 
     /**
@@ -768,16 +770,63 @@ public class DataArray implements Iterable<Object>, SerializableArray {
         if (index < 0 || index >= data.size()) {
             throw new IndexOutOfBoundsException("Index out of range: " + index);
         }
-        Object value = data.get(index);
-        return switch (value) {
-            case null -> throw valueError(index, "unsigned long");
-            case Number number -> number.longValue();
-            case String s -> Long.parseUnsignedLong(s);
+        return resolveLong(index, 0L, true, true);
+    }
+
+    private List<?> unwrapData() {
+        return data instanceof LazyList ll ? ll.materialize() : data;
+    }
+
+    private int resolveInt(int index, int defaultValue, boolean throwOnNull, boolean unsigned) {
+        List<?> list = unwrapData();
+        return switch (list) {
+            case AbstractCompactList cl when cl.hasPrimitives() -> cl.getIntPrimitive(index);
+            case IntList il -> il.getInt(index);
+            case LongList ll -> (int) ll.getLong(index);
+            case DoubleList dl -> (int) dl.getDouble(index);
+            case ByteList bl -> bl.getByte(index);
             default ->
-                throw new ParsingException(Helpers.format(
-                        "Cannot parse value for index %d into type Long: %s instance of %s",
-                        index, value, value.getClass().getSimpleName()));
+                switch (list.get(index)) {
+                    case null -> {
+                        if (throwOnNull) {
+                            throw valueError(index, unsigned ? "unsigned int" : "int");
+                        }
+                        yield defaultValue;
+                    }
+                    case Number number -> number.intValue();
+                    case String s -> unsigned ? Integer.parseUnsignedInt(s) : Integer.parseInt(s);
+                    default -> throw typeError(index, "Integer", list.get(index));
+                };
         };
+    }
+
+    private long resolveLong(int index, long defaultValue, boolean throwOnNull, boolean unsigned) {
+        List<?> list = unwrapData();
+        return switch (list) {
+            case AbstractCompactList cl when cl.hasPrimitives() -> cl.getLongPrimitive(index);
+            case LongList ll -> ll.getLong(index);
+            case IntList il -> il.getInt(index);
+            case DoubleList dl -> (long) dl.getDouble(index);
+            case ByteList bl -> bl.getByte(index);
+            default ->
+                switch (list.get(index)) {
+                    case null -> {
+                        if (throwOnNull) {
+                            throw valueError(index, unsigned ? "unsigned long" : "long");
+                        }
+                        yield defaultValue;
+                    }
+                    case Number number -> number.longValue();
+                    case String s -> parseLongString(s, throwOnNull, unsigned);
+                    default -> throw typeError(index, "Long", list.get(index));
+                };
+        };
+    }
+
+    private ParsingException typeError(int index, String expectedType, Object value) {
+        return new ParsingException(Helpers.format(
+                "Cannot parse value for index %d into type %s: %s instance of %s",
+                index, expectedType, value, value.getClass().getSimpleName()));
     }
 
     /**
@@ -836,7 +885,7 @@ public class DataArray implements Iterable<Object>, SerializableArray {
             case OffsetDateTime offsetDateTime -> offsetDateTime;
             case CharSequence charSequence -> {
                 try {
-                    yield OffsetDateTime.parse(charSequence);
+                    yield Helpers.parseOffsetDateTime(charSequence);
                 } catch (DateTimeParseException e) {
                     throw new ParsingException(
                             Helpers.format(
@@ -872,11 +921,14 @@ public class DataArray implements Iterable<Object>, SerializableArray {
         if (index < 0 || index >= data.size()) {
             return defaultValue;
         }
+        if (data instanceof CompactLongList cl && cl.hasPrimitiveLongs()) {
+            return cl.getPrimitive(index);
+        }
         Object value = data.get(index);
         return switch (value) {
             case null -> defaultValue;
             case Number number -> number.longValue();
-            case String s -> Long.parseUnsignedLong(s);
+            case String s -> MiscUtil.parseUnsignedLong(s);
             default ->
                 throw new ParsingException(Helpers.format(
                         "Cannot parse value for index %d into type Long: %s instance of %s",
@@ -900,16 +952,7 @@ public class DataArray implements Iterable<Object>, SerializableArray {
         if (index < 0 || index >= data.size()) {
             throw new IndexOutOfBoundsException("Index out of range: " + index);
         }
-        Object value = data.get(index);
-        return switch (value) {
-            case null -> throw valueError(index, "double");
-            case Number number -> number.doubleValue();
-            case String s -> Double.parseDouble(s);
-            default ->
-                throw new ParsingException(Helpers.format(
-                        "Cannot parse value for index %d into type Double: %s instance of %s",
-                        index, value, value.getClass().getSimpleName()));
-        };
+        return resolveDouble(index, 0.0, true);
     }
 
     /**
@@ -931,15 +974,29 @@ public class DataArray implements Iterable<Object>, SerializableArray {
         if (index < 0 || index >= data.size()) {
             return defaultValue;
         }
-        Object value = data.get(index);
-        return switch (value) {
-            case null -> defaultValue;
-            case Number number -> number.doubleValue();
-            case String s -> Double.parseDouble(s);
+        return resolveDouble(index, defaultValue, false);
+    }
+
+    private double resolveDouble(int index, double defaultValue, boolean throwOnNull) {
+        List<?> list = unwrapData();
+        return switch (list) {
+            case AbstractCompactList cl when cl.hasPrimitives() -> cl.getDoublePrimitive(index);
+            case DoubleList dl -> dl.getDouble(index);
+            case IntList il -> il.getInt(index);
+            case LongList ll -> ll.getLong(index);
+            case ByteList bl -> bl.getByte(index);
             default ->
-                throw new ParsingException(Helpers.format(
-                        "Cannot parse value for index %d into type Double: %s instance of %s",
-                        index, value, value.getClass().getSimpleName()));
+                switch (list.get(index)) {
+                    case null -> {
+                        if (throwOnNull) {
+                            throw valueError(index, "double");
+                        }
+                        yield defaultValue;
+                    }
+                    case Number number -> number.doubleValue();
+                    case String s -> Double.parseDouble(s);
+                    default -> throw typeError(index, "Double", list.get(index));
+                };
         };
     }
 
@@ -971,7 +1028,15 @@ public class DataArray implements Iterable<Object>, SerializableArray {
      */
     @Nonnull
     public DataArray addAll(@Nonnull Collection<?> values) {
-        values.forEach(this::add);
+        if (values instanceof RandomAccess && values instanceof List<?> list) {
+            for (int i = 0, n = list.size(); i < n; i++) {
+                add(list.get(i));
+            }
+        } else {
+            for (Object value : values) {
+                add(value);
+            }
+        }
         return this;
     }
 
@@ -1097,42 +1162,6 @@ public class DataArray implements Iterable<Object>, SerializableArray {
                 this, "Unable to resolve value at " + index + " to type " + expectedType + ": " + data.get(index));
     }
 
-    @Nullable
-    private <T> T get(@Nonnull Class<T> type, int index) {
-        return get(type, index, null, null);
-    }
-
-    @Nullable
-    private <T> T get(
-            @Nonnull Class<T> type,
-            int index,
-            @Nullable Function<String, T> stringMapper,
-            @Nullable Function<Number, T> numberMapper) {
-        if (index < 0) {
-            throw new IndexOutOfBoundsException("Index out of range: " + index);
-        }
-        Object value = index < data.size() ? data.get(index) : null;
-        if (value == null) {
-            return null;
-        }
-        if (type.isInstance(value)) {
-            return type.cast(value);
-        }
-        if (type == String.class) {
-            return type.cast(value.toString());
-        }
-        // attempt type coercion
-        if (stringMapper != null && value instanceof String) {
-            return stringMapper.apply((String) value);
-        } else if (numberMapper != null && value instanceof Number) {
-            return numberMapper.apply((Number) value);
-        }
-
-        throw new ParsingException(Helpers.format(
-                "Cannot parse value for index %d into type %s: %s instance of %s",
-                index, type.getSimpleName(), value, value.getClass().getSimpleName()));
-    }
-
     @Nonnull
     @Override
     public Iterator<Object> iterator() {
@@ -1152,8 +1181,15 @@ public class DataArray implements Iterable<Object>, SerializableArray {
      */
     @Nonnull
     public LongList toLongList() {
-        LongArrayList list = new LongArrayList(data.size());
-        for (int i = 0; i < data.size(); i++) {
+        List<?> backing = unwrapData();
+        if (backing instanceof CompactLongList cl && cl.hasPrimitives()) {
+            return cl.toLongList();
+        }
+        if (backing instanceof LongList ll) {
+            return new LongArrayList(ll);
+        }
+        LongArrayList list = new LongArrayList(backing.size());
+        for (int i = 0, n = backing.size(); i < n; i++) {
             list.add(getUnsignedLong(i));
         }
         return list;
@@ -1167,8 +1203,20 @@ public class DataArray implements Iterable<Object>, SerializableArray {
      */
     @Nonnull
     public LongSet toLongSet() {
-        LongOpenHashSet set = new LongOpenHashSet(data.size());
-        for (int i = 0; i < data.size(); i++) {
+        List<?> backing = unwrapData();
+        if (backing instanceof CompactLongList cl && cl.hasPrimitives()) {
+            int n = cl.size();
+            LongOpenHashSet set = new LongOpenHashSet(n);
+            for (int i = 0; i < n; i++) {
+                set.add(cl.getPrimitive(i));
+            }
+            return set;
+        }
+        if (backing instanceof LongList ll) {
+            return new LongOpenHashSet(ll);
+        }
+        LongOpenHashSet set = new LongOpenHashSet(backing.size());
+        for (int i = 0, n = backing.size(); i < n; i++) {
             set.add(getUnsignedLong(i));
         }
         return set;
@@ -1193,6 +1241,6 @@ public class DataArray implements Iterable<Object>, SerializableArray {
 
     @Override
     public int hashCode() {
-        return Objects.hash(data);
+        return Objects.hashCode(data);
     }
 }

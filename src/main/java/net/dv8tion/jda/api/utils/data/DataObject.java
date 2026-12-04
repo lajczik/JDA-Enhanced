@@ -32,6 +32,7 @@ import net.dv8tion.jda.api.utils.data.etf.ExTermEncoder;
 import net.dv8tion.jda.internal.utils.Checks;
 import net.dv8tion.jda.internal.utils.Helpers;
 import net.dv8tion.jda.internal.utils.SerializationUtil;
+import net.dv8tion.jda.internal.utils.json.StringDeduplicator;
 import org.jetbrains.annotations.Contract;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,7 +43,6 @@ import java.nio.ByteBuffer;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.*;
-import java.util.function.Function;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -76,7 +76,7 @@ public class DataObject implements SerializableData {
      */
     @Nonnull
     public static DataObject empty() {
-        return new DataObject(new Object2ObjectOpenHashMap<>());
+        return new DataObject(new Object2ObjectOpenHashMap<>(4));
     }
 
     /**
@@ -92,6 +92,26 @@ public class DataObject implements SerializableData {
     @Nonnull
     public static DataObject empty(int initialCapacity) {
         return new DataObject(new Object2ObjectOpenHashMap<>(initialCapacity));
+    }
+
+    /**
+     * Returns whether lazy parsing of nested JSON objects/arrays and ETF containers is enabled by default.
+     *
+     * @return True if lazy parsing is enabled by default
+     */
+    public static boolean isLazyParsing() {
+        return SerializationUtil.isLazyParsing() && ExTermDecoder.isLazyParsing();
+    }
+
+    /**
+     * Enables or disables lazy parsing by default for both JSON ({@link SerializationUtil})
+     * and ETF ({@link ExTermDecoder}).
+     *
+     * @param lazy True to decode nested containers lazily on demand, false to decode eagerly
+     */
+    public static void setLazyParsing(boolean lazy) {
+        SerializationUtil.setLazyParsing(lazy);
+        ExTermDecoder.setLazyParsing(lazy);
     }
 
     /**
@@ -111,12 +131,17 @@ public class DataObject implements SerializableData {
      */
     @Nonnull
     public static DataObject fromJson(@Nonnull ByteBuf data) {
-        return fromJson(data, true);
+        return fromJson(data, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
     public static DataObject fromJson(@Nonnull ByteBuf data, boolean deduplicateStrings) {
-        return new DataObject(SerializationUtil.fromJsonMap(data, deduplicateStrings));
+        return fromJson(data, deduplicateStrings, SerializationUtil.isLazyParsing());
+    }
+
+    @Nonnull
+    public static DataObject fromJson(@Nonnull ByteBuf data, boolean deduplicateStrings, boolean lazy) {
+        return new DataObject(SerializationUtil.fromJsonMap(data, deduplicateStrings, lazy));
     }
 
     /**
@@ -134,12 +159,17 @@ public class DataObject implements SerializableData {
      */
     @Nonnull
     public static DataObject fromJson(@Nonnull String json) {
-        return fromJson(json, true);
+        return fromJson(json, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
     public static DataObject fromJson(@Nonnull String json, boolean deduplicateStrings) {
-        return new DataObject(SerializationUtil.fromJsonMap(json, deduplicateStrings));
+        return fromJson(json, deduplicateStrings, SerializationUtil.isLazyParsing());
+    }
+
+    @Nonnull
+    public static DataObject fromJson(@Nonnull String json, boolean deduplicateStrings, boolean lazy) {
+        return new DataObject(SerializationUtil.fromJsonMap(json, deduplicateStrings, lazy));
     }
 
     /**
@@ -158,12 +188,17 @@ public class DataObject implements SerializableData {
      */
     @Nonnull
     public static DataObject fromJson(@Nonnull InputStream stream) {
-        return fromJson(stream, true);
+        return fromJson(stream, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
     public static DataObject fromJson(@Nonnull InputStream stream, boolean deduplicateStrings) {
-        return new DataObject(SerializationUtil.fromJsonMap(stream, deduplicateStrings));
+        return fromJson(stream, deduplicateStrings, SerializationUtil.isLazyParsing());
+    }
+
+    @Nonnull
+    public static DataObject fromJson(@Nonnull InputStream stream, boolean deduplicateStrings, boolean lazy) {
+        return new DataObject(SerializationUtil.fromJsonMap(stream, deduplicateStrings, lazy));
     }
 
     /**
@@ -182,7 +217,7 @@ public class DataObject implements SerializableData {
      */
     @Nonnull
     public static DataObject fromJson(@Nonnull Reader stream) {
-        return fromJson(stream, true);
+        return fromJson(stream, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
@@ -211,14 +246,19 @@ public class DataObject implements SerializableData {
      */
     @Nonnull
     public static DataObject fromETF(@Nonnull ByteBuf data) {
-        return fromETF(data, true);
+        return fromETF(data, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
     public static DataObject fromETF(@Nonnull ByteBuf data, boolean deduplicateStrings) {
+        return fromETF(data, deduplicateStrings, ExTermDecoder.isLazyParsing());
+    }
+
+    @Nonnull
+    public static DataObject fromETF(@Nonnull ByteBuf data, boolean deduplicateStrings, boolean lazy) {
         Checks.notNull(data, "Data");
         try {
-            return new DataObject(ExTermDecoder.unpackMap(data, deduplicateStrings));
+            return new DataObject(ExTermDecoder.unpackMap(data, deduplicateStrings, lazy));
         } catch (Exception ex) {
             log.error("Failed to parse ETF data", ex);
             throw new ParsingException(ex);
@@ -246,14 +286,19 @@ public class DataObject implements SerializableData {
      */
     @Nonnull
     public static DataObject fromETF(@Nonnull ByteBuffer buffer) {
-        return fromETF(buffer, true);
+        return fromETF(buffer, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
     public static DataObject fromETF(@Nonnull ByteBuffer buffer, boolean deduplicateStrings) {
+        return fromETF(buffer, deduplicateStrings, ExTermDecoder.isLazyParsing());
+    }
+
+    @Nonnull
+    public static DataObject fromETF(@Nonnull ByteBuffer buffer, boolean deduplicateStrings, boolean lazy) {
         Checks.notNull(buffer, "Buffer");
         try {
-            Map<String, Object> map = ExTermDecoder.unpackMap(buffer, deduplicateStrings);
+            Map<String, Object> map = ExTermDecoder.unpackMap(buffer, deduplicateStrings, lazy);
             return new DataObject(map);
         } catch (Exception ex) {
             log.error("Failed to parse ETF data", ex);
@@ -282,13 +327,18 @@ public class DataObject implements SerializableData {
      */
     @Nonnull
     public static DataObject fromETF(@Nonnull byte[] data) {
-        return fromETF(data, true);
+        return fromETF(data, !StringDeduplicator.isJvmStringDeduplicationEnabled());
     }
 
     @Nonnull
     public static DataObject fromETF(@Nonnull byte[] data, boolean deduplicateStrings) {
+        return fromETF(data, deduplicateStrings, ExTermDecoder.isLazyParsing());
+    }
+
+    @Nonnull
+    public static DataObject fromETF(@Nonnull byte[] data, boolean deduplicateStrings, boolean lazy) {
         Checks.notNull(data, "Data");
-        return fromETF(ByteBuffer.wrap(data), deduplicateStrings);
+        return fromETF(ByteBuffer.wrap(data), deduplicateStrings, lazy);
     }
 
     /**
@@ -600,7 +650,15 @@ public class DataObject implements SerializableData {
         return switch (value) {
             case null -> defaultValue;
             case Number n -> n.longValue();
-            case String s -> Long.parseLong(s);
+            case String s -> {
+                if (!s.isEmpty() && s.length() <= 19 && s.charAt(0) != '-') {
+                    long parsed = MiscUtil.parseUnsignedLong(s);
+                    if (parsed >= 0L) {
+                        yield parsed;
+                    }
+                }
+                yield Long.parseLong(s);
+            }
             default ->
                 throw new ParsingException(Helpers.format(
                         "Cannot parse value for %s into type Long: %s instance of %s",
@@ -626,7 +684,7 @@ public class DataObject implements SerializableData {
         return switch (value) {
             case null -> throw valueError(key, "unsigned long");
             case Number n -> n.longValue();
-            case String s -> Long.parseUnsignedLong(s);
+            case String s -> MiscUtil.parseUnsignedLong(s);
             default ->
                 throw new ParsingException(Helpers.format(
                         "Cannot parse value for %s into type Long: %s instance of %s",
@@ -654,7 +712,7 @@ public class DataObject implements SerializableData {
         return switch (value) {
             case null -> defaultValue;
             case Number n -> n.longValue();
-            case String s -> Long.parseUnsignedLong(s);
+            case String s -> MiscUtil.parseUnsignedLong(s);
             default ->
                 throw new ParsingException(Helpers.format(
                         "Cannot parse value for %s into type Long: %s instance of %s",
@@ -877,12 +935,12 @@ public class DataObject implements SerializableData {
             case OffsetDateTime offsetDateTime -> offsetDateTime;
             case CharSequence charSequence -> {
                 try {
-                    yield OffsetDateTime.parse(charSequence);
+                    yield Helpers.parseOffsetDateTime(charSequence);
                 } catch (DateTimeParseException e) {
                     throw new ParsingException(
                             Helpers.format(
                                     "Cannot parse value for %s into an OffsetDateTime object. Try double checking that %s is a valid"
-                                            + " ISO8601 timestmap",
+                                            + " ISO8601 timestamp",
                                     key, e.getParsedString()),
                             e);
                 }
@@ -1091,39 +1149,6 @@ public class DataObject implements SerializableData {
         }
         return new DataObjectParsingException(
                 this, "Unable to resolve value with key '" + key + "' to type " + expectedType + ": " + data.get(key));
-    }
-
-    @Nullable
-    private <T> T get(@Nonnull Class<T> type, @Nonnull String key) {
-        return get(type, key, null, null);
-    }
-
-    @Nullable
-    private <T> T get(
-            @Nonnull Class<T> type,
-            @Nonnull String key,
-            @Nullable Function<String, T> stringParse,
-            @Nullable Function<Number, T> numberParse) {
-        Object value = data.get(key);
-        if (value == null) {
-            return null;
-        }
-        if (type.isInstance(value)) {
-            return type.cast(value);
-        }
-        if (type == String.class) {
-            return type.cast(value.toString());
-        }
-        // attempt type coercion
-        if (value instanceof Number && numberParse != null) {
-            return numberParse.apply((Number) value);
-        } else if (value instanceof String && stringParse != null) {
-            return stringParse.apply((String) value);
-        }
-
-        throw new ParsingException(Helpers.format(
-                "Cannot parse value for %s into type %s: %s instance of %s",
-                key, type.getSimpleName(), value, value.getClass().getSimpleName()));
     }
 
     @Override
