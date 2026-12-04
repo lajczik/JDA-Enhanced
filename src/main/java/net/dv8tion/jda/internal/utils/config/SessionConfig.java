@@ -19,7 +19,9 @@ package net.dv8tion.jda.internal.utils.config;
 import net.dv8tion.jda.api.hooks.VoiceDispatchInterceptor;
 import net.dv8tion.jda.api.utils.ConcurrentSessionController;
 import net.dv8tion.jda.api.utils.SessionController;
+import net.dv8tion.jda.internal.JDAImpl;
 import net.dv8tion.jda.internal.utils.config.flags.ConfigFlag;
+import net.dv8tion.jda.internal.utils.json.StringDeduplicator;
 
 import java.util.EnumSet;
 
@@ -42,6 +44,11 @@ public class SessionConfig {
         this.sessionController = sessionController == null ? new ConcurrentSessionController() : sessionController;
         this.interceptor = interceptor;
         this.flags = flags;
+        if (this.flags.contains(ConfigFlag.STRING_DEDUPLICATION)
+                && StringDeduplicator.isJvmStringDeduplicationEnabled()) {
+            this.flags.remove(ConfigFlag.STRING_DEDUPLICATION);
+            StringDeduplicator.warnOnce(JDAImpl.LOG);
+        }
         this.maxReconnectDelay = maxReconnectDelay;
         this.largeThreshold = largeThreshold;
     }
@@ -98,7 +105,11 @@ public class SessionConfig {
     }
 
     public boolean isStringDeduplication() {
-        return flags.contains(ConfigFlag.STRING_DEDUPLICATION);
+        return !StringDeduplicator.isJvmStringDeduplicationEnabled() && flags.contains(ConfigFlag.STRING_DEDUPLICATION);
+    }
+
+    public boolean isLazyParsing() {
+        return flags.contains(ConfigFlag.LAZY_PARSING);
     }
 
     public int getMaxReconnectDelay() {

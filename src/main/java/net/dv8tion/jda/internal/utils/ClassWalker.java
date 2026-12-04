@@ -23,7 +23,12 @@ import java.util.concurrent.ConcurrentMap;
 import javax.annotation.Nonnull;
 
 public class ClassWalker implements Iterable<Class<?>> {
-    private static final ConcurrentMap<ClassPair, List<Class<?>>> CACHE = new ConcurrentHashMap<>();
+    private static final ClassValue<ConcurrentMap<Class<?>, List<Class<?>>>> CACHE = new ClassValue<>() {
+        @Override
+        protected ConcurrentMap<Class<?>, List<Class<?>>> computeValue(Class<?> start) {
+            return new ConcurrentHashMap<>(2);
+        }
+    };
 
     private final Class<?> clazz;
     private final Class<?> end;
@@ -45,13 +50,13 @@ public class ClassWalker implements Iterable<Class<?>> {
         return new ClassWalker(start);
     }
 
-    private static List<Class<?>> computeHierarchy(ClassPair pair) {
+    private static List<Class<?>> computeHierarchy(Class<?> start, Class<?> end) {
         List<Class<?>> result = new ArrayList<>();
         Set<Class<?>> done = new HashSet<>();
         Deque<Class<?>> work = new ArrayDeque<>();
 
-        work.addLast(pair.start);
-        done.add(pair.end);
+        work.addLast(start);
+        done.add(end);
 
         while (!work.isEmpty()) {
             Class<?> current = work.removeFirst();
@@ -71,9 +76,20 @@ public class ClassWalker implements Iterable<Class<?>> {
         return List.copyOf(result);
     }
 
+    public static List<Class<?>> getHierarchy(Class<?> start, Class<?> end) {
+        ConcurrentMap<Class<?>, List<Class<?>>> byEnd = CACHE.get(start);
+        List<Class<?>> cached = byEnd.get(end);
+        if (cached != null) {
+            return cached;
+        }
+        List<Class<?>> computed = computeHierarchy(start, end);
+        List<Class<?>> prev = byEnd.putIfAbsent(end, computed);
+        return prev != null ? prev : computed;
+    }
+
     @Nonnull
     public List<Class<?>> getHierarchy() {
-        return CACHE.computeIfAbsent(new ClassPair(clazz, end), ClassWalker::computeHierarchy);
+        return getHierarchy(clazz, end);
     }
 
     @Nonnull
@@ -81,6 +97,4 @@ public class ClassWalker implements Iterable<Class<?>> {
     public Iterator<Class<?>> iterator() {
         return getHierarchy().iterator();
     }
-
-    private record ClassPair(Class<?> start, Class<?> end) {}
 }

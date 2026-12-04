@@ -17,6 +17,7 @@
 package net.dv8tion.jda.internal.utils.concurrent.task;
 
 import net.dv8tion.jda.api.exceptions.ContextException;
+import net.dv8tion.jda.api.requests.RestAction;
 import net.dv8tion.jda.api.utils.concurrent.Task;
 import net.dv8tion.jda.internal.requests.WebSocketClient;
 import net.dv8tion.jda.internal.utils.Checks;
@@ -55,8 +56,8 @@ public class GatewayTask<T> implements Task<T> {
     @Override
     public Task<T> onError(@Nonnull Consumer<? super Throwable> callback) {
         Checks.notNull(callback, "Callback");
-        Consumer<Throwable> failureHandler =
-                ContextException.here((error) -> log.error("Task Failure callback threw error", error));
+        Consumer<Throwable> handler = (error) -> log.error("Task Failure callback threw error", error);
+        Consumer<Throwable> failureHandler = RestAction.isPassContext() ? ContextException.here(handler) : handler;
         future.exceptionally(error -> {
             try {
                 callback.accept(error);
@@ -75,8 +76,8 @@ public class GatewayTask<T> implements Task<T> {
     @Override
     public Task<T> onSuccess(@Nonnull Consumer<? super T> callback) {
         Checks.notNull(callback, "Callback");
-        Consumer<Throwable> failureHandler =
-                ContextException.here((error) -> log.error("Task Success callback threw error", error));
+        Consumer<Throwable> handler = (error) -> log.error("Task Success callback threw error", error);
+        Consumer<Throwable> failureHandler = RestAction.isPassContext() ? ContextException.here(handler) : handler;
         future.thenAccept(result -> {
             try {
                 callback.accept(result);

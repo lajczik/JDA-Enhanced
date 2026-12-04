@@ -74,12 +74,11 @@ public class EntityString {
     @Nonnull
     @Override
     public String toString() {
-        String entityName =
-                switch (this.entity) {
-                    case String str -> str;
-                    case Class<?> clazz -> getCleanedClassName(clazz);
-                    default -> getCleanedClassName(this.entity.getClass());
-                };
+        String entityName = switch (this.entity) {
+            case String str -> str;
+            case Class<?> clazz -> getCleanedClassName(clazz);
+            default -> getCleanedClassName(this.entity.getClass());
+        };
 
         StringBuilder sb = new StringBuilder(entityName);
         if (this.type != null) {

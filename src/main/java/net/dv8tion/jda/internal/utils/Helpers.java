@@ -18,10 +18,7 @@ package net.dv8tion.jda.internal.utils;
 
 import com.google.errorprone.annotations.FormatMethod;
 import com.google.errorprone.annotations.FormatString;
-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
-import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import it.unimi.dsi.fastutil.longs.LongSet;
+import it.unimi.dsi.fastutil.longs.*;
 import net.dv8tion.jda.api.utils.Result;
 import net.dv8tion.jda.api.utils.data.DataArray;
 import net.dv8tion.jda.api.utils.data.DataObject;
@@ -61,7 +58,201 @@ public final class Helpers {
     }
 
     public static long toTimestamp(String iso8601String) {
+        if (iso8601String != null) {
+            long fast = tryParseRfc3339Millis(iso8601String);
+            if (fast != Long.MIN_VALUE) {
+                return fast;
+            }
+        }
         return OffsetDateTime.parse(iso8601String).toInstant().toEpochMilli();
+    }
+
+    @Nonnull
+    public static OffsetDateTime parseOffsetDateTime(@Nonnull CharSequence iso8601) {
+        OffsetDateTime fast = tryParseRfc3339OffsetDateTime(iso8601);
+        return fast != null ? fast : OffsetDateTime.parse(iso8601);
+    }
+
+    private static int parse2Digits(CharSequence cs, int idx) {
+        int d0 = cs.charAt(idx) - '0';
+        int d1 = cs.charAt(idx + 1) - '0';
+        if (d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9) {
+            return -1;
+        }
+        return d0 * 10 + d1;
+    }
+
+    private static int parse4Digits(CharSequence cs, int idx) {
+        int hi = parse2Digits(cs, idx);
+        int lo = parse2Digits(cs, idx + 2);
+        return (hi < 0 || lo < 0) ? -1 : hi * 100 + lo;
+    }
+
+    private static int maxDayOfMonth(int year, int month) {
+        return switch (month) {
+            case 2 -> ((year & 3) == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28;
+            case 4, 6, 9, 11 -> 30;
+            default -> 31;
+        };
+    }
+
+    private static long daysFromCivil(int year, int month, int day) {
+        long y = year - (month <= 2 ? 1L : 0L);
+        long era = (y >= 0 ? y : y - 399) / 400;
+        long yoe = y - era * 400;
+        long mAdj = month + (month > 2 ? -3L : 9L);
+        long doy = (153 * mAdj + 2) / 5 + day - 1;
+        long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        return era * 146097 + doe - 719468;
+    }
+
+    private static long tryParseRfc3339Millis(CharSequence cs) {
+        int len = cs.length();
+        if (len < 20
+                || cs.charAt(4) != '-'
+                || cs.charAt(7) != '-'
+                || cs.charAt(10) != 'T'
+                || cs.charAt(13) != ':'
+                || cs.charAt(16) != ':') {
+            return Long.MIN_VALUE;
+        }
+        int year = parse4Digits(cs, 0);
+        int month = parse2Digits(cs, 5);
+        int day = parse2Digits(cs, 8);
+        int hour = parse2Digits(cs, 11);
+        int minute = parse2Digits(cs, 14);
+        int second = parse2Digits(cs, 17);
+        if (year < 0
+                || month < 1
+                || month > 12
+                || day < 1
+                || day > maxDayOfMonth(year, month)
+                || hour < 0
+                || hour > 23
+                || minute < 0
+                || minute > 59
+                || second < 0
+                || second > 59) {
+            return Long.MIN_VALUE;
+        }
+        int idx = 19;
+        int millis = 0;
+        if (idx < len && cs.charAt(idx) == '.') {
+            idx++;
+            int fracDigits = 0;
+            int mul = 100;
+            while (idx < len) {
+                char c = cs.charAt(idx);
+                if (c < '0' || c > '9') {
+                    break;
+                }
+                if (fracDigits < 3) {
+                    millis += (c - '0') * mul;
+                    mul /= 10;
+                } else if (fracDigits >= 9) {
+                    return Long.MIN_VALUE;
+                }
+                fracDigits++;
+                idx++;
+            }
+            if (fracDigits == 0) {
+                return Long.MIN_VALUE;
+            }
+        }
+        int offsetSeconds;
+        if (idx == len - 1 && cs.charAt(idx) == 'Z') {
+            offsetSeconds = 0;
+        } else if (idx + 6 == len && cs.charAt(idx + 3) == ':') {
+            char sign = cs.charAt(idx);
+            if (sign != '+' && sign != '-') {
+                return Long.MIN_VALUE;
+            }
+            int offH = parse2Digits(cs, idx + 1);
+            int offM = parse2Digits(cs, idx + 4);
+            if (offH < 0 || offH > 18 || offM < 0 || offM > 59 || (offH == 18 && offM > 0)) {
+                return Long.MIN_VALUE;
+            }
+            offsetSeconds = (offH * 3600 + offM * 60) * (sign == '-' ? -1 : 1);
+        } else {
+            return Long.MIN_VALUE;
+        }
+        long epochSec =
+                daysFromCivil(year, month, day) * 86_400L + hour * 3_600L + minute * 60L + second - offsetSeconds;
+        return epochSec * 1_000L + millis;
+    }
+
+    @Nullable
+    private static OffsetDateTime tryParseRfc3339OffsetDateTime(CharSequence cs) {
+        int len = cs.length();
+        if (len < 20
+                || cs.charAt(4) != '-'
+                || cs.charAt(7) != '-'
+                || cs.charAt(10) != 'T'
+                || cs.charAt(13) != ':'
+                || cs.charAt(16) != ':') {
+            return null;
+        }
+        int year = parse4Digits(cs, 0);
+        int month = parse2Digits(cs, 5);
+        int day = parse2Digits(cs, 8);
+        int hour = parse2Digits(cs, 11);
+        int minute = parse2Digits(cs, 14);
+        int second = parse2Digits(cs, 17);
+        if (year < 0
+                || month < 1
+                || month > 12
+                || day < 1
+                || day > maxDayOfMonth(year, month)
+                || hour < 0
+                || hour > 23
+                || minute < 0
+                || minute > 59
+                || second < 0
+                || second > 59) {
+            return null;
+        }
+        int idx = 19;
+        int nanos = 0;
+        if (idx < len && cs.charAt(idx) == '.') {
+            idx++;
+            int fracDigits = 0;
+            int mul = 100_000_000;
+            while (idx < len) {
+                char c = cs.charAt(idx);
+                if (c < '0' || c > '9') {
+                    break;
+                }
+                if (fracDigits >= 9) {
+                    return null;
+                }
+                nanos += (c - '0') * mul;
+                mul /= 10;
+                fracDigits++;
+                idx++;
+            }
+            if (fracDigits == 0) {
+                return null;
+            }
+        }
+        ZoneOffset zoneOffset;
+        if (idx == len - 1 && cs.charAt(idx) == 'Z') {
+            zoneOffset = ZoneOffset.UTC;
+        } else if (idx + 6 == len && cs.charAt(idx + 3) == ':') {
+            char sign = cs.charAt(idx);
+            if (sign != '+' && sign != '-') {
+                return null;
+            }
+            int offH = parse2Digits(cs, idx + 1);
+            int offM = parse2Digits(cs, idx + 4);
+            if (offH < 0 || offH > 18 || offM < 0 || offM > 59 || (offH == 18 && offM > 0)) {
+                return null;
+            }
+            int totalSeconds = (offH * 3600 + offM * 60) * (sign == '-' ? -1 : 1);
+            zoneOffset = totalSeconds == 0 ? ZoneOffset.UTC : ZoneOffset.ofTotalSeconds(totalSeconds);
+        } else {
+            return null;
+        }
+        return OffsetDateTime.of(year, month, day, hour, minute, second, nanos, zoneOffset);
     }
 
     public static OffsetDateTime toOffsetDateTime(@Nullable TemporalAccessor temporal) {
@@ -184,10 +375,11 @@ public final class Helpers {
     }
 
     public static int codePointLength(CharSequence string) {
-        return (int) string.codePoints().count();
+        return Character.codePointCount(string, 0, string.length());
     }
 
     public static String[] split(String input, String match) {
+        Checks.notEmpty(match, "Match");
         List<String> out = new ArrayList<>();
         int i = 0;
         while (i < input.length()) {
@@ -234,10 +426,16 @@ public final class Helpers {
         if (first == second) {
             return true;
         }
-        if (first == null || second == null) {
+        if (first == null || second == null || first.size() != second.size()) {
             return false;
         }
-        return first.size() == second.size() && second.containsAll(first);
+        if (first.isEmpty()) {
+            return true;
+        }
+        if (!(second instanceof Set) && second.size() > 4) {
+            return new HashSet<>(second).containsAll(first);
+        }
+        return second.containsAll(first);
     }
 
     public static <E extends Enum<E>> EnumSet<E> copyEnumSet(Class<E> clazz, Collection<E> col) {
@@ -257,6 +455,9 @@ public final class Helpers {
     }
 
     public static Long2ObjectMap<DataObject> convertToMap(ToLongFunction<DataObject> getId, DataArray array) {
+        if (array.isEmpty()) {
+            return Long2ObjectMaps.emptyMap();
+        }
         Long2ObjectMap<DataObject> map = new Long2ObjectOpenHashMap<>(array.length());
         for (int i = 0; i < array.length(); i++) {
             DataObject obj = array.getObject(i);
@@ -267,6 +468,9 @@ public final class Helpers {
     }
 
     public static <T> Long2ObjectMap<T> convertToMap(ToLongFunction<T> getId, Collection<T> collection) {
+        if (collection.isEmpty()) {
+            return Long2ObjectMaps.emptyMap();
+        }
         Long2ObjectMap<T> map = new Long2ObjectOpenHashMap<>(collection.size());
         for (T obj : collection) {
             map.put(getId.applyAsLong(obj), obj);

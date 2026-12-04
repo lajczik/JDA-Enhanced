@@ -71,7 +71,13 @@ public class DataSupplierBody extends TypedBody<DataSupplierBody> {
     public void writeTo(@Nonnull ByteBuf target) throws IOException {
         Checks.notNull(target, "ByteBuf");
         try (InputStream stream = this.getInputStream()) {
-            while (target.writeBytes(stream, 8192) > 0) {}
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = stream.read(buf)) != -1) {
+                if (n > 0) {
+                    target.writeBytes(buf, 0, n);
+                }
+            }
         }
     }
 

@@ -52,7 +52,9 @@ public class MetaConfig {
             EnumSet<ConfigFlag> flags,
             @Nullable JsonEngineType jsonEngine) {
         this.maxBufferSize = maxBufferSize;
-        this.cacheFlags = cacheFlags == null ? EnumSet.allOf(CacheFlag.class) : cacheFlags;
+        this.cacheFlags = cacheFlags == null
+                ? EnumSet.allOf(CacheFlag.class)
+                : (cacheFlags.isEmpty() ? EnumSet.noneOf(CacheFlag.class) : EnumSet.copyOf(cacheFlags));
         this.enableMDC = flags.contains(ConfigFlag.MDC_CONTEXT);
         if (enableMDC) {
             this.mdcContextMap = mdcContextMap == null ? new ConcurrentHashMap<>() : mdcContextMap;

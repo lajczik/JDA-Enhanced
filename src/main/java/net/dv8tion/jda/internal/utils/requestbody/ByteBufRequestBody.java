@@ -28,12 +28,19 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 public class ByteBufRequestBody extends TypedBody<ByteBufRequestBody> implements ReferenceCounted, Closeable {
+    private static final AtomicIntegerFieldUpdater<ByteBufRequestBody> CLOSED_UPDATER =
+            AtomicIntegerFieldUpdater.newUpdater(ByteBufRequestBody.class, "closed");
+
     private final ByteBuf buffer;
+
+    @SuppressWarnings("unused")
+    private volatile int closed = 0;
 
     public ByteBufRequestBody(@Nonnull ByteBuf buffer, @Nullable MediaType contentType) {
         super(contentType);
@@ -145,7 +152,7 @@ public class ByteBufRequestBody extends TypedBody<ByteBufRequestBody> implements
 
     @Override
     public void close() {
-        if (buffer.refCnt() > 0) {
+        if (CLOSED_UPDATER.compareAndSet(this, 0, 1) && buffer.refCnt() > 0) {
             buffer.release();
         }
     }

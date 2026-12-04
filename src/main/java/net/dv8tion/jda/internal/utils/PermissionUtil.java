@@ -16,6 +16,7 @@
 
 package net.dv8tion.jda.internal.utils;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.*;
 import net.dv8tion.jda.api.entities.channel.attribute.ICategorizableChannel;
@@ -28,12 +29,13 @@ import net.dv8tion.jda.api.exceptions.DetachedEntityException;
 import net.dv8tion.jda.api.exceptions.InsufficientPermissionException;
 import net.dv8tion.jda.internal.entities.MemberImpl;
 import net.dv8tion.jda.internal.entities.channel.mixin.attribute.IInteractionPermissionMixin;
+import net.dv8tion.jda.internal.entities.channel.mixin.attribute.IPermissionContainerMixin;
 import net.dv8tion.jda.internal.interactions.ChannelInteractionPermissions;
 
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -82,13 +84,8 @@ public class PermissionUtil {
 
     private static Role getHighestRole(Member member) {
         if (member instanceof MemberImpl memberImpl) {
-            Role highest = null;
-            for (Role role : memberImpl.getRoleMap().values()) {
-                if (highest == null || role.getPositionRaw() > highest.getPositionRaw()) {
-                    highest = role;
-                }
-            }
-            return highest;
+            Role[] roles = memberImpl.getSortedRolesArray();
+            return roles.length == 0 ? null : roles[0];
         }
         List<Role> roles = member.getRoles();
         return roles.isEmpty() ? null : roles.getFirst();
@@ -191,8 +188,14 @@ public class PermissionUtil {
             throw new IllegalArgumentException("The issuer and target are not in the same Guild");
         }
 
-        return emoji.getRoles().isEmpty() // emoji restricted to roles -> check if the issuer has them
-                || !Collections.disjoint(issuer.getRoles(), emoji.getRoles());
+        Set<Role> emojiRoles = emoji.getRoles();
+        if (emojiRoles.isEmpty()) {
+            return true; // emoji unrestricted
+        }
+        if (issuer instanceof MemberImpl memberImpl) {
+            return memberImpl.hasAnyRole(emojiRoles);
+        }
+        return !Collections.disjoint(issuer.getRoles(), emojiRoles);
     }
 
     /**
@@ -358,8 +361,9 @@ public class PermissionUtil {
 
         checkGuild(channel.getGuild(), member.getGuild(), "Member");
 
-        long effectivePerms = getEffectivePermission(channel, member);
-        return isApplied(effectivePerms, Permission.getRaw(permissions));
+        long rawPerms = Permission.getRaw(permissions);
+        long effectivePerms = getEffectivePermission(channel, member, rawPerms);
+        return isApplied(effectivePerms, rawPerms);
     }
 
     /**
@@ -382,8 +386,12 @@ public class PermissionUtil {
         Checks.notNull(member, "Member");
         Checks.notEmpty(permissions, "Permissions");
 
+        long effective = getEffectivePermission(member);
+        if (isApplied(effective, Permission.ADMINISTRATOR.getRawValue())) {
+            return;
+        }
         for (Permission permission : permissions) {
-            if (member.hasPermission(permission)) {
+            if (isApplied(effective, permission.getRawValue())) {
                 return;
             }
         }
@@ -437,13 +445,19 @@ public class PermissionUtil {
         }
         // Default to binary OR of all global permissions in this guild
         long permission = member.getGuild().getPublicRole().getPermissionsRaw();
-        Collection<Role> memberRoles = member instanceof MemberImpl memberImpl
-                ? memberImpl.getRoleMap().values()
-                : member.getUnsortedRoles();
-        for (Role role : memberRoles) {
-            permission |= role.getPermissionsRaw();
-            if (isApplied(permission, Permission.ADMINISTRATOR.getRawValue())) {
-                return ALL_PERMISSIONS;
+        if (member instanceof MemberImpl memberImpl) {
+            for (Role role : memberImpl.getRolesArray()) {
+                permission |= role.getPermissionsRaw();
+                if (isApplied(permission, Permission.ADMINISTRATOR.getRawValue())) {
+                    return ALL_PERMISSIONS;
+                }
+            }
+        } else {
+            for (Role role : member.getUnsortedRoles()) {
+                permission |= role.getPermissionsRaw();
+                if (isApplied(permission, Permission.ADMINISTRATOR.getRawValue())) {
+                    return ALL_PERMISSIONS;
+                }
             }
         }
         // See
@@ -488,6 +502,10 @@ public class PermissionUtil {
      *         has in this {@link IPermissionContainer GuildChannel}.
      */
     public static long getEffectivePermission(GuildChannel channel, Member member) {
+        return getEffectivePermission(channel, member, ALL_PERMISSIONS);
+    }
+
+    private static long getEffectivePermission(GuildChannel channel, Member member, long requiredPerms) {
         Checks.notNull(channel, "Channel");
         Checks.notNull(member, "Member");
 
@@ -496,7 +514,7 @@ public class PermissionUtil {
         }
 
         if (isInheritingPermissionsFromContainer(channel)) {
-            return getEffectivePermission(channel.getPermissionContainer(), member);
+            return getEffectivePermission(channel.getPermissionContainer(), member, requiredPerms);
         }
 
         Checks.check(
@@ -519,12 +537,19 @@ public class PermissionUtil {
             return ALL_PERMISSIONS;
         }
 
+        boolean timedOut = member.isTimedOut();
+        long manageChannelBit = Permission.MANAGE_CHANNEL.getRawValue();
         // MANAGE_CHANNEL allows to delete channels within a category
-        // (this is undocumented behavior)
-        if (channel instanceof ICategorizableChannel categorizableChannel) {
-            if (categorizableChannel.getParentCategory() != null
-                    && checkPermission(categorizableChannel.getParentCategory(), member, Permission.MANAGE_CHANNEL)) {
-                permission |= Permission.MANAGE_CHANNEL.getRawValue();
+        // (this is undocumented behavior); skip unless caller cares about MANAGE_CHANNEL and it isn't already set
+        if (!timedOut
+                && (requiredPerms & manageChannelBit) != 0L
+                && !isApplied(permission, manageChannelBit)
+                && channel instanceof ICategorizableChannel categorizableChannel) {
+            net.dv8tion.jda.api.entities.channel.concrete.Category parentCategory =
+                    categorizableChannel.getParentCategory();
+            if (parentCategory != null
+                    && hasEffectivePermission(parentCategory, member, permission, Permission.MANAGE_CHANNEL)) {
+                permission |= manageChannelBit;
             }
         }
 
@@ -542,7 +567,7 @@ public class PermissionUtil {
 
         // See
         // https://discord.com/developers/docs/topics/permissions#permissions-for-timed-out-members
-        if (member.isTimedOut()) {
+        if (timedOut) {
             permission &= viewChannel | Permission.MESSAGE_HISTORY.getRawValue();
         }
 
@@ -638,11 +663,14 @@ public class PermissionUtil {
         Guild guild = member.getGuild();
         long permission = guild.getPublicRole().getPermissionsRaw();
 
-        Collection<Role> memberRoles = member instanceof MemberImpl memberImpl
-                ? memberImpl.getRoleMap().values()
-                : member.getUnsortedRoles();
-        for (Role role : memberRoles) {
-            permission |= role.getPermissionsRaw();
+        if (member instanceof MemberImpl memberImpl) {
+            for (Role role : memberImpl.getRolesArray()) {
+                permission |= role.getPermissionsRaw();
+            }
+        } else {
+            for (Role role : member.getUnsortedRoles()) {
+                permission |= role.getPermissionsRaw();
+            }
         }
 
         return permission;
@@ -920,8 +948,68 @@ public class PermissionUtil {
         return 0L;
     }
 
+    private static boolean hasEffectivePermission(
+            IPermissionContainer channel, Member member, long guildEffectivePermission, Permission target) {
+        long permission = applyExplicitOverrides(channel, member, guildEffectivePermission);
+        long viewChannel = Permission.VIEW_CHANNEL.getRawValue();
+        boolean hasAccess = isApplied(permission, viewChannel);
+        if (!hasAccess) {
+            return false;
+        }
+        if (member.isTimedOut()) {
+            permission &= viewChannel | Permission.MESSAGE_HISTORY.getRawValue();
+        }
+        return isApplied(permission, target.getRawValue());
+    }
+
     private static long applyExplicitOverrides(GuildChannel channel, Member member, long permission) {
         IPermissionContainer permsChannel = channel.getPermissionContainer();
+        if (permsChannel instanceof IPermissionContainerMixin<?> mixin) {
+            Long2ObjectMap<PermissionOverride> overrides = mixin.getPermissionOverrideMapReadOnly();
+            if (overrides != null) {
+                if (overrides.isEmpty()) {
+                    return permission;
+                }
+                PermissionOverride override = overrides.get(member.getGuild().getIdLong());
+                long allowRaw = 0;
+                long denyRaw = 0;
+                if (override != null) {
+                    denyRaw = override.getDeniedRaw();
+                    allowRaw = override.getAllowedRaw();
+                }
+
+                long allowRole = 0;
+                long denyRole = 0;
+                if (member instanceof MemberImpl memberImpl) {
+                    for (Role role : memberImpl.getRolesArray()) {
+                        override = overrides.get(role.getIdLong());
+                        if (override != null) {
+                            denyRole |= override.getDeniedRaw();
+                            allowRole |= override.getAllowedRaw();
+                        }
+                    }
+                } else {
+                    for (Role role : member.getUnsortedRoles()) {
+                        override = overrides.get(role.getIdLong());
+                        if (override != null) {
+                            denyRole |= override.getDeniedRaw();
+                            allowRole |= override.getAllowedRaw();
+                        }
+                    }
+                }
+                allowRaw = (allowRaw & ~denyRole) | allowRole;
+                denyRaw = (denyRaw & ~allowRole) | denyRole;
+
+                override = overrides.get(member.getIdLong());
+                if (override != null) {
+                    long oDeny = override.getDeniedRaw();
+                    long oAllow = override.getAllowedRaw();
+                    allowRaw = (allowRaw & ~oDeny) | oAllow;
+                    denyRaw = (denyRaw & ~oAllow) | oDeny;
+                }
+                return apply(permission, allowRaw, denyRaw);
+            }
+        }
         PermissionOverride override =
                 permsChannel.getPermissionOverride(member.getGuild().getPublicRole());
         long allowRaw = 0;
@@ -933,12 +1021,22 @@ public class PermissionUtil {
 
         long allowRole = 0;
         long denyRole = 0;
-        for (Role role : member.getUnsortedRoles()) {
-            override = permsChannel.getPermissionOverride(role);
-            if (override != null) {
-                // important to update role cascade not others
-                denyRole |= override.getDeniedRaw();
-                allowRole |= override.getAllowedRaw();
+        if (member instanceof MemberImpl memberImpl) {
+            for (Role role : memberImpl.getRolesArray()) {
+                override = permsChannel.getPermissionOverride(role);
+                if (override != null) {
+                    denyRole |= override.getDeniedRaw();
+                    allowRole |= override.getAllowedRaw();
+                }
+            }
+        } else {
+            for (Role role : member.getUnsortedRoles()) {
+                override = permsChannel.getPermissionOverride(role);
+                if (override != null) {
+                    // important to update role cascade not others
+                    denyRole |= override.getDeniedRaw();
+                    allowRole |= override.getAllowedRaw();
+                }
             }
         }
         // Override the raw values of public role then apply role cascade

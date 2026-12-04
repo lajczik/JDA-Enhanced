@@ -16,11 +16,7 @@
 
 package net.dv8tion.jda.internal.utils.requestbody;
 
-import io.netty.buffer.ByteBuf;
-import io.netty.buffer.ByteBufAllocator;
-import io.netty.buffer.CompositeByteBuf;
-import io.netty.buffer.Unpooled;
-import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.buffer.*;
 import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.util.IllegalReferenceCountException;
 import io.netty.util.ReferenceCountUtil;
@@ -37,7 +33,6 @@ import java.lang.invoke.VarHandle;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 
 import javax.annotation.Nonnull;
@@ -45,29 +40,48 @@ import javax.annotation.Nullable;
 
 public class MultipartBody extends RequestBody implements ReferenceCounted, Closeable {
     private static final VarHandle REF_CNT_HANDLE;
+    private static final VarHandle CLOSED_HANDLE;
     private static final ByteBuf CRLF_BUF =
-            Unpooled.unreleasableBuffer(Unpooled.wrappedBuffer("\r\n".getBytes(StandardCharsets.UTF_8)));
-    private static final ByteBuf DASHDASH_BUF =
-            Unpooled.unreleasableBuffer(Unpooled.wrappedBuffer("--".getBytes(StandardCharsets.UTF_8)));
+            Unpooled.unreleasableBuffer(Unpooled.wrappedBuffer("\r\n".getBytes(StandardCharsets.US_ASCII)));
 
     static {
         try {
-            REF_CNT_HANDLE = MethodHandles.lookup().findVarHandle(MultipartBody.class, "refCnt", int.class);
+            MethodHandles.Lookup lookup = MethodHandles.lookup();
+            REF_CNT_HANDLE = lookup.findVarHandle(MultipartBody.class, "refCnt", int.class);
+            CLOSED_HANDLE = lookup.findVarHandle(MultipartBody.class, "closed", int.class);
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
     }
 
     private final String boundary;
-    private final ByteBuf boundaryBuf;
+    private final ByteBuf trailerBuf;
     private final List<Part> parts;
     private volatile int refCnt = 1;
+
+    @SuppressWarnings("unused")
+    private volatile int closed = 0;
 
     private MultipartBody(String boundary, List<Part> parts) {
         this.boundary = boundary;
         this.parts = List.copyOf(parts);
-        this.boundaryBuf =
-                Unpooled.unreleasableBuffer(Unpooled.wrappedBuffer(boundary.getBytes(StandardCharsets.UTF_8)));
+        int boundaryBytes = ByteBufUtil.utf8Bytes(boundary);
+        int trailerLen = 6 + boundaryBytes;
+        ByteBuf trailer = Unpooled.buffer(trailerLen, trailerLen);
+        trailer.writeByte('-').writeByte('-');
+        writeUtf8Exact(trailer, boundary, boundaryBytes);
+        trailer.writeByte('-').writeByte('-').writeByte('\r').writeByte('\n');
+        this.trailerBuf = Unpooled.unreleasableBuffer(trailer);
+    }
+
+    private static void writeUtf8Exact(ByteBuf buf, String s, int byteLen) {
+        if (byteLen == s.length()) {
+            for (int i = 0; i < byteLen; i++) {
+                buf.writeByte(s.charAt(i));
+            }
+        } else {
+            ByteBufUtil.reserveAndWriteUtf8(buf, s, byteLen);
+        }
     }
 
     private void checkOpen() {
@@ -109,10 +123,7 @@ public class MultipartBody extends RequestBody implements ReferenceCounted, Clos
             }
             total += part.headerBuf.readableBytes() + bodyLength + CRLF_BUF.readableBytes();
         }
-        total += DASHDASH_BUF.readableBytes()
-                + boundaryBuf.readableBytes()
-                + DASHDASH_BUF.readableBytes()
-                + CRLF_BUF.readableBytes();
+        total += trailerBuf.readableBytes();
         return total;
     }
 
@@ -121,7 +132,7 @@ public class MultipartBody extends RequestBody implements ReferenceCounted, Clos
     public ByteBuf getByteBuf(@Nonnull ByteBufAllocator allocator) throws IOException {
         Checks.notNull(allocator, "ByteBufAllocator");
         checkOpen();
-        int maxComponents = Math.max(16, parts.size() * 3 + 4);
+        int maxComponents = Math.max(8, parts.size() * 3 + 1);
         CompositeByteBuf composite = allocator.compositeBuffer(maxComponents);
         try {
             for (Part part : parts) {
@@ -129,10 +140,7 @@ public class MultipartBody extends RequestBody implements ReferenceCounted, Clos
                 composite.addComponent(true, part.body.getByteBuf(allocator));
                 composite.addComponent(true, CRLF_BUF.retainedDuplicate());
             }
-            composite.addComponent(true, DASHDASH_BUF.retainedDuplicate());
-            composite.addComponent(true, boundaryBuf.retainedDuplicate());
-            composite.addComponent(true, DASHDASH_BUF.retainedDuplicate());
-            composite.addComponent(true, CRLF_BUF.retainedDuplicate());
+            composite.addComponent(true, trailerBuf.retainedDuplicate());
             return composite;
         } catch (Throwable t) {
             composite.release();
@@ -153,10 +161,7 @@ public class MultipartBody extends RequestBody implements ReferenceCounted, Clos
             part.body.writeTo(out);
             CRLF_BUF.getBytes(CRLF_BUF.readerIndex(), out, CRLF_BUF.readableBytes());
         }
-        DASHDASH_BUF.getBytes(DASHDASH_BUF.readerIndex(), out, DASHDASH_BUF.readableBytes());
-        boundaryBuf.getBytes(boundaryBuf.readerIndex(), out, boundaryBuf.readableBytes());
-        DASHDASH_BUF.getBytes(DASHDASH_BUF.readerIndex(), out, DASHDASH_BUF.readableBytes());
-        CRLF_BUF.getBytes(CRLF_BUF.readerIndex(), out, CRLF_BUF.readableBytes());
+        trailerBuf.getBytes(trailerBuf.readerIndex(), out, trailerBuf.readableBytes());
     }
 
     @Override
@@ -164,14 +169,12 @@ public class MultipartBody extends RequestBody implements ReferenceCounted, Clos
         Checks.notNull(buffer, "ByteBuf");
         checkOpen();
         for (Part part : parts) {
-            buffer.writeBytes(part.headerBuf.duplicate());
+            ByteBuf hdr = part.headerBuf;
+            buffer.writeBytes(hdr, hdr.readerIndex(), hdr.readableBytes());
             part.body.writeTo(buffer);
-            buffer.writeBytes(CRLF_BUF.duplicate());
+            buffer.writeBytes(CRLF_BUF, CRLF_BUF.readerIndex(), CRLF_BUF.readableBytes());
         }
-        buffer.writeBytes(DASHDASH_BUF.duplicate());
-        buffer.writeBytes(boundaryBuf.duplicate());
-        buffer.writeBytes(DASHDASH_BUF.duplicate());
-        buffer.writeBytes(CRLF_BUF.duplicate());
+        buffer.writeBytes(trailerBuf, trailerBuf.readerIndex(), trailerBuf.readableBytes());
     }
 
     @Override
@@ -248,7 +251,7 @@ public class MultipartBody extends RequestBody implements ReferenceCounted, Clos
 
     @Override
     public void close() {
-        if (refCnt > 0) {
+        if (CLOSED_HANDLE.compareAndSet(this, 0, 1) && refCnt > 0) {
             release();
         }
     }
@@ -282,27 +285,45 @@ public class MultipartBody extends RequestBody implements ReferenceCounted, Clos
                 @Nullable String filename,
                 @Nullable MediaType bodyType,
                 @Nonnull String boundary) {
-            StringBuilder sb = new StringBuilder();
-            sb.append("--").append(boundary).append("\r\n");
-            sb.append(HttpHeaderNames.CONTENT_DISPOSITION)
-                    .append(": ")
-                    .append(HttpHeaderValues.FORM_DATA)
-                    .append("; name=\"")
-                    .append(name)
-                    .append('"');
+            int boundaryBytes = ByteBufUtil.utf8Bytes(boundary);
+            int nameBytes = ByteBufUtil.utf8Bytes(name);
+            int filenameBytes = filename != null ? ByteBufUtil.utf8Bytes(filename) : 0;
+            String typeVal = bodyType != null ? bodyType.getValue() : null;
+            int typeBytes = typeVal != null ? ByteBufUtil.utf8Bytes(typeVal) : 0;
+            int exact = 2
+                    + boundaryBytes
+                    + 40
+                    + nameBytes
+                    + 1
+                    + (filename != null ? 13 + filenameBytes + 1 : 0)
+                    + 2
+                    + (typeVal != null ? 14 + typeBytes + 2 : 0)
+                    + 2;
+            ByteBuf buf = Unpooled.buffer(exact, exact);
+            buf.writeByte('-').writeByte('-');
+            writeUtf8Exact(buf, boundary, boundaryBytes);
+            writeAscii(buf, "\r\nContent-Disposition: form-data; name=\"");
+            writeUtf8Exact(buf, name, nameBytes);
+            buf.writeByte('"');
             if (filename != null) {
-                sb.append("; filename=\"").append(filename).append('"');
+                writeAscii(buf, "; filename=\"");
+                writeUtf8Exact(buf, filename, filenameBytes);
+                buf.writeByte('"');
             }
-            sb.append("\r\n");
-            if (bodyType != null) {
-                sb.append(HttpHeaderNames.CONTENT_TYPE)
-                        .append(": ")
-                        .append(bodyType.getValue())
-                        .append("\r\n");
+            buf.writeByte('\r').writeByte('\n');
+            if (typeVal != null) {
+                writeAscii(buf, "Content-Type: ");
+                writeUtf8Exact(buf, typeVal, typeBytes);
+                buf.writeByte('\r').writeByte('\n');
             }
-            sb.append("\r\n");
-            return Unpooled.unreleasableBuffer(
-                    Unpooled.wrappedBuffer(sb.toString().getBytes(StandardCharsets.UTF_8)));
+            buf.writeByte('\r').writeByte('\n');
+            return Unpooled.unreleasableBuffer(buf);
+        }
+
+        private static void writeAscii(ByteBuf buf, String ascii) {
+            for (int i = 0, n = ascii.length(); i < n; i++) {
+                buf.writeByte(ascii.charAt(i));
+            }
         }
 
         @Nonnull
@@ -323,10 +344,10 @@ public class MultipartBody extends RequestBody implements ReferenceCounted, Clos
 
     public static class Builder {
         private final String boundary;
-        private final List<Part> parts = new ArrayList<>();
+        private final List<Part> parts = new ArrayList<>(4);
 
         public Builder() {
-            this(UUID.randomUUID()
+            this(Long.toHexString(ThreadLocalRandom.current().nextLong())
                     + Long.toHexString(ThreadLocalRandom.current().nextLong()));
         }
 

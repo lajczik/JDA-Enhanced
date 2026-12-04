@@ -45,6 +45,7 @@ public class ThreadingConfig {
     private boolean shutdownGatewayPool;
     private boolean shutdownCallbackPool;
     private boolean shutdownEventPool;
+    private boolean directEventHandling;
     private boolean shutdownAudioPool;
 
     public ThreadingConfig() {
@@ -102,6 +103,7 @@ public class ThreadingConfig {
     public void setEventPool(@Nullable ExecutorService executor, boolean shutdown) {
         this.eventPool = executor;
         this.shutdownEventPool = shutdown;
+        this.directEventHandling = (executor == null);
     }
 
     public void setAudioPool(@Nullable ScheduledExecutorService executor, boolean shutdown) {
@@ -137,16 +139,16 @@ public class ThreadingConfig {
     }
 
     public void shutdownRequester() {
-        if (shutdownRateLimitScheduler) {
+        if (shutdownRateLimitScheduler && rateLimitScheduler != null) {
             rateLimitScheduler.shutdown();
         }
-        if (shutdownRateLimitElastic) {
+        if (shutdownRateLimitElastic && rateLimitElastic != null) {
             rateLimitElastic.shutdown();
         }
     }
 
     public void shutdownNow() {
-        if (shutdownCallbackPool) {
+        if (shutdownCallbackPool && callbackPool != null) {
             callbackPool.shutdownNow();
             if (callbackScheduler != null) {
                 callbackScheduler.dispose();
@@ -155,10 +157,10 @@ public class ThreadingConfig {
         if (shutdownGatewayPool && gatewayPool != null) {
             gatewayPool.shutdownNow();
         }
-        if (shutdownRateLimitScheduler) {
+        if (shutdownRateLimitScheduler && rateLimitScheduler != null) {
             rateLimitScheduler.shutdownNow();
         }
-        if (shutdownRateLimitElastic) {
+        if (shutdownRateLimitElastic && rateLimitElastic != null) {
             rateLimitElastic.shutdownNow();
         }
         if (shutdownEventPool && eventPool != null) {
@@ -250,7 +252,7 @@ public class ThreadingConfig {
         if (this.rateLimitElastic == null) {
             this.rateLimitElastic = newVirtualThreadExecutor(identifier.get() + " RateLimit-Elastic");
         }
-        if (this.eventPool == null) {
+        if (this.eventPool == null && !this.directEventHandling) {
             this.eventPool = newVirtualThreadExecutor(identifier.get() + " Event");
             this.shutdownEventPool = true;
         }

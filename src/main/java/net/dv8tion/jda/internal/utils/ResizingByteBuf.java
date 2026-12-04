@@ -77,7 +77,7 @@ public class ResizingByteBuf implements AutoCloseable {
     @Nonnull
     public ResizingByteBuf prepareWrite(int capacity) {
         ByteBuf buf = this.buffer;
-        if (buf == null || buf.capacity() < capacity) {
+        if (buf == null || buf.refCnt() > 1 || buf.isReadOnly() || !buf.isDirect() || buf.capacity() < capacity) {
             ByteBuf newBuf = allocator.directBuffer(capacity);
             release();
             this.buffer = newBuf;
@@ -93,7 +93,17 @@ public class ResizingByteBuf implements AutoCloseable {
         if (buf == null) {
             this.buffer = allocator.directBuffer(capacity);
         } else if (buf.writableBytes() < capacity) {
-            buf.ensureWritable(capacity);
+            if (capacity > buf.maxWritableBytes()) {
+                long doubled = (long) buf.capacity() * 2L;
+                long needed = (long) buf.readableBytes() + capacity;
+                int nextCapacity = (int) Math.min(Integer.MAX_VALUE - 8L, Math.max(doubled, needed));
+                ByteBuf expanded = allocator.directBuffer(nextCapacity);
+                expanded.writeBytes(buf, buf.readerIndex(), buf.readableBytes());
+                release();
+                this.buffer = expanded;
+            } else {
+                buf.ensureWritable(capacity);
+            }
         }
         return this;
     }

@@ -20,6 +20,7 @@ import com.google.errorprone.annotations.FormatMethod;
 import com.google.errorprone.annotations.FormatString;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.components.Component;
+import net.dv8tion.jda.api.components.utils.ComponentIterator;
 import net.dv8tion.jda.api.components.utils.ComponentPathIterator;
 import net.dv8tion.jda.api.entities.IPermissionHolder;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
@@ -32,13 +33,9 @@ import org.intellij.lang.annotations.PrintFormat;
 import org.jetbrains.annotations.Contract;
 
 import java.time.Duration;
-import java.util.Arrays;
-import java.util.Collection;
-import java.util.EnumSet;
-import java.util.Map;
+import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
-import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -136,7 +133,15 @@ public class Checks {
     @Contract("null, _ -> fail")
     public static void noneNull(Collection<?> argument, String name) {
         notNull(argument, name);
-        argument.forEach(it -> notNull(it, name));
+        if (argument instanceof List<?> list && argument instanceof RandomAccess) {
+            for (int i = 0, n = list.size(); i < n; i++) {
+                notNull(list.get(i), name);
+            }
+            return;
+        }
+        for (Object it : argument) {
+            notNull(it, name);
+        }
     }
 
     @Contract("null, _ -> fail")
@@ -150,19 +155,43 @@ public class Checks {
     @Contract("null, _ -> fail")
     public static <T extends CharSequence> void noneEmpty(Collection<T> argument, String name) {
         notNull(argument, name);
-        argument.forEach(it -> notEmpty(it, name));
+        if (argument instanceof List<T> list && argument instanceof RandomAccess) {
+            for (int i = 0, n = list.size(); i < n; i++) {
+                notEmpty(list.get(i), name);
+            }
+            return;
+        }
+        for (T it : argument) {
+            notEmpty(it, name);
+        }
     }
 
     @Contract("null, _ -> fail")
     public static <T extends CharSequence> void noneBlank(Collection<T> argument, String name) {
         notNull(argument, name);
-        argument.forEach(it -> notBlank(it, name));
+        if (argument instanceof List<T> list && argument instanceof RandomAccess) {
+            for (int i = 0, n = list.size(); i < n; i++) {
+                notBlank(list.get(i), name);
+            }
+            return;
+        }
+        for (T it : argument) {
+            notBlank(it, name);
+        }
     }
 
     @Contract("null, _ -> fail")
     public static <T extends CharSequence> void noneContainBlanks(Collection<T> argument, String name) {
         notNull(argument, name);
-        argument.forEach(it -> noWhitespace(it, name));
+        if (argument instanceof List<T> list && argument instanceof RandomAccess) {
+            for (int i = 0, n = list.size(); i < n; i++) {
+                noWhitespace(list.get(i), name);
+            }
+            return;
+        }
+        for (T it : argument) {
+            noWhitespace(it, name);
+        }
     }
 
     public static void inRange(String input, int min, int max, String name) {
@@ -235,21 +264,36 @@ public class Checks {
 
     public static void notLonger(Duration duration, Duration maxDuration, TimeUnit resolutionUnit, String name) {
         notNull(duration, name);
-        check(
-                duration.compareTo(maxDuration) <= 0,
-                "%s may not be longer than %s. Provided: %s",
-                name,
-                JDALogger.getLazyString(() -> Helpers.durationToString(maxDuration, resolutionUnit)),
-                JDALogger.getLazyString(() -> Helpers.durationToString(duration, resolutionUnit)));
+        if (duration.compareTo(maxDuration) > 0) {
+            throw new IllegalArgumentException(Helpers.format(
+                    "%s may not be longer than %s. Provided: %s",
+                    name,
+                    Helpers.durationToString(maxDuration, resolutionUnit),
+                    Helpers.durationToString(duration, resolutionUnit)));
+        }
     }
 
     // Unique streams checks
 
     @SuppressWarnings("FormatStringAnnotation")
     public static <T> void checkUnique(Stream<T> stream, String format, BiFunction<Long, T, Object[]> getArgs) {
-        Map<T, Long> counts = stream.collect(Collectors.groupingBy(Function.identity(), Collectors.counting()));
-        for (Map.Entry<T, Long> entry : counts.entrySet()) {
-            if (entry.getValue() > 1) {
+        Set<T> seen = new HashSet<>();
+        Map<T, Long> duplicates = null;
+        Iterator<T> iterator = stream.iterator();
+        while (iterator.hasNext()) {
+            T item = iterator.next();
+            if (!seen.add(item)) {
+                if (duplicates == null) {
+                    duplicates = new HashMap<>(4);
+                    duplicates.put(item, 2L);
+                } else {
+                    Long count = duplicates.get(item);
+                    duplicates.put(item, count == null ? 2L : count + 1L);
+                }
+            }
+        }
+        if (duplicates != null) {
+            for (Map.Entry<T, Long> entry : duplicates.entrySet()) {
                 Object[] args = getArgs.apply(entry.getValue(), entry.getKey());
                 throw new IllegalArgumentException(Helpers.format(format, args));
             }
@@ -258,8 +302,19 @@ public class Checks {
 
     public static void checkComponents(
             String errorMessage, Collection<? extends Component> components, Predicate<Component> predicate) {
-        StringBuilder sb = new StringBuilder();
+        boolean allValid = true;
+        ComponentIterator iterator = ComponentIterator.create(components);
+        while (iterator.hasNext()) {
+            if (!predicate.test(iterator.next())) {
+                allValid = false;
+                break;
+            }
+        }
+        if (allValid) {
+            return;
+        }
 
+        StringBuilder sb = new StringBuilder();
         ComponentPathIterator.createStream("root", components)
                 .filter(c -> !predicate.test(c.getComponent()))
                 .forEach(c -> sb.append(" - ").append(c.getPath()).append("\n"));

@@ -19,7 +19,6 @@ package net.dv8tion.jda.internal.utils;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 public class EncodingUtil {
     private static final Pattern CODEPOINT_SPLIT_PATTERN = Pattern.compile("\\s*U\\+\\s*");
@@ -132,9 +131,14 @@ public class EncodingUtil {
     }
 
     public static String encodeCodepoints(String unicode) {
-        return unicode.codePoints()
-                .mapToObj(code -> "U+" + Integer.toHexString(code))
-                .collect(Collectors.joining());
+        int len = unicode.length();
+        StringBuilder sb = new StringBuilder(len * 4);
+        for (int i = 0; i < len; ) {
+            int code = unicode.codePointAt(i);
+            sb.append("U+").append(Integer.toHexString(code));
+            i += Character.charCount(code);
+        }
+        return sb.toString();
     }
 
     private static String decodeCodepoint(String hex, int radix) {

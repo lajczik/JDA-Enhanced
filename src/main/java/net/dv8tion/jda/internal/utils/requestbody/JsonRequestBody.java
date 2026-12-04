@@ -19,12 +19,12 @@ package net.dv8tion.jda.internal.utils.requestbody;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufInputStream;
+import io.netty.buffer.Unpooled;
 import net.dv8tion.jda.api.exceptions.ParsingException;
 import net.dv8tion.jda.api.utils.MediaType;
 import net.dv8tion.jda.internal.utils.Checks;
 import net.dv8tion.jda.internal.utils.SerializationUtil;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -37,6 +37,7 @@ import javax.annotation.Nullable;
  */
 public class JsonRequestBody extends RequestBody {
     private final Object data;
+    private volatile byte[] cachedBytes;
 
     public JsonRequestBody(@Nonnull Object data) {
         Checks.notNull(data, "Data");
@@ -56,23 +57,37 @@ public class JsonRequestBody extends RequestBody {
 
     @Override
     public long contentLength() throws IOException {
-        ByteBuf buf = getByteBuf();
-        try {
-            return buf.readableBytes();
-        } finally {
-            buf.release();
+        byte[] bytes = cachedBytes;
+        if (bytes == null) {
+            bytes = SerializationUtil.toJson(data);
+            cachedBytes = bytes;
         }
+        return bytes.length;
     }
 
     @Override
     public void writeTo(@Nonnull OutputStream out) {
         Checks.notNull(out, "OutputStream");
+        byte[] bytes = cachedBytes;
+        if (bytes != null) {
+            try {
+                out.write(bytes);
+                return;
+            } catch (IOException e) {
+                throw new ParsingException("Failed to write JSON body", e);
+            }
+        }
         SerializationUtil.writeJson(out, data);
     }
 
     @Override
     public void writeTo(@Nonnull ByteBuf target) throws ParsingException {
         Checks.notNull(target, "ByteBuf");
+        byte[] bytes = cachedBytes;
+        if (bytes != null) {
+            target.writeBytes(bytes);
+            return;
+        }
         SerializationUtil.writeJson(target, data);
     }
 
@@ -80,25 +95,43 @@ public class JsonRequestBody extends RequestBody {
     @Override
     public ByteBuf getByteBuf(@Nonnull ByteBufAllocator allocator) throws ParsingException {
         Checks.notNull(allocator, "ByteBufAllocator");
+        byte[] bytes = cachedBytes;
+        if (Thread.currentThread().isVirtual()) {
+            // Virtual threads lack Netty PoolThreadLocalCache fast paths and trigger arena lock contention
+            return Unpooled.wrappedBuffer(bytes != null ? bytes : SerializationUtil.toJson(data));
+        }
+        if (bytes != null) {
+            ByteBuf buf = allocator.buffer(bytes.length);
+            buf.writeBytes(bytes);
+            return buf;
+        }
         ByteBuf buf = allocator.buffer();
         try {
             SerializationUtil.writeJson(buf, data);
             return buf;
-        } catch (Exception e) {
+        } catch (Throwable t) {
             buf.release();
-            throw new ParsingException("Failed to serialize JSON body", e);
+            if (t instanceof ParsingException ex) {
+                throw ex;
+            }
+            if (t instanceof Error err) {
+                throw err;
+            }
+            throw new ParsingException(
+                    "Failed to serialize JSON body", t instanceof Exception ex ? ex : new RuntimeException(t));
         }
     }
 
     @Nonnull
     @Override
     public byte[] toBytes() throws ParsingException {
-        try (ByteArrayOutputStream stream = new ByteArrayOutputStream()) {
-            SerializationUtil.writeJson(stream, data);
-            return stream.toByteArray();
-        } catch (Exception e) {
-            throw new ParsingException("Failed to serialize JSON body", e);
+        byte[] bytes = cachedBytes;
+        if (bytes != null) {
+            return bytes.clone();
         }
+        bytes = SerializationUtil.toJson(data);
+        cachedBytes = bytes;
+        return bytes.clone();
     }
 
     @Nonnull

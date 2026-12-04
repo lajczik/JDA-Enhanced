@@ -58,7 +58,7 @@ public class JDALogger {
 
     private static final MethodHandle fallbackLoggerConstructor;
     private static final Map<String, Logger> LOGS = new HashMap<>();
-    private static boolean disableFallback = Boolean.getBoolean(DISABLE_FALLBACK_PROPERTY_NAME);
+    private static volatile boolean disableFallback = Boolean.getBoolean(DISABLE_FALLBACK_PROPERTY_NAME);
 
     static {
         boolean hasLoggerImpl = false;

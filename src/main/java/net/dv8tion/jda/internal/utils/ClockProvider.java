@@ -23,7 +23,7 @@ import java.time.ZoneOffset;
 import javax.annotation.Nonnull;
 
 public class ClockProvider {
-    private static Clock fixedTime = null;
+    private static volatile Clock fixedTime = null;
 
     @Nonnull
     public static Clock getClock() {

@@ -28,7 +28,8 @@ public enum ConfigFlag {
     MDC_CONTEXT(true),
     AUTO_RECONNECT(true),
     LAZY_MESSAGES(false),
-    STRING_DEDUPLICATION(true);
+    STRING_DEDUPLICATION(false),
+    LAZY_PARSING(false);
 
     private final boolean isDefault;
 

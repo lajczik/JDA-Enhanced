@@ -23,6 +23,7 @@ import net.dv8tion.jda.api.entities.channel.attribute.IPositionableChannel;
 import net.dv8tion.jda.api.entities.channel.concrete.Category;
 import net.dv8tion.jda.api.entities.channel.concrete.ThreadChannel;
 import net.dv8tion.jda.api.entities.channel.middleman.GuildChannel;
+import net.dv8tion.jda.api.entities.channel.unions.IThreadContainerUnion;
 
 import java.util.EnumSet;
 
@@ -65,60 +66,67 @@ public class ChannelUtil {
         ThreadChannel otherThread = b instanceof ThreadChannel thread ? thread : null;
 
         if (thisThread != null && otherThread == null) {
+            IThreadContainerUnion thisParentChannel = thisThread.getParentChannel();
             // Thread should be below its parent
-            if (thisThread.getParentChannel().getIdLong() == b.getIdLong()) {
+            if (thisParentChannel.getIdLong() == b.getIdLong()) {
                 return 1;
             }
             // Otherwise compare parents
-            return thisThread.getParentChannel().compareTo(b);
+            return thisParentChannel.compareTo(b);
         }
         if (thisThread == null && otherThread != null) {
+            IThreadContainerUnion otherParentChannel = otherThread.getParentChannel();
             // Thread should be below its parent
-            if (otherThread.getParentChannel().getIdLong() == a.getIdLong()) {
+            if (otherParentChannel.getIdLong() == a.getIdLong()) {
                 return -1;
             }
             // Otherwise compare parents
-            return a.compareTo(otherThread.getParentChannel());
+            return a.compareTo(otherParentChannel);
         }
         if (thisThread != null) {
+            IThreadContainerUnion thisParentChannel = thisThread.getParentChannel();
+            IThreadContainerUnion otherParentChannel = otherThread.getParentChannel();
             // If they are threads on the same channel
-            if (thisThread.getParentChannel().getIdLong()
-                    == otherThread.getParentChannel().getIdLong()) {
+            if (thisParentChannel.getIdLong() == otherParentChannel.getIdLong()) {
                 return Long.compare(b.getIdLong(), a.getIdLong()); // threads are ordered ascending by age
                 // If they are threads on different channels
             }
-            return thisThread.getParentChannel().compareTo(otherThread.getParentChannel());
+            return thisParentChannel.compareTo(otherParentChannel);
         }
 
-        // Check category positions
-        Category thisParent = a instanceof ICategorizableChannel cat ? cat.getParentCategory() : null;
-        Category otherParent = b instanceof ICategorizableChannel cat ? cat.getParentCategory() : null;
+        // Check category positions without resolving Category objects when parent IDs match (e.g. both 0L)
+        long thisParentId = a instanceof ICategorizableChannel cat ? cat.getParentCategoryIdLong() : 0L;
+        long otherParentId = b instanceof ICategorizableChannel cat ? cat.getParentCategoryIdLong() : 0L;
+        if (thisParentId != otherParentId) {
+            Category thisParent = thisParentId != 0L ? ((ICategorizableChannel) a).getParentCategory() : null;
+            Category otherParent = otherParentId != 0L ? ((ICategorizableChannel) b).getParentCategory() : null;
 
-        if (thisParent != null && otherParent == null) {
-            if (b instanceof Category) {
-                // The other channel is the parent category of this channel
-                if (b.getIdLong() == thisParent.getIdLong()) {
-                    return 1;
+            if (thisParent != null && otherParent == null) {
+                if (b instanceof Category) {
+                    // The other channel is the parent category of this channel
+                    if (b.getIdLong() == thisParent.getIdLong()) {
+                        return 1;
+                    }
+                    // The other channel is another category
+                    return thisParent.compareTo(b);
                 }
-                // The other channel is another category
-                return thisParent.compareTo(b);
+                return 1;
             }
-            return 1;
-        }
-        if (thisParent == null && otherParent != null) {
-            if (a instanceof Category) {
-                // This channel is parent of other channel
-                if (a.getIdLong() == otherParent.getIdLong()) {
-                    return -1;
+            if (thisParent == null && otherParent != null) {
+                if (a instanceof Category) {
+                    // This channel is parent of other channel
+                    if (a.getIdLong() == otherParent.getIdLong()) {
+                        return -1;
+                    }
+                    // This channel is a category higher than the other channel's parent category
+                    return a.compareTo(otherParent); // safe use of recursion since no circular parents exist
                 }
-                // This channel is a category higher than the other channel's parent category
-                return a.compareTo(otherParent); // safe use of recursion since no circular parents exist
+                return -1;
             }
-            return -1;
-        }
-        // Both channels are in different categories, compare the categories instead
-        if (thisParent != null && !thisParent.equals(otherParent)) {
-            return thisParent.compareTo(otherParent);
+            // Both channels are in different categories, compare the categories instead
+            if (thisParent != null && !thisParent.equals(otherParent)) {
+                return thisParent.compareTo(otherParent);
+            }
         }
 
         // Check sort bucket (text/message is above audio)

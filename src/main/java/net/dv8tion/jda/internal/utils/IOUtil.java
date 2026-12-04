@@ -62,7 +62,8 @@ public class IOUtil {
         if (params == null || params.length == 0) {
             return base;
         }
-        StringBuilder builder = new StringBuilder(base);
+        StringBuilder builder = new StringBuilder(base.length() + params.length * 16);
+        builder.append(base);
         int queryStart = base.indexOf('?');
         if (queryStart == -1) {
             builder.append('?');
@@ -70,14 +71,45 @@ public class IOUtil {
             builder.append('&');
         }
 
+        Checks.check((params.length & 1) == 0, "Query parameters must be provided in key/value pairs");
         for (int i = 0; i < params.length; i += 2) {
-            builder.append(params[i])
-                    .append('=')
-                    .append(URLEncoder.encode(String.valueOf(params[i + 1]), StandardCharsets.UTF_8))
-                    .append('&');
+            builder.append(params[i]).append('=');
+            Object valObj = params[i + 1];
+            if (valObj instanceof Integer n) {
+                builder.append(n.intValue());
+            } else if (valObj instanceof Long n) {
+                builder.append(n.longValue());
+            } else if (valObj instanceof Number) {
+                builder.append(valObj);
+            } else {
+                String valStr = String.valueOf(valObj);
+                if (isUnreservedAscii(valStr)) {
+                    builder.append(valStr);
+                } else {
+                    builder.append(URLEncoder.encode(valStr, StandardCharsets.UTF_8));
+                }
+            }
+            builder.append('&');
         }
         builder.setLength(builder.length() - 1);
         return builder.toString();
+    }
+
+    private static boolean isUnreservedAscii(String s) {
+        for (int i = 0, n = s.length(); i < n; i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-'
+                    || c == '_'
+                    || c == '.'
+                    || c == '*';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -155,12 +187,27 @@ public class IOUtil {
         Checks.notNull(allocator, "ByteBufAllocator");
         if (stream instanceof FileInputStream fis) {
             FileChannel channel = fis.getChannel();
-            long size = channel.size();
-            if (size <= Integer.MAX_VALUE) {
-                int length = (int) size;
+            long pos = -1;
+            long remainingLong = -1;
+            try {
+                pos = channel.position();
+                remainingLong = channel.size() - pos;
+            } catch (IOException ignored) {
+                // Non-seekable FileInputStream (pipe/stdin/socket) falls back to buffered stream read below
+            }
+            if (remainingLong > 0 && remainingLong <= Integer.MAX_VALUE) {
+                int length = (int) remainingLong;
                 ByteBuf buf = allocator.buffer(length);
                 try {
-                    buf.writeBytes(channel, 0, length);
+                    int left = length;
+                    while (left > 0) {
+                        int read = buf.writeBytes(channel, pos, left);
+                        if (read <= 0) {
+                            break;
+                        }
+                        pos += read;
+                        left -= read;
+                    }
                     return buf;
                 } catch (Throwable t) {
                     buf.release();
@@ -175,10 +222,33 @@ public class IOUtil {
             available = stream.available();
         } catch (IOException ignored) {
         }
-        int initialCapacity = Math.max(8192, available);
+        int initialCapacity = available > 0 ? Math.max(256, available) : 4096;
         ByteBuf buf = allocator.buffer(initialCapacity);
         try {
-            while (buf.writeBytes(stream, 8192) > 0) {}
+            if (buf.hasArray()) {
+                int minChunk = 1024;
+                int n;
+                while (true) {
+                    buf.ensureWritable(minChunk);
+                    int writerIdx = buf.writerIndex();
+                    n = stream.read(buf.array(), buf.arrayOffset() + writerIdx, buf.writableBytes());
+                    if (n == -1) {
+                        break;
+                    }
+                    if (n > 0) {
+                        buf.writerIndex(writerIdx + n);
+                    }
+                }
+                return buf;
+            }
+            int scratchLen = available > 0 ? Math.min(4096, available) : 4096;
+            byte[] scratch = new byte[scratchLen];
+            int n;
+            while ((n = stream.read(scratch)) != -1) {
+                if (n > 0) {
+                    buf.writeBytes(scratch, 0, n);
+                }
+            }
             return buf;
         } catch (Throwable t) {
             buf.release();
@@ -204,7 +274,16 @@ public class IOUtil {
         try (FileChannel channel = FileChannel.open(path, options)) {
             ByteBuf buf = allocator.buffer(length);
             try {
-                buf.writeBytes(channel, 0, length);
+                long pos = 0;
+                int left = length;
+                while (left > 0) {
+                    int read = buf.writeBytes(channel, pos, left);
+                    if (read <= 0) {
+                        break;
+                    }
+                    pos += read;
+                    left -= read;
+                }
                 return buf;
             } catch (Throwable t) {
                 buf.release();
