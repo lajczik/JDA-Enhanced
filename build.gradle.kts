@@ -59,28 +59,21 @@ plugins {
 val exampleJavaVersion = JavaLanguageVersion.of(25)
 val libraryJavaVersion = JavaLanguageVersion.of(21)
 group = "io.github.lajczik"
-version = "6.7.0"
+version = "6.7.1"
 
 projectEnvironment {
-    version = Version(major = "6", minor = "7", revision = "0", classifier = null)
+    version = Version(major = "6", minor = "7", revision = "1", classifier = null)
 }
 
 artifactFilters {
     opusExclusions.addAll(
-        "club.minnced:opus-java",
-        "club.minnced:opus-java-api",
-        "club.minnced:opus-java-natives",
-        "net.java.dev.jna:jna",
-        "tomp2p:opus-wrapper",
-    )
-    additionalAudioExclusions.addAll(
-        "com.google.crypto.tink:tink",
-        "com.google.protobuf:protobuf-java",
-        "com.google.code.gson:gson",
+        "io.github.lajczik:opus4j",
     )
     nettyExclusions.addAll(
         "io.netty:netty-transport-classes-epoll",
         "io.netty:netty-transport-native-epoll",
+        "io.netty:netty-transport-classes-io_uring",
+        "io.netty:netty-transport-native-io_uring",
         "com.github.luben:zstd-jni",
         // Reactor Netty transitive modules unused by JDA
         "io.netty:netty-handler-proxy",
@@ -88,7 +81,6 @@ artifactFilters {
         "io.netty:netty-codec-http2",
     )
 }
-
 
 apiModelGenerator {
     outputDirectory = layout.buildDirectory.dir("generated/rest-api-models")
@@ -189,6 +181,7 @@ val examplesImplementation = configurations.getByName("examplesImplementation") 
 
 repositories {
     mavenCentral()
+    mavenLocal()
 }
 
 dependencies {
@@ -215,40 +208,31 @@ dependencies {
     api(libs.netty.transport.classes.epoll)
     api(variantOf(libs.netty.transport.native.epoll) { classifier("linux-x86_64") })
     api(variantOf(libs.netty.transport.native.epoll) { classifier("linux-aarch_64") })
+    api(libs.netty.transport.classes.io.uring)
+    api(variantOf(libs.netty.transport.native.io.uring) { classifier("linux-x86_64") })
+    api(variantOf(libs.netty.transport.native.io.uring) { classifier("linux-aarch_64") })
     compileOnly(libs.netty.transport.classes.kqueue)
 
     //Decompression Support
     api(libs.zstd)
 
-    //Opus library support
-    api(libs.opus)
-
-    //we use this only together with opus-java
-    // if that dependency is excluded it also doesn't need jna anymore
-    // since jna is a transitive runtime dependency of opus-java we don't include it explicitly as dependency
-    compileOnly(libs.jna)
+    //Opus library support (opus4j: JNI on Java 21, FFM on Java 22+ via Multi-Release JAR)
+    api(libs.opus4j)
 
     /* Internal dependencies */
 
     //General Utility
     api(libs.fastutil)
-    api(libs.nanojson)
     compileOnly(libs.bundles.jackson3)
     compileOnly(libs.bundles.jackson2)
-
-    //Audio crypto libraries
-    implementation(libs.tink) {
-        exclude(group = "com.google.protobuf", module = "protobuf-java")
-        exclude(group = "com.google.code.gson", module = "gson")
-        exclude(group = "com.google.code.findbugs", module = "jsr305")
-        exclude(group = "com.google.errorprone", module = "error_prone_annotations")
-    }
+    compileOnly(libs.fastjson2)
 
     examplesImplementation(libs.jdave)
 
     testImplementation(libs.bundles.junit)
     testImplementation(libs.bundles.jackson3)
     testImplementation(libs.bundles.jackson2)
+    testImplementation(libs.fastjson2)
     testImplementation(libs.reflections)
     testImplementation(libs.mockito)
     testImplementation(libs.assertj)
@@ -295,7 +279,7 @@ spotless {
     }
 
     java {
-        palantirJavaFormat("2.84.0")
+        palantirJavaFormat("2.103.0")
                 .formatJavadoc(false)
 
         val copyrightHeader = file("gradle/copyright-header.txt")
@@ -359,6 +343,7 @@ val jar = tasks.getByName<Jar>("jar") {
 
 val shadowJar = tasks.getByName<ShadowJar>("shadowJar") {
     archiveClassifier.set("withDependencies")
+    manifest.attributes("Multi-Release" to "true")
     exclude("*.pom")
     exclude("**/*.kotlin_metadata")
     exclude("**/*.kotlin_builtins")
@@ -460,6 +445,7 @@ tasks.withType<JavaCompile>().configureEach {
                 "EnumOrdinal",
                 "Finalize",
                 "FutureReturnValueIgnored",
+                "IfChainToSwitch",
                 "InlineMeSuggester",
                 "InvalidBlockTag",
                 "JavaDurationGetSecondsToToSeconds",
@@ -525,7 +511,8 @@ tasks.test {
     jvmArgs(
             "-javaagent:${mockitoAgent.asPath}",
             // https://github.com/raphw/byte-buddy/issues/1803
-            "-Dnet.bytebuddy.safe=true"
+            "-Dnet.bytebuddy.safe=true",
+            "--enable-native-access=ALL-UNNAMED",
     )
 
     testLogging {
@@ -555,6 +542,14 @@ tasks.withType<Test>().configureEach {
             "user.country" to "US",
             "file.encoding" to "utf-8",
     ))
+}
+
+tasks.register<JavaExec>("jsonBenchmark") {
+    group = "verification"
+    description = "Runs the multi-scenario JSON engine latency and allocation benchmark."
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("net.dv8tion.jda.test.perf.JsonBenchmark")
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
 }
 
 
@@ -607,10 +602,14 @@ shadow {
     addShadowVariantIntoJavaComponent = false
 }
 
-val mavenCentralUsername: String? = System.getenv("MAVENCENTRAL_USERNAME")?.takeIf { it.isNotBlank() }
-val mavenCentralPassword: String? = System.getenv("MAVENCENTRAL_TOKEN")?.takeIf { it.isNotBlank() }
-val gpgSecretKey: String? = System.getenv("GPG_SECRET_KEY")?.takeIf { it.isNotBlank() }
-val gpgPassphrase: String? = System.getenv("GPG_PASSPHRASE")?.takeIf { it.isNotBlank() }
+val mavenCentralUsername: String? = (findProperty("mavenCentralUsername") as String?)
+    ?: System.getenv("MAVENCENTRAL_USERNAME")?.takeIf { it.isNotBlank() }
+val mavenCentralPassword: String? = (findProperty("mavenCentralPassword") as String?)
+    ?: System.getenv("MAVENCENTRAL_TOKEN")?.takeIf { it.isNotBlank() }
+val gpgSecretKey: String? = (findProperty("signingKey") as String?)
+    ?: System.getenv("GPG_SECRET_KEY")?.takeIf { it.isNotBlank() }
+val gpgPassphrase: String? = (findProperty("signingPassword") as String?)
+    ?: System.getenv("GPG_PASSPHRASE")?.takeIf { it.isNotBlank() }
 
 val stagingDirectory = layout.buildDirectory.dir("staging-deploy").get()
 
@@ -630,7 +629,7 @@ publishing {
 
 if (gpgSecretKey != null) {
     signing {
-        useInMemoryPgpKeys(gpgSecretKey, gpgPassphrase ?: "")
+        useInMemoryPgpKeys(gpgSecretKey, gpgPassphrase)
         sign(publishing.publications)
     }
 }
