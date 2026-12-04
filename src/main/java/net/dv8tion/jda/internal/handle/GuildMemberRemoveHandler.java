@@ -75,7 +75,7 @@ public class GuildMemberRemoveHandler extends SocketHandler {
 
             SnowflakeCacheViewImpl<User> userView = getJDA().getUsersView();
             try (UnlockHook hook = userView.writeLock()) {
-                if (user.getMutualGuilds().isEmpty()) {
+                if (!getJDA().hasAnyMutualGuild(userId)) {
                     userView.remove(userId);
                     getJDA().getEventCache().clear(EventCache.Type.USER, userId);
                 }

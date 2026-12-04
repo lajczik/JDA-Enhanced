@@ -30,19 +30,27 @@ public abstract class SocketHandler {
         this.api = api;
     }
 
-    public final synchronized void handle(long responseTotal, DataObject o) {
+    public final void handle(long responseTotal, DataObject o) {
+        handle(responseTotal, o, o.getObject("d"));
+    }
+
+    public final synchronized void handle(long responseTotal, DataObject o, DataObject content) {
         this.allContent = o;
         this.responseNumber = responseTotal;
-        if (getJDA().isEventPassthrough()) {
+        boolean passthrough = getJDA().isEventPassthrough();
+        if (passthrough) {
             CURRENT_EVENT.set(o);
         }
-        Long guildId = handleInternally(o.getObject("d"));
-        if (guildId != null) {
-            getJDA().getGuildSetupController().cacheEvent(guildId, o);
-        }
-        this.allContent = null;
-        if (getJDA().isEventPassthrough()) {
-            CURRENT_EVENT.set(null);
+        try {
+            Long guildId = handleInternally(content);
+            if (guildId != null) {
+                getJDA().getGuildSetupController().cacheEvent(guildId, o);
+            }
+        } finally {
+            this.allContent = null;
+            if (passthrough) {
+                CURRENT_EVENT.remove();
+            }
         }
     }
 

@@ -67,7 +67,10 @@ public class GuildMemberUpdateHandler extends SocketHandler {
     }
 
     private List<Role> toRolesList(GuildImpl guild, DataArray array) {
-        List<Role> roles = new ArrayList<>();
+        if (array.isEmpty()) {
+            return List.of();
+        }
+        List<Role> roles = new ArrayList<>(array.length());
         for (int i = 0; i < array.length(); i++) {
             long id = array.getLong(i);
             Role r = guild.getRolesView().get(id);

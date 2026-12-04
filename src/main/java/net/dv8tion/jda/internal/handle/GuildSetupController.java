@@ -39,6 +39,7 @@ import org.slf4j.Logger;
 import java.util.*;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -51,10 +52,13 @@ public class GuildSetupController {
     private static final int timeoutThreshold = 60; // Half of 120 rate limit
 
     private final JDAImpl api;
+    private final ReentrantLock stateLock = new ReentrantLock();
     private final Long2ObjectMap<GuildSetupNode> setupNodes = new Long2ObjectOpenHashMap<>();
     private final LongSet chunkingGuilds = new LongOpenHashSet();
     private final LongSet unavailableGuilds = new LongOpenHashSet();
     private final Long2ObjectMap<GuildImpl> cachedGuilds = new Long2ObjectOpenHashMap<>();
+    private volatile boolean hasSetupNodes;
+    private volatile boolean hasUnavailableGuilds;
     protected StatusListener listener =
             (id, oldStatus, newStatus) -> log.trace("[{}] Updated status {}->{}", id, oldStatus, newStatus);
     // TODO: Rewrite this incompleteCount system to just rely on the state of each
@@ -72,49 +76,101 @@ public class GuildSetupController {
 
     void addGuildForChunking(long id, boolean join) {
         log.trace("Adding guild for chunking ID: {}", id);
-        if (join || incompleteCount <= 0) {
-            if (incompleteCount <= 0) {
-                // this happens during runtime -> chunk right away
-                sendChunkRequest(id);
-                return;
+        boolean sendImmediately = false;
+        boolean tryChunk = false;
+        stateLock.lock();
+        try {
+            if (join || incompleteCount <= 0) {
+                if (incompleteCount <= 0) {
+                    sendImmediately = true;
+                } else {
+                    incompleteCount++;
+                }
             }
-            incompleteCount++;
+            if (!sendImmediately) {
+                chunkingGuilds.add(id);
+                tryChunk = true;
+            }
+        } finally {
+            stateLock.unlock();
         }
-        chunkingGuilds.add(id);
-        tryChunking();
+        if (tryChunk) {
+            tryChunking();
+        }
+        if (sendImmediately) {
+            // this happens during runtime -> chunk right away
+            sendChunkRequest(id);
+        }
+    }
+
+    private void syncTrackingFlagsLocked() {
+        this.hasSetupNodes = !setupNodes.isEmpty();
+        this.hasUnavailableGuilds = !unavailableGuilds.isEmpty();
+    }
+
+    public boolean hasUnavailableGuilds() {
+        return hasUnavailableGuilds;
     }
 
     void remove(long id) {
-        unavailableGuilds.remove(id);
-        setupNodes.remove(id);
-        chunkingGuilds.remove(id);
+        stateLock.lock();
+        try {
+            unavailableGuilds.remove(id);
+            setupNodes.remove(id);
+            chunkingGuilds.remove(id);
+            syncTrackingFlagsLocked();
+        } finally {
+            stateLock.unlock();
+        }
         checkReady();
     }
 
     public void ready(long id) {
-        remove(id);
-        incompleteCount--;
+        stateLock.lock();
+        try {
+            unavailableGuilds.remove(id);
+            setupNodes.remove(id);
+            chunkingGuilds.remove(id);
+            incompleteCount--;
+            syncTrackingFlagsLocked();
+        } finally {
+            stateLock.unlock();
+        }
         checkReady();
     }
 
     // Check if we can send a ready event
     private void checkReady() {
         WebSocketClient client = getJDA().getClient();
-        // If no guilds are marked as incomplete we can fire a ready
-        if (incompleteCount < 1 && !client.isReady()) {
-            if (timeoutHandle != null) {
-                timeoutHandle.cancel(false);
+        boolean fireReady = false;
+        stateLock.lock();
+        try {
+            // If no guilds are marked as incomplete we can fire a ready
+            if (incompleteCount < 1 && !client.isReady()) {
+                if (timeoutHandle != null) {
+                    timeoutHandle.cancel(false);
+                }
+                timeoutHandle = null;
+                fireReady = true;
+            } else if (incompleteCount <= timeoutThreshold) {
+                startTimeout(); // try to timeout the other guilds
             }
-            timeoutHandle = null;
+        } finally {
+            stateLock.unlock();
+        }
+        if (fireReady) {
             client.ready();
-        } else if (incompleteCount <= timeoutThreshold) {
-            startTimeout(); // try to timeout the other guilds
         }
     }
 
     public boolean setIncompleteCount(int count) {
-        this.incompleteCount = count;
-        log.debug("Setting incomplete count to {}", incompleteCount);
+        stateLock.lock();
+        try {
+            this.incompleteCount = count;
+            log.debug("Setting incomplete count to {}", incompleteCount);
+        } finally {
+            stateLock.unlock();
+        }
         checkReady();
         return count != 0;
     }
@@ -122,10 +178,21 @@ public class GuildSetupController {
     public void onReady(long id, DataObject obj) {
         log.trace("Adding id to setup cache {}", id);
         GuildSetupNode node = new GuildSetupNode(id, this, GuildSetupNode.Type.INIT);
-        setupNodes.put(id, node);
+        stateLock.lock();
+        try {
+            setupNodes.put(id, node);
+            this.hasSetupNodes = true;
+        } finally {
+            stateLock.unlock();
+        }
         node.handleReady(obj);
         if (node.markedUnavailable) {
-            incompleteCount--;
+            stateLock.lock();
+            try {
+                incompleteCount--;
+            } finally {
+                stateLock.unlock();
+            }
             tryChunking();
         }
     }
@@ -134,40 +201,63 @@ public class GuildSetupController {
         boolean available = obj.isNull("unavailable") || !obj.getBoolean("unavailable");
         log.trace("Received guild create for id: {} available: {}", id, available);
 
-        if (available && unavailableGuilds.contains(id) && !setupNodes.containsKey(id)) {
-            // Guild was unavailable for a moment, its back now so initialize it again!
-            unavailableGuilds.remove(id);
-            setupNodes.put(id, new GuildSetupNode(id, this, GuildSetupNode.Type.AVAILABLE));
-        }
+        GuildSetupNode node;
+        stateLock.lock();
+        try {
+            if (available && unavailableGuilds.contains(id) && !setupNodes.containsKey(id)) {
+                // Guild was unavailable for a moment, its back now so initialize it again!
+                unavailableGuilds.remove(id);
+                setupNodes.put(id, new GuildSetupNode(id, this, GuildSetupNode.Type.AVAILABLE));
+            }
 
-        GuildSetupNode node = setupNodes.get(id);
-        if (node == null) {
-            // this is a join event
-            node = new GuildSetupNode(id, this, GuildSetupNode.Type.JOIN);
-            setupNodes.put(id, node);
-            // do not increment incomplete counter, it is only relevant to init guilds
-        } else if (node.markedUnavailable && available && incompleteCount > 0) {
-            // Looks like this guild decided to become available again during startup
-            // that means we can now consider it for ReadyEvent status again!
-            incompleteCount++;
+            node = setupNodes.get(id);
+            if (node == null) {
+                // this is a join event
+                node = new GuildSetupNode(id, this, GuildSetupNode.Type.JOIN);
+                setupNodes.put(id, node);
+                // do not increment incomplete counter, it is only relevant to init guilds
+            } else if (node.markedUnavailable && available && incompleteCount > 0) {
+                // Looks like this guild decided to become available again during startup
+                // that means we can now consider it for ReadyEvent status again!
+                incompleteCount++;
+            }
+            syncTrackingFlagsLocked();
+        } finally {
+            stateLock.unlock();
         }
         node.handleCreate(obj);
     }
 
     public boolean onDelete(long id, DataObject obj) {
         boolean available = obj.isNull("unavailable") || !obj.getBoolean("unavailable");
-        if (isUnavailable(id) && available) {
-            log.debug("Leaving unavailable guild with id {}", id);
-            remove(id);
-            GuildImpl cached = takeCachedGuild(id);
-            if (cached != null) {
-                cached.detach();
+        if (available) {
+            boolean wasUnavailable;
+            GuildImpl cached = null;
+            stateLock.lock();
+            try {
+                wasUnavailable = unavailableGuilds.contains(id);
+                if (wasUnavailable) {
+                    log.debug("Leaving unavailable guild with id {}", id);
+                    unavailableGuilds.remove(id);
+                    setupNodes.remove(id);
+                    chunkingGuilds.remove(id);
+                    cached = cachedGuilds.remove(id);
+                    syncTrackingFlagsLocked();
+                }
+            } finally {
+                stateLock.unlock();
             }
-            api.getEventManager().handle(new UnavailableGuildLeaveEvent(api, api.getResponseTotal(), id));
-            return true;
+            if (wasUnavailable) {
+                checkReady();
+                if (cached != null) {
+                    cached.detach();
+                }
+                api.getEventManager().handle(new UnavailableGuildLeaveEvent(api, api.getResponseTotal(), id));
+                return true;
+            }
         }
 
-        GuildSetupNode node = setupNodes.get(id);
+        GuildSetupNode node = getSetupNodeById(id);
         if (node == null) {
             return false;
         }
@@ -175,31 +265,46 @@ public class GuildSetupController {
         if (!available) {
             // The guild is currently unavailable and should be ignored for chunking
             // requests
-            if (!node.markedUnavailable) {
-                node.markedUnavailable = true; // this prevents repeated decrements from duplicate events
-                if (incompleteCount > 0) {
-                    // Allow other guilds to start chunking
-                    chunkingGuilds.remove(id);
-                    incompleteCount--;
+            stateLock.lock();
+            try {
+                if (!node.markedUnavailable) {
+                    node.markedUnavailable = true; // this prevents repeated decrements from duplicate events
+                    if (incompleteCount > 0) {
+                        // Allow other guilds to start chunking
+                        chunkingGuilds.remove(id);
+                        incompleteCount--;
+                    }
                 }
+            } finally {
+                stateLock.unlock();
             }
             node.reset();
+            log.debug("Updated incompleteCount to {}", getIncompleteCount());
+            checkReady();
         } else {
             // This guild was deleted
             node.cleanup(); // clear EventCache
-            GuildImpl cached = takeCachedGuild(id);
+            GuildImpl cached;
+            stateLock.lock();
+            try {
+                cached = cachedGuilds.remove(id);
+                unavailableGuilds.remove(id);
+                setupNodes.remove(id);
+                chunkingGuilds.remove(id);
+                if (!(node.isJoin() && !node.requestedChunk)) {
+                    incompleteCount--;
+                }
+                syncTrackingFlagsLocked();
+            } finally {
+                stateLock.unlock();
+            }
             if (cached != null) {
                 cached.detach();
             }
-            if (node.isJoin() && !node.requestedChunk) {
-                remove(id);
-            } else {
-                ready(id);
-            }
             api.getEventManager().handle(new UnavailableGuildLeaveEvent(api, api.getResponseTotal(), id));
+            log.debug("Updated incompleteCount to {}", getIncompleteCount());
+            checkReady();
         }
-        log.debug("Updated incompleteCount to {}", incompleteCount);
-        checkReady();
         return true;
     }
 
@@ -208,14 +313,14 @@ public class GuildSetupController {
         int index = chunk.getInt("chunk_index");
         int count = chunk.getInt("chunk_count");
         log.debug("Received member chunk for guild id: {} size: {} index: {}/{}", id, members.length(), index, count);
-        GuildSetupNode node = setupNodes.get(id);
+        GuildSetupNode node = getSetupNodeById(id);
         if (node != null) {
             node.handleMemberChunk(MemberChunkManager.isLastChunk(chunk), members);
         }
     }
 
     public boolean onAddMember(long id, DataObject member) {
-        GuildSetupNode node = setupNodes.get(id);
+        GuildSetupNode node = getSetupNodeById(id);
         if (node == null) {
             return false;
         }
@@ -225,7 +330,7 @@ public class GuildSetupController {
     }
 
     public boolean onRemoveMember(long id, DataObject member) {
-        GuildSetupNode node = setupNodes.get(id);
+        GuildSetupNode node = getSetupNodeById(id);
         if (node == null) {
             return false;
         }
@@ -235,27 +340,51 @@ public class GuildSetupController {
     }
 
     public void onSync(long id, DataObject obj) {
-        GuildSetupNode node = setupNodes.get(id);
+        GuildSetupNode node = getSetupNodeById(id);
         if (node != null) {
             node.handleSync(obj);
         }
     }
 
     public boolean isLocked(long id) {
-        return setupNodes.containsKey(id);
+        if (!hasSetupNodes || id == 0L) {
+            return false;
+        }
+        stateLock.lock();
+        try {
+            return setupNodes.containsKey(id);
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     public boolean isUnavailable(long id) {
-        return unavailableGuilds.contains(id);
+        if (!hasUnavailableGuilds || id == 0L) {
+            return false;
+        }
+        stateLock.lock();
+        try {
+            return unavailableGuilds.contains(id);
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     public boolean isKnown(long id) {
-        // Whether we know this guild at all
-        return isLocked(id) || isUnavailable(id);
+        if (!hasSetupNodes && !hasUnavailableGuilds) {
+            return false;
+        }
+        stateLock.lock();
+        try {
+            // Whether we know this guild at all
+            return setupNodes.containsKey(id) || unavailableGuilds.contains(id);
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     public void cacheEvent(long guildId, DataObject event) {
-        GuildSetupNode node = setupNodes.get(guildId);
+        GuildSetupNode node = getSetupNodeById(guildId);
         if (node != null) {
             node.cacheEvent(event);
         } else {
@@ -264,33 +393,70 @@ public class GuildSetupController {
     }
 
     public void clearCache() {
-        setupNodes.clear();
-        chunkingGuilds.clear();
-        unavailableGuilds.clear();
-        clearReloadCandidates();
-        incompleteCount = 0;
-        close();
+        List<GuildImpl> toDetach;
+        stateLock.lock();
+        try {
+            setupNodes.clear();
+            chunkingGuilds.clear();
+            unavailableGuilds.clear();
+            syncTrackingFlagsLocked();
+            incompleteCount = 0;
+            if (timeoutHandle != null) {
+                timeoutHandle.cancel(false);
+                timeoutHandle = null;
+            }
+            if (cachedGuilds.isEmpty()) {
+                toDetach = List.of();
+            } else {
+                toDetach = new ArrayList<>(cachedGuilds.values());
+                cachedGuilds.clear();
+            }
+        } finally {
+            stateLock.unlock();
+        }
+        toDetach.forEach(GuildImpl::detach);
     }
 
     public void clearReloadCandidates() {
-        if (cachedGuilds.isEmpty()) {
-            return;
+        List<GuildImpl> toDetach;
+        stateLock.lock();
+        try {
+            if (cachedGuilds.isEmpty()) {
+                return;
+            }
+            toDetach = new ArrayList<>(cachedGuilds.values());
+            cachedGuilds.clear();
+        } finally {
+            stateLock.unlock();
         }
-        List<GuildImpl> toDetach = new ArrayList<>(cachedGuilds.values());
-        cachedGuilds.clear();
         toDetach.forEach(GuildImpl::detach);
     }
 
     public void close() {
-        if (timeoutHandle != null) {
-            timeoutHandle.cancel(false);
+        stateLock.lock();
+        try {
+            if (timeoutHandle != null) {
+                timeoutHandle.cancel(false);
+            }
+            timeoutHandle = null;
+        } finally {
+            stateLock.unlock();
         }
-        timeoutHandle = null;
     }
 
     @SuppressWarnings("ReferenceEquality")
     public boolean containsMember(long userId, @Nullable GuildSetupNode excludedNode) {
-        for (GuildSetupNode node : setupNodes.values()) {
+        List<GuildSetupNode> snapshot;
+        stateLock.lock();
+        try {
+            if (setupNodes.isEmpty()) {
+                return false;
+            }
+            snapshot = new ArrayList<>(setupNodes.values());
+        } finally {
+            stateLock.unlock();
+        }
+        for (GuildSetupNode node : snapshot) {
             if (node != excludedNode && node.containsMember(userId)) {
                 return true;
             }
@@ -299,11 +465,21 @@ public class GuildSetupController {
     }
 
     public LongSet getUnavailableGuilds() {
-        return unavailableGuilds;
+        stateLock.lock();
+        try {
+            return new LongOpenHashSet(unavailableGuilds);
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     public Set<GuildSetupNode> getSetupNodes() {
-        return new HashSet<>(setupNodes.values());
+        stateLock.lock();
+        try {
+            return new HashSet<>(setupNodes.values());
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     public Set<GuildSetupNode> getSetupNodes(Status status) {
@@ -311,7 +487,12 @@ public class GuildSetupController {
     }
 
     public GuildSetupNode getSetupNodeById(long id) {
-        return setupNodes.get(id);
+        stateLock.lock();
+        try {
+            return setupNodes.get(id);
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     public GuildSetupNode getSetupNodeById(String id) {
@@ -325,11 +506,21 @@ public class GuildSetupController {
     // Chunking
 
     int getIncompleteCount() {
-        return incompleteCount;
+        stateLock.lock();
+        try {
+            return incompleteCount;
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     int getChunkingCount() {
-        return chunkingGuilds.size();
+        stateLock.lock();
+        try {
+            return chunkingGuilds.size();
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     void sendChunkRequest(Object obj) {
@@ -341,10 +532,20 @@ public class GuildSetupController {
     }
 
     private void tryChunking() {
-        chunkingGuilds.forEach((long id) -> {
+        long[] ids;
+        stateLock.lock();
+        try {
+            if (chunkingGuilds.isEmpty()) {
+                return;
+            }
+            ids = chunkingGuilds.toLongArray();
+            chunkingGuilds.clear();
+        } finally {
+            stateLock.unlock();
+        }
+        for (long id : ids) {
             sendChunkRequest(id);
-        });
-        chunkingGuilds.clear();
+        }
     }
 
     private void startTimeout() {
@@ -358,49 +559,92 @@ public class GuildSetupController {
 
     public void onUnavailable(GuildImpl guild) {
         if (guild != null) {
-            unavailableGuilds.add(guild.getIdLong());
-            cachedGuilds.put(guild.getIdLong(), guild);
-            log.debug(
-                    "Guild with id {} is now marked unavailable. Total: {}",
-                    guild.getIdLong(),
-                    unavailableGuilds.size());
+            int total;
+            stateLock.lock();
+            try {
+                unavailableGuilds.add(guild.getIdLong());
+                cachedGuilds.put(guild.getIdLong(), guild);
+                total = unavailableGuilds.size();
+                this.hasUnavailableGuilds = true;
+            } finally {
+                stateLock.unlock();
+            }
+            log.debug("Guild with id {} is now marked unavailable. Total: {}", guild.getIdLong(), total);
         }
     }
 
     public void onUnavailable(long id) {
-        unavailableGuilds.add(id);
-        log.debug("Guild with id {} is now marked unavailable. Total: {}", id, unavailableGuilds.size());
+        int total;
+        stateLock.lock();
+        try {
+            unavailableGuilds.add(id);
+            total = unavailableGuilds.size();
+            this.hasUnavailableGuilds = true;
+        } finally {
+            stateLock.unlock();
+        }
+        log.debug("Guild with id {} is now marked unavailable. Total: {}", id, total);
     }
 
     public void cacheGuildsOnInvalidate(SnowflakeCacheViewImpl<Guild> guildView) {
+        int total;
         try (UnlockHook hook = guildView.readLock()) {
-            guildView.forEach(guild -> {
-                if (guild instanceof GuildImpl) {
-                    cachedGuilds.put(guild.getIdLong(), (GuildImpl) guild);
-                }
-            });
+            stateLock.lock();
+            try {
+                guildView.forEach(guild -> {
+                    if (guild instanceof GuildImpl) {
+                        cachedGuilds.put(guild.getIdLong(), (GuildImpl) guild);
+                    }
+                });
+                total = cachedGuilds.size();
+            } finally {
+                stateLock.unlock();
+            }
         }
-        log.debug("Cached {} guilds during session invalidate for in-place reload", cachedGuilds.size());
+        log.debug("Cached {} guilds during session invalidate for in-place reload", total);
     }
 
     public GuildImpl takeCachedGuild(long id) {
-        return cachedGuilds.remove(id);
+        stateLock.lock();
+        try {
+            return cachedGuilds.remove(id);
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     public void onTimeout() {
-        if (incompleteCount < 1) {
-            return;
+        long[] timedOutIds;
+        int currentIncomplete;
+        stateLock.lock();
+        try {
+            if (incompleteCount < 1) {
+                return;
+            }
+            currentIncomplete = incompleteCount;
+            timedOutIds = new long[setupNodes.size()];
+            int idx = 0;
+            ObjectIterator<GuildSetupNode> iterator = setupNodes.values().iterator();
+            while (iterator.hasNext()) {
+                GuildSetupNode node = iterator.next();
+                iterator.remove();
+                long guildId = node.getIdLong();
+                unavailableGuilds.add(guildId);
+                timedOutIds[idx++] = guildId;
+            }
+            if (idx < timedOutIds.length) {
+                timedOutIds = Arrays.copyOf(timedOutIds, idx);
+            }
+            incompleteCount = 0;
+            syncTrackingFlagsLocked();
+        } finally {
+            stateLock.unlock();
         }
-        log.warn("Automatically marking {} guilds as unavailable due to timeout!", incompleteCount);
-        ObjectIterator<GuildSetupNode> iterator = setupNodes.values().iterator();
-        while (iterator.hasNext()) {
-            GuildSetupNode node = iterator.next();
-            iterator.remove();
-            unavailableGuilds.add(node.getIdLong());
+        log.warn("Automatically marking {} guilds as unavailable due to timeout!", currentIncomplete);
+        for (long guildId : timedOutIds) {
             // Inform users that the guild timed out
-            getJDA().handleEvent(new GuildTimeoutEvent(getJDA(), node.getIdLong()));
+            getJDA().handleEvent(new GuildTimeoutEvent(getJDA(), guildId));
         }
-        incompleteCount = 0;
         checkReady();
     }
 

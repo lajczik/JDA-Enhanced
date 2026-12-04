@@ -37,8 +37,8 @@ public class VoiceStateUpdateHandler extends SocketHandler {
 
     @Override
     protected Long handleInternally(DataObject content) {
-        Long guildId = content.isNull("guild_id") ? null : content.getLong("guild_id");
-        if (guildId == null) {
+        long guildId = content.getUnsignedLong("guild_id", 0L);
+        if (guildId == 0L) {
             return null; // unhandled for calls
         }
         if (getJDA().getGuildSetupController().isLocked(guildId)) {
@@ -50,15 +50,14 @@ public class VoiceStateUpdateHandler extends SocketHandler {
             return null;
         }
 
-        handleGuildVoiceState(content);
+        handleGuildVoiceState(content, guildId);
         return null;
     }
 
-    private void handleGuildVoiceState(DataObject content) {
+    private void handleGuildVoiceState(DataObject content, long guildId) {
         long userId = content.getLong("user_id");
-        long guildId = content.getLong("guild_id");
-        Long channelId = !content.isNull("channel_id") ? content.getLong("channel_id") : null;
-        String sessionId = !content.isNull("session_id") ? content.getString("session_id") : null;
+        long channelId = content.getUnsignedLong("channel_id", 0L);
+        String sessionId = content.getString("session_id", null);
         boolean selfMuted = content.getBoolean("self_mute");
         boolean selfDeafened = content.getBoolean("self_deaf");
         boolean guildMuted = content.getBoolean("mute");
@@ -66,13 +65,6 @@ public class VoiceStateUpdateHandler extends SocketHandler {
         boolean suppressed = content.getBoolean("suppress");
         boolean stream = content.getBoolean("self_stream");
         boolean video = content.getBoolean("self_video", false);
-        String requestToSpeak = content.getString("request_to_speak_timestamp", null);
-        OffsetDateTime requestToSpeakTime = null;
-        long requestToSpeakTimestamp = 0L;
-        if (requestToSpeak != null) {
-            requestToSpeakTime = OffsetDateTime.parse(requestToSpeak);
-            requestToSpeakTimestamp = requestToSpeakTime.toInstant().toEpochMilli();
-        }
 
         GuildImpl guild = (GuildImpl) getJDA().getGuildById(guildId);
         if (guild == null) {
@@ -83,11 +75,11 @@ public class VoiceStateUpdateHandler extends SocketHandler {
         }
 
         AudioChannel channel = null;
-        if (channelId != null) {
+        if (channelId != 0L) {
             channel = (AudioChannel) guild.getGuildChannelById(channelId);
         }
 
-        if (channel == null && (channelId != null)) {
+        if (channel == null && channelId != 0L) {
             getJDA().getEventCache()
                     .cache(EventCache.Type.CHANNEL, channelId, responseNumber, allContent, this::handle);
             EventCache.LOG.debug(
@@ -109,44 +101,46 @@ public class VoiceStateUpdateHandler extends SocketHandler {
 
         vState.setSessionId(sessionId); // Cant really see a reason for an event for this
         VoiceDispatchInterceptor voiceInterceptor = getJDA().getVoiceInterceptor();
-        boolean isSelf = guild.getSelfMember().equals(member);
+        boolean isSelf = userId == getJDA().getSelfUser().getIdLong();
 
         boolean wasMute = vState.isMuted();
         boolean wasDeaf = vState.isDeafened();
+        boolean changed = false;
+        boolean leftChannel = false;
 
         if (selfMuted != vState.isSelfMuted()) {
             vState.setSelfMuted(selfMuted);
-            getJDA().getEntityBuilder().updateMemberCache(member);
+            changed = true;
             getJDA().handleEvent(new GuildVoiceSelfMuteEvent(getJDA(), responseNumber, member, selfMuted));
         }
         if (selfDeafened != vState.isSelfDeafened()) {
             vState.setSelfDeafened(selfDeafened);
-            getJDA().getEntityBuilder().updateMemberCache(member);
+            changed = true;
             getJDA().handleEvent(new GuildVoiceSelfDeafenEvent(getJDA(), responseNumber, member, selfDeafened));
         }
         if (guildMuted != vState.isGuildMuted()) {
             vState.setGuildMuted(guildMuted);
-            getJDA().getEntityBuilder().updateMemberCache(member);
+            changed = true;
             getJDA().handleEvent(new GuildVoiceGuildMuteEvent(getJDA(), responseNumber, member, guildMuted));
         }
         if (guildDeafened != vState.isGuildDeafened()) {
             vState.setGuildDeafened(guildDeafened);
-            getJDA().getEntityBuilder().updateMemberCache(member);
+            changed = true;
             getJDA().handleEvent(new GuildVoiceGuildDeafenEvent(getJDA(), responseNumber, member, guildDeafened));
         }
         if (suppressed != vState.isSuppressed()) {
             vState.setSuppressed(suppressed);
-            getJDA().getEntityBuilder().updateMemberCache(member);
+            changed = true;
             getJDA().handleEvent(new GuildVoiceSuppressEvent(getJDA(), responseNumber, member, suppressed));
         }
         if (stream != vState.isStream()) {
             vState.setStream(stream);
-            getJDA().getEntityBuilder().updateMemberCache(member);
+            changed = true;
             getJDA().handleEvent(new GuildVoiceStreamEvent(getJDA(), responseNumber, member, stream));
         }
         if (video != vState.isSendingVideo()) {
             vState.setVideo(video);
-            getJDA().getEntityBuilder().updateMemberCache(member);
+            changed = true;
             getJDA().handleEvent(new GuildVoiceVideoEvent(getJDA(), responseNumber, member, video));
         }
         if (wasMute != vState.isMuted()) {
@@ -155,6 +149,10 @@ public class VoiceStateUpdateHandler extends SocketHandler {
         if (wasDeaf != vState.isDeafened()) {
             getJDA().handleEvent(new GuildVoiceDeafenEvent(getJDA(), responseNumber, member, vState.isDeafened()));
         }
+        String requestToSpeak = content.getString("request_to_speak_timestamp", null);
+        OffsetDateTime requestToSpeakTime = requestToSpeak == null ? null : OffsetDateTime.parse(requestToSpeak);
+        long requestToSpeakTimestamp =
+                requestToSpeakTime == null ? 0L : requestToSpeakTime.toInstant().toEpochMilli();
         if (requestToSpeakTimestamp != vState.getRequestToSpeak()) {
             OffsetDateTime oldRequestToSpeak = vState.getRequestToSpeakTimestamp();
             vState.setRequestToSpeak(requestToSpeakTime);
@@ -162,43 +160,30 @@ public class VoiceStateUpdateHandler extends SocketHandler {
                     getJDA(), responseNumber, member, oldRequestToSpeak, requestToSpeakTime));
         }
 
-        if (!Objects.equals(channel, vState.getChannel())) {
-            AudioChannel oldChannel = vState.getChannel();
+        AudioChannel oldChannel = vState.getChannel();
+        if (!Objects.equals(channel, oldChannel)) {
             vState.updateConnectedChannel(channel);
+            changed = true;
 
-            if (oldChannel == null) {
-                getJDA().getEntityBuilder().updateMemberCache(member);
-            } else if (channel == null) {
+            if (oldChannel != null && channel == null) {
                 if (isSelf) {
                     getJDA().getDirectAudioController().update(guild, null);
                 }
-                getJDA().getEntityBuilder().updateMemberCache(member, memberJson.isNull("joined_at"));
-            } else {
+                leftChannel = true;
+            } else if (oldChannel != null && isSelf && voiceInterceptor == null) {
                 AudioManagerImpl mng =
                         (AudioManagerImpl) getJDA().getAudioManagersView().get(guildId);
                 // If the currently connected account is the one that is being moved
-                if (isSelf && mng != null && voiceInterceptor == null) {
-                    // And this instance of JDA is connected or attempting to connect,
-                    // then change the channel we expect to be connected to.
-                    if (mng.isConnected()) {
-                        mng.setConnectedChannel(channel);
-                    }
-
-                    // If we have connected (VOICE_SERVER_UPDATE received and AudioConnection
-                    // created (actual connection might still be setting up)),
-                    // then we need to stop sending audioOpen/Move requests through the MainWS
-                    // if the channel we have just joined / moved to
-                    // is the same as the currently queued audioRequest (handled by updateAudioConnection)
-                    if (mng.isConnected()) {
-                        getJDA().getDirectAudioController().update(guild, channel);
-                    }
-                    // If we are not already connected this will be removed by VOICE_SERVER_UPDATE
+                if (mng != null && mng.isConnected()) {
+                    mng.setConnectedChannel(channel);
+                    getJDA().getDirectAudioController().update(guild, channel);
                 }
-
-                getJDA().getEntityBuilder().updateMemberCache(member);
             }
 
+            getJDA().getEntityBuilder().updateMemberCache(member, leftChannel && memberJson.isNull("joined_at"));
             getJDA().handleEvent(new GuildVoiceUpdateEvent(getJDA(), responseNumber, member, oldChannel));
+        } else if (changed) {
+            getJDA().getEntityBuilder().updateMemberCache(member);
         }
 
         if (isSelf && voiceInterceptor != null) {
@@ -208,6 +193,8 @@ public class VoiceStateUpdateHandler extends SocketHandler {
             }
         }
 
-        guild.updateRequestToSpeak();
+        if (isSelf) {
+            guild.updateRequestToSpeak();
+        }
     }
 }

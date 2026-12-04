@@ -35,8 +35,9 @@ import net.dv8tion.jda.internal.utils.EntityString;
 import net.dv8tion.jda.internal.utils.UnlockHook;
 import net.dv8tion.jda.internal.utils.cache.AbstractCacheView;
 
-import java.util.LinkedList;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import javax.annotation.Nullable;
@@ -46,12 +47,11 @@ public class GuildSetupNode {
     private final long id;
     private final GuildSetupController controller;
 
-    @SuppressWarnings("JdkObsolete")
-    private final List<DataObject> cachedEvents = new LinkedList<>();
+    private final List<DataObject> cachedEvents = new ArrayList<>();
 
     boolean requestedChunk;
     boolean firedUnavailableJoin = false;
-    boolean markedUnavailable = false;
+    volatile boolean markedUnavailable = false;
     GuildSetupController.Status status = GuildSetupController.Status.INIT;
     private Long2ObjectMap<DataObject> members;
     private LongSet removedMembers;
@@ -86,10 +86,17 @@ public class GuildSetupNode {
     }
 
     public int getCurrentMemberCount() {
-        int count = 0;
-        for (long id : members.keySet()) {
-            if (!removedMembers.contains(id)) {
-                count++;
+        if (members == null) {
+            return 0;
+        }
+        if (removedMembers == null || removedMembers.isEmpty()) {
+            return members.size();
+        }
+        int count = members.size();
+        var it = removedMembers.iterator();
+        while (it.hasNext()) {
+            if (members.containsKey(it.nextLong())) {
+                count--;
             }
         }
         return count;
@@ -180,8 +187,8 @@ public class GuildSetupNode {
         if (partialGuild == null) {
             partialGuild = obj;
         } else {
-            for (String key : obj.keys()) {
-                partialGuild.put(key, obj.opt(key).orElse(null));
+            for (Map.Entry<String, Object> entry : obj.toMap().entrySet()) {
+                partialGuild.put(entry.getKey(), entry.getValue());
             }
         }
         boolean unavailable = partialGuild.getBoolean("unavailable");
@@ -206,8 +213,8 @@ public class GuildSetupNode {
             GuildSetupController.log.debug("Dropping sync update due to unavailable guild");
             return;
         }
-        for (String key : obj.keys()) {
-            partialGuild.put(key, obj.opt(key).orElse(null));
+        for (Map.Entry<String, Object> entry : obj.toMap().entrySet()) {
+            partialGuild.put(entry.getKey(), entry.getValue());
         }
 
         ensureMembers();
@@ -238,22 +245,27 @@ public class GuildSetupNode {
     }
 
     void handleAddMember(DataObject member) {
-        if (members == null || removedMembers == null) {
+        if (members == null) {
             return;
         }
         expectedMemberCount++;
         long userId = member.getObject("user").getLong("id");
         members.put(userId, member);
-        removedMembers.remove(userId);
+        if (removedMembers != null) {
+            removedMembers.remove(userId);
+        }
     }
 
     void handleRemoveMember(DataObject member) {
-        if (members == null || removedMembers == null) {
+        if (members == null) {
             return;
         }
         expectedMemberCount--;
         long userId = member.getObject("user").getLong("id");
         members.remove(userId);
+        if (removedMembers == null) {
+            removedMembers = new LongOpenHashSet(4);
+        }
         removedMembers.add(userId);
         EventCache eventCache = getController().getJDA().getEventCache();
         if (!getController()
@@ -330,10 +342,12 @@ public class GuildSetupNode {
     private void completeSetup() {
         updateStatus(GuildSetupController.Status.BUILDING);
         JDAImpl api = getController().getJDA();
-        for (LongIterator it = removedMembers.iterator(); it.hasNext(); ) {
-            members.remove(it.nextLong());
+        if (removedMembers != null && !removedMembers.isEmpty()) {
+            for (LongIterator it = removedMembers.iterator(); it.hasNext(); ) {
+                members.remove(it.nextLong());
+            }
+            removedMembers.clear();
         }
-        removedMembers.clear();
         GuildImpl guild = api.getEntityBuilder().createGuild(id, partialGuild, members, expectedMemberCount);
         updateAudioManagerReference(guild);
         switch (type) {
@@ -362,10 +376,10 @@ public class GuildSetupNode {
 
     private void ensureMembers() {
         expectedMemberCount = partialGuild.getInt("member_count");
-        members = new Long2ObjectOpenHashMap<>(expectedMemberCount);
-        removedMembers = new LongOpenHashSet();
         DataArray memberArray = partialGuild.getArray("members");
-        if (!getController().getJDA().chunkGuild(id)) {
+        boolean chunkGuild = getController().getJDA().chunkGuild(id);
+        members = new Long2ObjectOpenHashMap<>(chunkGuild ? expectedMemberCount : memberArray.length());
+        if (!chunkGuild) {
             handleMemberChunk(true, memberArray);
         } else if (memberArray.length() < expectedMemberCount && !requestedChunk) {
             updateStatus(GuildSetupController.Status.CHUNKING);

@@ -39,8 +39,8 @@ import net.dv8tion.jda.internal.utils.UnlockHook;
 import org.slf4j.Logger;
 
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.List;
+import java.util.Objects;
 
 import javax.annotation.Nullable;
 
@@ -58,7 +58,9 @@ public class PresenceUpdateHandler extends SocketHandler {
             log.debug("Received PRESENCE_UPDATE without guild_id. Ignoring event.");
             return null;
         }
-        if (api.getCacheFlags().stream().noneMatch(CacheFlag::isPresence)) {
+        if (!api.isCacheFlagSet(CacheFlag.ACTIVITY)
+                && !api.isCacheFlagSet(CacheFlag.CLIENT_STATUS)
+                && !api.isCacheFlagSet(CacheFlag.ONLINE_STATUS)) {
             return null;
         }
 
@@ -88,14 +90,18 @@ public class PresenceUpdateHandler extends SocketHandler {
         MemberPresenceImpl presence = presences.get(userId);
         OnlineStatus status = OnlineStatus.fromKey(content.getString("status"));
         if (status == OnlineStatus.OFFLINE) {
+            if (presence == null) {
+                return null;
+            }
             presences.remove(userId);
+            if (member == null) {
+                return null;
+            }
         }
         if (presence == null) {
             presence = new MemberPresenceImpl();
-            if (status != OnlineStatus.OFFLINE) {
-                try (UnlockHook lock = presences.writeLock()) {
-                    presences.getMap().put(userId, presence);
-                }
+            try (UnlockHook lock = presences.writeLock()) {
+                presences.getMap().put(userId, presence);
             }
         }
 
@@ -106,22 +112,30 @@ public class PresenceUpdateHandler extends SocketHandler {
         DataArray activityArray = !getJDA().isCacheFlagSet(CacheFlag.ACTIVITY) || content.isNull("activities")
                 ? null
                 : content.getArray("activities");
-        List<Activity> newActivities = new ArrayList<>();
-        boolean parsedActivity = parseActivities(userId, activityArray, newActivities);
-
-        if (getJDA().isCacheFlagSet(CacheFlag.CLIENT_STATUS) && !content.isNull("client_status")) {
-            handleClientStatus(content, presence);
+        if (activityArray != null) {
+            if (activityArray.isEmpty()) {
+                handleActivities(List.of(), member, presence);
+            } else {
+                int len = activityArray.length();
+                List<Activity> newActivities = new ArrayList<>(len);
+                if (parseActivities(userId, activityArray, newActivities)) {
+                    List<Activity> immutable =
+                            newActivities.size() == 1 ? List.of(newActivities.get(0)) : List.copyOf(newActivities);
+                    handleActivities(immutable, member, presence);
+                }
+            }
         }
 
-        // Check if activities changed
-        if (parsedActivity) {
-            handleActivities(newActivities, member, presence);
+        if (status != OnlineStatus.OFFLINE
+                && getJDA().isCacheFlagSet(CacheFlag.CLIENT_STATUS)
+                && !content.isNull("client_status")) {
+            handleClientStatus(content, presence);
         }
 
         // The member is already cached, so modify the presence values and fire events as needed.
 
-        if (presence.getOnlineStatus() != status) {
-            OnlineStatus oldStatus = presence.getOnlineStatus();
+        OnlineStatus oldStatus = presence.getOnlineStatus();
+        if (oldStatus != status) {
             presence.setOnlineStatus(status);
             if (member != null) {
                 getJDA().getEntityBuilder().updateMemberCache(member);
@@ -160,32 +174,65 @@ public class PresenceUpdateHandler extends SocketHandler {
     private void handleActivities(
             List<Activity> newActivities, @Nullable MemberImpl member, MemberPresenceImpl presence) {
         List<Activity> oldActivities = presence.getActivities();
+        if (oldActivities.isEmpty() && newActivities.isEmpty()) {
+            return;
+        }
         presence.setActivities(newActivities);
         if (member == null) {
             return;
         }
+        if (oldActivities.isEmpty()) {
+            getJDA().getEntityBuilder().updateMemberCache(member);
+            for (int i = 0, n = newActivities.size(); i < n; i++) {
+                getJDA().handleEvent(
+                                new UserActivityStartEvent(getJDA(), responseNumber, member, newActivities.get(i)));
+            }
+            getJDA().handleEvent(new UserUpdateActivitiesEvent(getJDA(), responseNumber, member, oldActivities));
+            return;
+        }
+        if (newActivities.isEmpty()) {
+            getJDA().getEntityBuilder().updateMemberCache(member);
+            for (int i = 0, n = oldActivities.size(); i < n; i++) {
+                getJDA().handleEvent(new UserActivityEndEvent(getJDA(), responseNumber, member, oldActivities.get(i)));
+            }
+            getJDA().handleEvent(new UserUpdateActivitiesEvent(getJDA(), responseNumber, member, oldActivities));
+            return;
+        }
+        int oldSize = oldActivities.size();
+        if (oldSize == newActivities.size()) {
+            boolean sameOrder = true;
+            for (int i = 0; i < oldSize; i++) {
+                if (!Objects.equals(oldActivities.get(i), newActivities.get(i))) {
+                    sameOrder = false;
+                    break;
+                }
+            }
+            if (sameOrder) {
+                return;
+            }
+        }
         boolean unorderedEquals = Helpers.deepEqualsUnordered(oldActivities, newActivities);
         if (unorderedEquals) {
-            boolean deepEquals = Helpers.deepEquals(oldActivities, newActivities);
-            if (!deepEquals) {
-                getJDA().handleEvent(new UserUpdateActivityOrderEvent(getJDA(), responseNumber, oldActivities, member));
-            }
+            getJDA().handleEvent(new UserUpdateActivityOrderEvent(getJDA(), responseNumber, oldActivities, member));
         } else {
             getJDA().getEntityBuilder().updateMemberCache(member);
             List<Activity> stoppedActivities = new ArrayList<>(oldActivities); // create modifiable copy
-            List<Activity> startedActivities = new ArrayList<>();
-            for (Activity activity : newActivities) {
+            List<Activity> startedActivities = new ArrayList<>(newActivities.size());
+            for (int i = 0, n = newActivities.size(); i < n; i++) {
+                Activity activity = newActivities.get(i);
                 if (!stoppedActivities.remove(activity)) {
                     startedActivities.add(activity);
                 }
             }
 
-            for (Activity activity : startedActivities) {
-                getJDA().handleEvent(new UserActivityStartEvent(getJDA(), responseNumber, member, activity));
+            for (int i = 0, n = startedActivities.size(); i < n; i++) {
+                getJDA().handleEvent(
+                                new UserActivityStartEvent(getJDA(), responseNumber, member, startedActivities.get(i)));
             }
 
-            for (Activity activity : stoppedActivities) {
-                getJDA().handleEvent(new UserActivityEndEvent(getJDA(), responseNumber, member, activity));
+            for (int i = 0, n = stoppedActivities.size(); i < n; i++) {
+                getJDA().handleEvent(
+                                new UserActivityEndEvent(getJDA(), responseNumber, member, stoppedActivities.get(i)));
             }
 
             getJDA().handleEvent(new UserUpdateActivitiesEvent(getJDA(), responseNumber, member, oldActivities));
@@ -194,16 +241,11 @@ public class PresenceUpdateHandler extends SocketHandler {
 
     private void handleClientStatus(DataObject content, MemberPresenceImpl presence) {
         DataObject json = content.getObject("client_status");
-        EnumSet<ClientType> types = EnumSet.of(ClientType.UNKNOWN);
-        for (String key : json.keys()) {
-            ClientType type = ClientType.fromKey(key);
-            types.add(type);
-            String raw = String.valueOf(json.get(key));
-            OnlineStatus clientStatus = OnlineStatus.fromKey(raw);
-            presence.setOnlineStatus(type, clientStatus);
-        }
-        for (ClientType type : EnumSet.complementOf(types)) {
-            presence.setOnlineStatus(type, null); // set remaining types to offline
-        }
+        String desktop = json.getString("desktop", null);
+        presence.setOnlineStatus(ClientType.DESKTOP, desktop == null ? null : OnlineStatus.fromKey(desktop));
+        String mobile = json.getString("mobile", null);
+        presence.setOnlineStatus(ClientType.MOBILE, mobile == null ? null : OnlineStatus.fromKey(mobile));
+        String web = json.getString("web", null);
+        presence.setOnlineStatus(ClientType.WEB, web == null ? null : OnlineStatus.fromKey(web));
     }
 }

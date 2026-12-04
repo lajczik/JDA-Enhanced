@@ -16,6 +16,8 @@
 
 package net.dv8tion.jda.internal.handle;
 
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongLists;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.dv8tion.jda.api.entities.channel.Channel;
 import net.dv8tion.jda.api.entities.channel.ChannelFlag;
@@ -34,7 +36,6 @@ import net.dv8tion.jda.internal.utils.cache.ChannelCacheViewImpl;
 
 import java.util.List;
 import java.util.Objects;
-import java.util.stream.LongStream;
 
 public class ThreadUpdateHandler extends SocketHandler {
     public ThreadUpdateHandler(JDAImpl api) {
@@ -162,15 +163,13 @@ public class ThreadUpdateHandler extends SocketHandler {
 
         if (api.isCacheFlagSet(CacheFlag.FORUM_TAGS) && !content.isNull("applied_tags")) {
             LongSet oldTags = thread.getAppliedTagsSet();
-            thread.setAppliedTags(content.getArray("applied_tags").stream(DataArray::getUnsignedLong)
-                    .mapToLong(Long::longValue));
+            DataArray tagsArray = content.getArray("applied_tags");
+            thread.setAppliedTags(tagsArray);
             LongSet tags = thread.getAppliedTagsSet();
 
             if (!oldTags.equals(tags)) {
-                List<Long> oldTagList =
-                        LongStream.of(oldTags.toLongArray()).boxed().toList();
-                List<Long> newTagList =
-                        LongStream.of(tags.toLongArray()).boxed().toList();
+                List<Long> oldTagList = LongLists.unmodifiable(LongArrayList.wrap(oldTags.toLongArray()));
+                List<Long> newTagList = LongLists.unmodifiable(LongArrayList.wrap(tags.toLongArray()));
                 handleUpdate(
                         obfuscationChanged,
                         new ChannelUpdateAppliedTagsEvent(api, responseNumber, thread, oldTagList, newTagList));

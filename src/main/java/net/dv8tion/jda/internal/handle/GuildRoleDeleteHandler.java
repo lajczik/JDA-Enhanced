@@ -57,17 +57,15 @@ public class GuildRoleDeleteHandler extends SocketHandler {
         // Allow for position to still be retrievable in event handling
         removedRole.freezePosition();
         guild.getRolesView().remove(roleId);
+        guild.invalidateRoleArrayCache();
 
         // Now that the role is removed from the Guild, remove it from all users and
         // emojis.
-        guild.getMembersView().forEach(m -> {
-            MemberImpl member = (MemberImpl) m;
-            member.getRoleMap().remove(roleId);
-        });
+        guild.getMembersView().forEach(m -> ((MemberImpl) m).removeRole(roleId));
 
         for (RichCustomEmoji emoji : guild.getEmojiCache()) {
             RichCustomEmojiImpl impl = (RichCustomEmojiImpl) emoji;
-            impl.getRoleSet().remove(removedRole);
+            impl.removeRole(removedRole);
         }
 
         getJDA().handleEvent(new RoleDeleteEvent(getJDA(), responseNumber, removedRole));

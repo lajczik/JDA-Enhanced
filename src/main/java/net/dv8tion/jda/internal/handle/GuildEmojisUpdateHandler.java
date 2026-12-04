@@ -57,6 +57,7 @@ public class GuildEmojisUpdateHandler extends SocketHandler {
 
         DataArray array = content.getArray("emojis");
         List<RichCustomEmoji> oldEmojis, newEmojis;
+        List<Runnable> updateEvents = new ArrayList<>();
         SnowflakeCacheViewImpl<RichCustomEmoji> emojiView = guild.getEmojisView();
         try (UnlockHook hook = emojiView.writeLock()) {
             Long2ObjectMap<RichCustomEmoji> emojiMap = emojiView.getMap();
@@ -83,30 +84,38 @@ public class GuildEmojisUpdateHandler extends SocketHandler {
                         .setManaged(current.getBoolean("managed"));
                 // update roles
                 DataArray roles = current.getArray("roles");
-                Set<Role> newRoles = emoji.getRoleSet();
-                Set<Role> oldRoles = new HashSet<>(newRoles); // snapshot of cached roles
-                for (int j = 0; j < roles.length(); j++) {
-                    Role role = guild.getRoleById(roles.getString(j));
-                    if (role != null) {
-                        newRoles.add(role);
-                        oldRoles.remove(role);
+                if (roles.isEmpty()) {
+                    emoji.clearRoles();
+                } else {
+                    Set<Role> newRoles = emoji.getRoleSet();
+                    Set<Role> oldRoles = new HashSet<>(newRoles); // snapshot of cached roles
+                    for (int j = 0; j < roles.length(); j++) {
+                        Role role = guild.getRoleById(roles.getString(j));
+                        if (role != null) {
+                            newRoles.add(role);
+                            oldRoles.remove(role);
+                        }
                     }
-                }
 
-                // cleanup old cached roles that were not found in the JSONArray
-                for (Role r : oldRoles) {
-                    // newRoles directly writes to the set contained in the emoji
-                    newRoles.remove(r);
+                    // cleanup old cached roles that were not found in the JSONArray
+                    for (Role r : oldRoles) {
+                        // newRoles directly writes to the set contained in the emoji
+                        newRoles.remove(r);
+                    }
                 }
 
                 // finally, update the emoji
                 emojiMap.put(emoji.getIdLong(), emoji);
-                // check for updated fields and fire events
-                handleReplace(oldEmoji, emoji);
+                // record updated fields to fire events outside writeLock
+                collectReplaceEvents(oldEmoji, emoji, updateEvents);
             }
             for (RichCustomEmoji e : oldEmojis) {
                 emojiMap.remove(e.getIdLong());
             }
+        }
+        // dispatch updates outside cache writeLock
+        for (Runnable eventTask : updateEvents) {
+            eventTask.run();
         }
         // cleanup old emojis that don't exist anymore
         for (RichCustomEmoji e : oldEmojis) {
@@ -120,19 +129,22 @@ public class GuildEmojisUpdateHandler extends SocketHandler {
         return null;
     }
 
-    private void handleReplace(RichCustomEmoji oldEmoji, RichCustomEmoji newEmoji) {
+    private void collectReplaceEvents(RichCustomEmoji oldEmoji, RichCustomEmoji newEmoji, List<Runnable> events) {
         if (oldEmoji == null || newEmoji == null) {
             return;
         }
 
         if (!Objects.equals(oldEmoji.getName(), newEmoji.getName())) {
-            getJDA().handleEvent(new EmojiUpdateNameEvent(getJDA(), responseNumber, newEmoji, oldEmoji.getName()));
+            String oldName = oldEmoji.getName();
+            events.add(
+                    () -> getJDA().handleEvent(new EmojiUpdateNameEvent(getJDA(), responseNumber, newEmoji, oldName)));
         }
 
         Set<Role> oldRoles = oldEmoji.getRoles();
         Set<Role> newRoles = newEmoji.getRoles();
         if (oldRoles.size() != newRoles.size() || !oldRoles.containsAll(newRoles)) {
-            getJDA().handleEvent(new EmojiUpdateRolesEvent(getJDA(), responseNumber, newEmoji, oldRoles));
+            events.add(() ->
+                    getJDA().handleEvent(new EmojiUpdateRolesEvent(getJDA(), responseNumber, newEmoji, oldRoles)));
         }
     }
 }

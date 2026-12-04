@@ -35,9 +35,8 @@ import net.dv8tion.jda.internal.entities.MemberImpl;
 import net.dv8tion.jda.internal.entities.channel.concrete.PrivateChannelImpl;
 import net.dv8tion.jda.internal.requests.WebSocketClient;
 
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
-import java.util.Optional;
 
 public class MessageReactionHandler extends SocketHandler {
 
@@ -50,11 +49,9 @@ public class MessageReactionHandler extends SocketHandler {
 
     @Override
     protected Long handleInternally(DataObject content) {
-        if (!content.isNull("guild_id")) {
-            long guildId = content.getLong("guild_id");
-            if (api.getGuildSetupController().isLocked(guildId)) {
-                return guildId;
-            }
+        long guildId = content.getUnsignedLong("guild_id", 0L);
+        if (guildId != 0L && api.getGuildSetupController().isLocked(guildId)) {
+            return guildId;
         }
 
         DataObject emoji = content.getObject("emoji");
@@ -63,32 +60,44 @@ public class MessageReactionHandler extends SocketHandler {
         long messageId = content.getLong("message_id");
         long channelId = content.getLong("channel_id");
 
-        Long emojiId = emoji.isNull("id") ? null : emoji.getLong("id");
+        long emojiId = emoji.getUnsignedLong("id", 0L);
         String emojiName = emoji.getString("name", null);
 
-        if (emojiId == null && emojiName == null) {
+        if (emojiId == 0L && emojiName == null) {
             WebSocketClient.LOG.debug(
                     "Received a reaction {} with no name nor id. json: {}", add ? "add" : "remove", content);
             return null;
         }
-        long guildId = content.getUnsignedLong("guild_id", 0);
-        Guild guild = api.getGuildById(guildId);
+        Guild guild = guildId == 0L ? null : api.getGuildById(guildId);
         MemberImpl member = null;
         if (guild != null) {
             member = (MemberImpl) guild.getMemberById(userId);
             // Attempt loading the member if possible
-            Optional<DataObject> memberJson = content.optObject("member");
-            if (memberJson.isPresent()) // Check if we can load a member here
+            DataObject json = content.isNull("member") ? null : content.getObject("member");
+            if (json != null) // Check if we can load a member here
             {
-                DataObject json = memberJson.get();
                 if (member == null || !member.hasTimeJoined()) { // do we need to load a member?
                     member = api.getEntityBuilder().createMember((GuildImpl) guild, json);
                 } else // otherwise update the cache
                 {
-                    List<Role> roles = json.getArray("roles").stream(DataArray::getUnsignedLong)
-                            .map(guild::getRoleById)
-                            .filter(Objects::nonNull)
-                            .toList();
+                    DataArray roleArr = json.getArray("roles");
+                    int roleCount = roleArr.length();
+                    List<Role> roles;
+                    if (roleCount == 0) {
+                        roles = List.of();
+                    } else {
+                        roles = new ArrayList<>(roleCount);
+                        for (int i = 0; i < roleCount; i++) {
+                            long roleId = roleArr.getUnsignedLong(i);
+                            Role role = member.getRole(roleId);
+                            if (role == null) {
+                                role = guild.getRoleById(roleId);
+                            }
+                            if (role != null) {
+                                roles.add(role);
+                            }
+                        }
+                    }
                     api.getEntityBuilder().updateMember((GuildImpl) guild, member, json, roles);
                 }
                 // update internal references
@@ -100,10 +109,7 @@ public class MessageReactionHandler extends SocketHandler {
             }
         }
 
-        User user = api.getUserById(userId);
-        if (user == null && member != null) {
-            user = member.getUser(); // this happens when we have guild subscriptions disabled
-        }
+        User user = member != null ? member.getUser() : api.getUserById(userId);
         if (user == null) {
             // We expect there to be a user object already cached when we are in a guild and adding
             // a new reaction as the user should be a member cached in the guild.

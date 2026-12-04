@@ -53,17 +53,19 @@ public class MessageBulkDeleteHandler extends SocketHandler {
 
         if (getJDA().isBulkDeleteSplittingEnabled()) {
             SocketHandler handler = getJDA().getClient().getHandlers().get("MESSAGE_DELETE");
-            content.getArray("ids").forEach(id -> {
+            DataArray ids = content.getArray("ids");
+            String channelIdStr = Long.toUnsignedString(channelId);
+            String guildIdStr = guild != null ? guild.getId() : null;
+            for (int i = 0, len = ids.length(); i < len; i++) {
+                DataObject d =
+                        DataObject.empty().put("channel_id", channelIdStr).put("id", ids.getString(i));
+                if (guildIdStr != null) {
+                    d.put("guild_id", guildIdStr);
+                }
                 handler.handle(
                         responseNumber,
-                        DataObject.empty()
-                                .put("t", "MESSAGE_DELETE")
-                                .put(
-                                        "d",
-                                        DataObject.empty()
-                                                .put("channel_id", Long.toUnsignedString(channelId))
-                                                .put("id", id)));
-            });
+                        DataObject.empty().put("t", "MESSAGE_DELETE").put("d", d));
+            }
         } else {
             GuildMessageChannel channel = getJDA().getChannelById(GuildMessageChannel.class, channelId);
             if (channel == null) {

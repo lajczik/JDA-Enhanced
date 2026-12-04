@@ -17,13 +17,10 @@
 package net.dv8tion.jda.internal.handle;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.Region;
-import net.dv8tion.jda.api.entities.Guild;
-import net.dv8tion.jda.api.entities.IPermissionHolder;
 import net.dv8tion.jda.api.entities.PermissionOverride;
 import net.dv8tion.jda.api.entities.channel.Channel;
 import net.dv8tion.jda.api.entities.channel.ChannelFlag;
@@ -110,8 +107,7 @@ public class ChannelUpdateHandler extends SocketHandler {
         }
 
         boolean wasObfuscated = channel.isObfuscated();
-        boolean becameObfuscated =
-                ChannelFlag.fromRaw(content.getInt("flags", 0)).contains(ChannelFlag.OBFUSCATED);
+        boolean becameObfuscated = (content.getInt("flags", 0) & ChannelFlag.OBFUSCATED.getRaw()) != 0;
         boolean obfuscationChange = wasObfuscated != becameObfuscated;
         ObfuscationAwareUpdater dispatch = new ObfuscationAwareUpdater(obfuscationChange);
 
@@ -177,17 +173,18 @@ public class ChannelUpdateHandler extends SocketHandler {
                             ForumChannel.Layout.fromKey(layout)));
                 }
             }
-            case VOICE, TEXT, NEWS, STAGE, CATEGORY -> {}
+            case VOICE, TEXT, NEWS, STAGE, CATEGORY, MEDIA -> {}
             default ->
                 WebSocketClient.LOG.debug("CHANNEL_UPDATE provided an unrecognized channel type JSON: {}", content);
         }
 
-        DataArray permOverwrites = content.optArray("permission_overwrites").orElseGet(DataArray::empty);
+        DataArray permOverwrites =
+                content.isNull("permission_overwrites") ? DataArray.empty() : content.getArray("permission_overwrites");
         dispatch.applyPermissions((IPermissionContainerMixin<?>) channel, permOverwrites);
 
-        boolean hasAccessToChannel = channel.getGuild().getSelfMember().hasPermission(channel, Permission.VIEW_CHANNEL);
-        if (channel instanceof IThreadContainer && !hasAccessToChannel) {
-            dispatch.handleHideChildThreads((IThreadContainer) channel);
+        if (channel instanceof IThreadContainer container
+                && !channel.getGuild().getSelfMember().hasPermission(channel, Permission.VIEW_CHANNEL)) {
+            dispatch.handleHideChildThreads(container);
         }
 
         return null;
@@ -223,6 +220,9 @@ public class ChannelUpdateHandler extends SocketHandler {
 
         guild.uncacheChannel(channel, true);
         Channel newChannel = builder.createGuildChannel(guild, content);
+        if (newChannel == null) {
+            return null;
+        }
 
         if (channel instanceof IThreadContainer) {
             if (newChannel instanceof IThreadContainer) {
@@ -239,12 +239,12 @@ public class ChannelUpdateHandler extends SocketHandler {
 
         if (newChannel instanceof MessageChannelMixin<?> && channel instanceof MessageChannel) {
             long latestMessageIdLong = ((MessageChannel) channel).getLatestMessageIdLong();
-            ((MessageChannelMixin<?>) channel).setLatestMessageIdLong(latestMessageIdLong);
+            ((MessageChannelMixin<?>) newChannel).setLatestMessageIdLong(latestMessageIdLong);
         }
 
         getJDA().handleEvent(new ChannelUpdateTypeEvent(getJDA(), responseNumber, newChannel, oldType, newChannelType));
 
-        return channel;
+        return (AbstractGuildChannelImpl<?>) newChannel;
     }
 
     private class ObfuscationAwareUpdater {
@@ -261,34 +261,63 @@ public class ChannelUpdateHandler extends SocketHandler {
         }
 
         private void applyPermissions(IPermissionContainerMixin<?> channel, DataArray permOverwrites) {
-            Long2ObjectMap<PermissionOverride> currentOverrides =
-                    new Long2ObjectOpenHashMap<>(channel.getPermissionOverrideMap());
-            List<IPermissionHolder> changed = new ArrayList<>(currentOverrides.size());
-            Guild guild = channel.getGuild();
-            for (int i = 0; i < permOverwrites.length(); i++) {
+            Long2ObjectMap<PermissionOverride> existing = channel.getPermissionOverrideMapReadOnly();
+            int existingSize = existing.size();
+            int newLen = permOverwrites.length();
+            if (newLen == 0) {
+                if (existingSize == 0) {
+                    return;
+                }
+                List<PermissionOverride> toRemove = new ArrayList<>(existingSize);
+                toRemove.addAll(existing.values());
+                Long2ObjectMap<PermissionOverride> mutable = channel.getPermissionOverrideMap();
+                for (int i = 0, n = toRemove.size(); i < n; i++) {
+                    PermissionOverride override = toRemove.get(i);
+                    mutable.remove(override.getIdLong());
+                    handleUpdate(new PermissionOverrideDeleteEvent(api, responseNumber, channel, override));
+                }
+                return;
+            }
+            if (existingSize == 0) {
+                for (int i = 0; i < newLen; i++) {
+                    DataObject overrideJson = permOverwrites.getObject(i);
+                    long id = overrideJson.getUnsignedLong("id", 0);
+                    handlePermissionOverride(null, overrideJson, id, channel);
+                }
+                return;
+            }
+            int matchedExisting = 0;
+            for (int i = 0; i < newLen; i++) {
                 DataObject overrideJson = permOverwrites.getObject(i);
                 long id = overrideJson.getUnsignedLong("id", 0);
-                if (handlePermissionOverride(currentOverrides.remove(id), overrideJson, id, channel)) {
-                    addPermissionHolder(changed, guild, id);
+                PermissionOverride prev = existing.get(id);
+                if (prev != null) {
+                    matchedExisting++;
                 }
+                handlePermissionOverride(prev, overrideJson, id, channel);
             }
-
-            currentOverrides.values().forEach(override -> {
-                channel.getPermissionOverrideMap().remove(override.getIdLong());
-                addPermissionHolder(changed, guild, override.getIdLong());
-                handleUpdate(new PermissionOverrideDeleteEvent(
-                        api, responseNumber,
-                        channel, override));
-            });
-        }
-
-        private void addPermissionHolder(List<IPermissionHolder> changed, Guild guild, long id) {
-            IPermissionHolder holder = guild.getRoleById(id);
-            if (holder == null) {
-                holder = guild.getMemberById(id);
-            }
-            if (holder != null) { // Members might not be cached
-                changed.add(holder);
+            if (matchedExisting < existingSize) {
+                LongSet keepIds = new LongOpenHashSet(newLen);
+                for (int i = 0; i < newLen; i++) {
+                    keepIds.add(permOverwrites.getObject(i).getUnsignedLong("id", 0));
+                }
+                List<PermissionOverride> toRemove = null;
+                for (PermissionOverride override : existing.values()) {
+                    if (!keepIds.contains(override.getIdLong())) {
+                        if (toRemove == null) {
+                            toRemove = new ArrayList<>(existingSize - matchedExisting);
+                        }
+                        toRemove.add(override);
+                    }
+                }
+                if (toRemove != null) {
+                    Long2ObjectMap<PermissionOverride> mutable = channel.getPermissionOverrideMap();
+                    for (int i = 0, n = toRemove.size(); i < n; i++) {
+                        PermissionOverride override = toRemove.get(i);
+                        mutable.remove(override.getIdLong());
+                        handleUpdate(new PermissionOverrideDeleteEvent(api, responseNumber, channel, override));
+                    }
+                }
             }
         }
 
@@ -361,12 +390,12 @@ public class ChannelUpdateHandler extends SocketHandler {
                 return;
             }
 
-            for (ThreadChannel thread : threads) {
-                GuildImpl guild = (GuildImpl) channel.getGuild();
-                ChannelCacheViewImpl<GuildChannel> guildThreadView = guild.getChannelView();
-                ChannelCacheViewImpl<Channel> threadView = getJDA().getChannelsView();
-                try (UnlockHook vlock = guildThreadView.writeLock();
-                        UnlockHook jlock = threadView.writeLock()) {
+            GuildImpl guild = (GuildImpl) channel.getGuild();
+            ChannelCacheViewImpl<GuildChannel> guildThreadView = guild.getChannelView();
+            ChannelCacheViewImpl<Channel> threadView = getJDA().getChannelsView();
+            try (UnlockHook vlock = guildThreadView.writeLock();
+                    UnlockHook jlock = threadView.writeLock()) {
+                for (ThreadChannel thread : threads) {
                     threadView.remove(thread.getType(), thread.getIdLong());
                     guildThreadView.remove(thread);
                 }
@@ -385,6 +414,7 @@ public class ChannelUpdateHandler extends SocketHandler {
             EntityBuilder builder = api.getEntityBuilder();
 
             SortedSnowflakeCacheViewImpl<ForumTag> view = channel.getAvailableTagCache();
+            List<Runnable> updates = new ArrayList<>();
 
             try (UnlockHook hook = view.writeLock()) {
                 Long2ObjectMap<ForumTag> cache = view.getMap();
@@ -408,31 +438,37 @@ public class ChannelUpdateHandler extends SocketHandler {
                         impl.setEmoji(tagJson);
 
                         impl.setPosition(i);
-                        if (!Objects.equals(oldEmoji, impl.getEmoji())) {
-                            handleUpdate(new ForumTagUpdateEmojiEvent(api, responseNumber, channel, impl, oldEmoji));
+                        EmojiUnion newEmoji = impl.getEmoji();
+                        if (!Objects.equals(oldEmoji, newEmoji)) {
+                            updates.add(() -> handleUpdate(
+                                    new ForumTagUpdateEmojiEvent(api, responseNumber, channel, impl, oldEmoji)));
                         }
                         if (!name.equals(oldName)) {
                             impl.setName(name);
-                            handleUpdate(new ForumTagUpdateNameEvent(api, responseNumber, channel, impl, oldName));
+                            updates.add(() -> handleUpdate(
+                                    new ForumTagUpdateNameEvent(api, responseNumber, channel, impl, oldName)));
                         }
                         if (moderated != impl.isModerated()) {
                             impl.setModerated(moderated);
-                            handleUpdate(
-                                    new ForumTagUpdateModeratedEvent(api, responseNumber, channel, impl, moderated));
+                            updates.add(() -> handleUpdate(
+                                    new ForumTagUpdateModeratedEvent(api, responseNumber, channel, impl, moderated)));
                         }
                     } else {
                         ForumTag tag = builder.createForumTag(channel, tagJson, i);
                         cache.put(id, tag);
-                        handleUpdate(new ForumTagAddEvent(api, responseNumber, channel, tag));
+                        updates.add(() -> handleUpdate(new ForumTagAddEvent(api, responseNumber, channel, tag)));
                     }
                 }
 
                 removedTags.forEach((long id) -> {
                     ForumTag tag = cache.remove(id);
                     if (tag != null) {
-                        handleUpdate(new ForumTagRemoveEvent(api, responseNumber, channel, tag));
+                        updates.add(() -> handleUpdate(new ForumTagRemoveEvent(api, responseNumber, channel, tag)));
                     }
                 });
+            }
+            for (Runnable task : updates) {
+                task.run();
             }
         }
 
@@ -527,16 +563,18 @@ public class ChannelUpdateHandler extends SocketHandler {
         }
 
         private void handlePostContainer(IPostContainerMixin<?> channel, DataObject content) {
-            content.optArray("available_tags").ifPresent(array -> handleTagsUpdate(channel, array));
+            if (!content.isNull("available_tags")) {
+                handleTagsUpdate(channel, content.getArray("available_tags"));
+            }
 
-            EmojiUnion defaultReaction = content.optObject("default_reaction_emoji")
-                    .map(json -> EntityBuilder.createEmoji(json, "emoji_name", "emoji_id"))
-                    .orElse(null);
+            DataObject reactionJson =
+                    content.isNull("default_reaction_emoji") ? null : content.getObject("default_reaction_emoji");
+            EmojiUnion defaultReaction =
+                    reactionJson != null ? EntityBuilder.createEmoji(reactionJson, "emoji_name", "emoji_id") : null;
             EmojiUnion oldDefaultReaction = channel.getDefaultReaction();
 
             if (!Objects.equals(oldDefaultReaction, defaultReaction)) {
-                channel.setDefaultReaction(
-                        content.optObject("default_reaction_emoji").orElse(null));
+                channel.setDefaultReaction(reactionJson);
                 handleUpdate(new ChannelUpdateDefaultReactionEvent(
                         getJDA(), responseNumber, channel, oldDefaultReaction, defaultReaction));
             }

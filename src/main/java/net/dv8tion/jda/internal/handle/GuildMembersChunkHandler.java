@@ -27,6 +27,9 @@ import net.dv8tion.jda.internal.entities.MemberImpl;
 import net.dv8tion.jda.internal.requests.WebSocketClient;
 import net.dv8tion.jda.internal.utils.Helpers;
 
+import java.util.ArrayList;
+import java.util.List;
+
 public class GuildMembersChunkHandler extends SocketHandler {
     public GuildMembersChunkHandler(JDAImpl api) {
         super(api);
@@ -48,17 +51,33 @@ public class GuildMembersChunkHandler extends SocketHandler {
                     content.getInt("chunk_index"),
                     content.getInt("chunk_count"));
             // Chunk handling
+            int memberCount = members.length();
+            if (memberCount == 0) {
+                return null;
+            }
             EntityBuilder builder = getJDA().getEntityBuilder();
-            Long2ObjectMap<DataObject> presences = content.optArray("presences")
-                    .<Long2ObjectMap<DataObject>>map(
-                            it -> Helpers.convertToMap(o -> o.getObject("user").getUnsignedLong("id"), it))
-                    .orElse(Long2ObjectMaps.emptyMap());
-            for (int i = 0; i < members.length(); i++) {
+            DataArray presenceArr = content.isNull("presences") ? null : content.getArray("presences");
+            Long2ObjectMap<DataObject> presences = presenceArr == null
+                    ? Long2ObjectMaps.emptyMap()
+                    : Helpers.convertToMap(o -> o.getObject("user").getUnsignedLong("id"), presenceArr);
+            List<MemberImpl> toCache = new ArrayList<>(memberCount);
+            List<MemberImpl> toRemove = null;
+            for (int i = 0; i < memberCount; i++) {
                 DataObject object = members.getObject(i);
                 long userId = object.getObject("user").getUnsignedLong("id");
                 DataObject presence = presences.get(userId);
                 MemberImpl member = builder.createMember(guild, object, null, presence);
-                builder.updateMemberCache(member);
+                if (getJDA().cacheMember(member)) {
+                    toCache.add(member);
+                } else if (guild.getMemberById(member.getIdLong()) != null) {
+                    if (toRemove == null) {
+                        toRemove = new ArrayList<>(4);
+                    }
+                    toRemove.add(member);
+                }
+            }
+            if (!toCache.isEmpty() || toRemove != null) {
+                builder.updateMemberCacheBatch(guild, toCache, toRemove);
             }
             return null;
         }

@@ -39,6 +39,7 @@ import net.dv8tion.jda.internal.utils.cache.SnowflakeCacheViewImpl;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 public class GuildStickersUpdateHandler extends SocketHandler {
     public GuildStickersUpdateHandler(JDAImpl api) {
@@ -63,6 +64,7 @@ public class GuildStickersUpdateHandler extends SocketHandler {
 
         DataArray array = content.getArray("stickers");
         List<GuildSticker> oldStickers, newStickers;
+        List<Runnable> updateEvents = new ArrayList<>();
         SnowflakeCacheViewImpl<GuildSticker> stickersView = guild.getStickersView();
         EntityBuilder builder = api.getEntityBuilder();
         try (UnlockHook hook = stickersView.writeLock()) {
@@ -92,12 +94,16 @@ public class GuildStickersUpdateHandler extends SocketHandler {
 
                 // finally, update the sticker
                 stickersMap.put(sticker.getIdLong(), sticker);
-                // check for updated fields and fire events
-                handleReplace(guild, oldSticker, sticker);
+                // collect update events to fire outside writeLock
+                collectReplaceEvents(guild, oldSticker, sticker, updateEvents);
             }
             for (GuildSticker e : oldStickers) {
                 stickersMap.remove(e.getIdLong());
             }
+        }
+        // dispatch updates outside cache writeLock
+        for (Runnable eventTask : updateEvents) {
+            eventTask.run();
         }
         // cleanup old stickers that don't exist anymore
         for (GuildSticker e : oldStickers) {
@@ -111,29 +117,34 @@ public class GuildStickersUpdateHandler extends SocketHandler {
         return null;
     }
 
-    private void handleReplace(Guild guild, GuildStickerImpl oldSticker, GuildStickerImpl newSticker) {
+    private void collectReplaceEvents(
+            Guild guild, GuildStickerImpl oldSticker, GuildStickerImpl newSticker, List<Runnable> events) {
         if (oldSticker == null || newSticker == null) {
             return;
         }
 
         if (!Objects.equals(oldSticker.getName(), newSticker.getName())) {
-            getJDA().handleEvent(new GuildStickerUpdateNameEvent(
-                    getJDA(), responseNumber, guild, newSticker, oldSticker.getName()));
+            String oldName = oldSticker.getName();
+            events.add(() -> getJDA().handleEvent(
+                            new GuildStickerUpdateNameEvent(getJDA(), responseNumber, guild, newSticker, oldName)));
         }
 
         if (!Objects.equals(oldSticker.getDescription(), newSticker.getDescription())) {
-            getJDA().handleEvent(new GuildStickerUpdateDescriptionEvent(
-                    getJDA(), responseNumber, guild, newSticker, oldSticker.getDescription()));
+            String oldDesc = oldSticker.getDescription();
+            events.add(() -> getJDA().handleEvent(new GuildStickerUpdateDescriptionEvent(
+                    getJDA(), responseNumber, guild, newSticker, oldDesc)));
         }
 
         if (oldSticker.isAvailable() != newSticker.isAvailable()) {
-            getJDA().handleEvent(new GuildStickerUpdateAvailableEvent(
-                    getJDA(), responseNumber, guild, newSticker, oldSticker.isAvailable()));
+            boolean oldAvail = oldSticker.isAvailable();
+            events.add(() -> getJDA().handleEvent(new GuildStickerUpdateAvailableEvent(
+                    getJDA(), responseNumber, guild, newSticker, oldAvail)));
         }
 
         if (!Objects.equals(oldSticker.getTags(), newSticker.getTags())) {
-            getJDA().handleEvent(new GuildStickerUpdateTagsEvent(
-                    getJDA(), responseNumber, guild, newSticker, oldSticker.getTags()));
+            Set<String> oldTags = oldSticker.getTags();
+            events.add(() -> getJDA().handleEvent(
+                            new GuildStickerUpdateTagsEvent(getJDA(), responseNumber, guild, newSticker, oldTags)));
         }
     }
 }

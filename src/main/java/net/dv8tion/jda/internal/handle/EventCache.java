@@ -27,7 +27,6 @@ import org.slf4j.Logger;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicInteger;
 
 public class EventCache {
     public static final Logger LOG = JDALogger.getLog(EventCache.class);
@@ -35,17 +34,31 @@ public class EventCache {
     public static final long TIMEOUT_AMOUNT = 100;
 
     private final EnumMap<Type, Long2ObjectMap<List<CacheNode>>> eventCache = new EnumMap<>(Type.class);
+    private volatile boolean empty = true;
 
     public EventCache() {}
 
-    public synchronized void timeout(long responseTotal) {
-        if (eventCache.isEmpty()) {
+    public void timeout(long responseTotal) {
+        if (empty) {
             return;
         }
-        AtomicInteger count = new AtomicInteger();
-        eventCache.forEach((type, map) -> {
+        timeoutSynchronized(responseTotal);
+    }
+
+    private synchronized void timeoutSynchronized(long responseTotal) {
+        if (eventCache.isEmpty()) {
+            this.empty = true;
+            return;
+        }
+        int count = 0;
+        var mapIterator = eventCache.entrySet().iterator();
+        while (mapIterator.hasNext()) {
+            var mapEntry = mapIterator.next();
+            Type type = mapEntry.getKey();
+            Long2ObjectMap<List<CacheNode>> map = mapEntry.getValue();
             if (map.isEmpty()) {
-                return;
+                mapIterator.remove();
+                continue;
             }
             ObjectIterator<Long2ObjectMap.Entry<List<CacheNode>>> iterator =
                     ((Long2ObjectMap.FastEntrySet<List<CacheNode>>) map.long2ObjectEntrySet()).fastIterator();
@@ -53,23 +66,33 @@ public class EventCache {
                 Long2ObjectMap.Entry<List<CacheNode>> entry = iterator.next();
                 long triggerId = entry.getLongKey();
                 List<CacheNode> cache = entry.getValue();
-                // Remove when this node is more than 100 events ago
-                cache.removeIf(node -> {
-                    boolean remove = responseTotal - node.responseTotal > TIMEOUT_AMOUNT;
-                    if (remove) {
-                        count.incrementAndGet();
+                int write = 0;
+                for (int i = 0, len = cache.size(); i < len; i++) {
+                    CacheNode node = cache.get(i);
+                    if (responseTotal - node.responseTotal > TIMEOUT_AMOUNT) {
+                        count++;
                         LOG.trace("Removing type {}/{} from event cache with payload {}", type, triggerId, node.event);
+                    } else {
+                        if (write != i) {
+                            cache.set(write, node);
+                        }
+                        write++;
                     }
-                    return remove;
-                });
+                }
+                if (write < cache.size()) {
+                    cache.subList(write, cache.size()).clear();
+                }
                 if (cache.isEmpty()) {
                     iterator.remove();
                 }
             }
-        });
-        int amount = count.get();
-        if (amount > 0) {
-            LOG.debug("Removed {} events from cache that were too old to be recycled", amount);
+            if (map.isEmpty()) {
+                mapIterator.remove();
+            }
+        }
+        this.empty = eventCache.isEmpty();
+        if (count > 0) {
+            LOG.debug("Removed {} events from cache that were too old to be recycled", count);
         }
     }
 
@@ -81,6 +104,7 @@ public class EventCache {
         triggerCache
                 .computeIfAbsent(triggerId, k -> new ArrayList<>())
                 .add(new CacheNode(responseTotal, event, handler));
+        this.empty = false;
     }
 
     public synchronized void playbackCache(Type type, long triggerId) {
@@ -90,6 +114,10 @@ public class EventCache {
         }
 
         List<CacheNode> items = typeCache.remove(triggerId);
+        if (typeCache.isEmpty()) {
+            this.eventCache.remove(type);
+            this.empty = this.eventCache.isEmpty();
+        }
         if (items != null && !items.isEmpty()) {
             EventCache.LOG.debug(
                     "Replaying {} events from the EventCache for type {} with id: {}", items.size(), type, triggerId);
@@ -108,6 +136,7 @@ public class EventCache {
 
     public synchronized void clear() {
         eventCache.clear();
+        this.empty = true;
     }
 
     public synchronized void clear(Type type, long id) {
@@ -117,6 +146,10 @@ public class EventCache {
         }
 
         List<CacheNode> events = typeCache.remove(id);
+        if (typeCache.isEmpty()) {
+            this.eventCache.remove(type);
+            this.empty = this.eventCache.isEmpty();
+        }
         if (events != null) {
             LOG.debug("Clearing cache for type {} with ID {} (Size: {})", type, id, events.size());
         }

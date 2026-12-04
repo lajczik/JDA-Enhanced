@@ -41,10 +41,11 @@ public class TypingStartHandler extends SocketHandler {
         GuildImpl guild = null;
         if (!content.isNull("guild_id")) {
             long guildId = content.getUnsignedLong("guild_id");
-            guild = (GuildImpl) getJDA().getGuildById(guildId);
             if (getJDA().getGuildSetupController().isLocked(guildId)) {
                 return guildId; // Don't cache typing events
-            } else if (guild == null) {
+            }
+            guild = (GuildImpl) getJDA().getGuildById(guildId);
+            if (guild == null) {
                 return null; // Don't cache typing events
             }
         }
@@ -63,17 +64,16 @@ public class TypingStartHandler extends SocketHandler {
         long userId = content.getLong("user_id");
         User user;
         MemberImpl member = null;
-        if (channel instanceof PrivateChannel) {
-            user = ((PrivateChannel) channel).getUser();
-        } else {
-            user = getJDA().getUsersView().get(userId);
-        }
-        if (!content.isNull("member")) {
+        if (guild != null && !content.isNull("member")) {
             // Try to load member for the typing event
             EntityBuilder entityBuilder = getJDA().getEntityBuilder();
             member = entityBuilder.createMember(guild, content.getObject("member"));
             entityBuilder.updateMemberCache(member);
             user = member.getUser();
+        } else if (channel instanceof PrivateChannel) {
+            user = ((PrivateChannel) channel).getUser();
+        } else {
+            user = getJDA().getUsersView().get(userId);
         }
 
         if (user == null) {
