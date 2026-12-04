@@ -48,6 +48,7 @@ public class AudioPacket {
     public static final byte RTP_PAYLOAD_TYPE = (byte) 0x78; // Binary: 0100 1000
 
     private static final int RTP_HEADER_SIZE = 12;
+    private static final int[] EMPTY_CSRC = new int[0];
 
     private static final Logger log = JDALogger.getLog(AudioPacket.class);
 
@@ -75,9 +76,13 @@ public class AudioPacket {
         this.timestamp = buffer.readInt();
         this.ssrc = buffer.readInt();
 
-        this.csrc = new int[cc];
-        for (int i = 0; i < cc; i++) {
-            this.csrc[i] = buffer.readInt();
+        if (cc == 0) {
+            this.csrc = EMPTY_CSRC;
+        } else {
+            this.csrc = new int[cc];
+            for (int i = 0; i < cc; i++) {
+                this.csrc[i] = buffer.readInt();
+            }
         }
 
         if (this.hasExtension) {
@@ -111,9 +116,13 @@ public class AudioPacket {
         this.timestamp = buffer.getInt();
         this.ssrc = buffer.getInt();
 
-        this.csrc = new int[cc];
-        for (int i = 0; i < cc; i++) {
-            this.csrc[i] = buffer.getInt();
+        if (cc == 0) {
+            this.csrc = EMPTY_CSRC;
+        } else {
+            this.csrc = new int[cc];
+            for (int i = 0; i < cc; i++) {
+                this.csrc[i] = buffer.getInt();
+            }
         }
 
         // Extract extension length as described by
@@ -131,7 +140,7 @@ public class AudioPacket {
         this.seq = seq;
         this.ssrc = ssrc;
         this.timestamp = timestamp;
-        this.csrc = new int[0];
+        this.csrc = EMPTY_CSRC;
         this.extensionLength = 0;
         this.hasExtension = false;
         this.type = RTP_PAYLOAD_TYPE;
@@ -168,6 +177,69 @@ public class AudioPacket {
 
     public int getTimestamp() {
         return timestamp;
+    }
+
+    public static void writeEncryptedPacket(
+            char seq, int timestamp, int ssrc, ByteBuffer encodedAudio, CryptoAdapter crypto, ResizingByteBuf buffer) {
+        buffer.prepareWrite(RTP_HEADER_SIZE);
+        writeHeader(seq, timestamp, ssrc, buffer.buffer());
+        crypto.encrypt(buffer, encodedAudio);
+    }
+
+    public static char readSequence(ByteBuf buffer) {
+        return (char) buffer.getUnsignedShort(buffer.readerIndex() + 2);
+    }
+
+    public static int readTimestamp(ByteBuf buffer) {
+        return buffer.getInt(buffer.readerIndex() + 4);
+    }
+
+    public static int readSSRC(ByteBuf buffer) {
+        return buffer.getInt(buffer.readerIndex() + 8);
+    }
+
+    @Nullable
+    public static ByteBuffer decryptPacket(
+            ByteBuf buffer, CryptoAdapter crypto, long userId, ResizingByteBuf decryptBuffer) {
+        int totalLength = buffer.readableBytes();
+        if (totalLength < RTP_HEADER_SIZE) {
+            return null;
+        }
+        int startIndex = buffer.readerIndex();
+        byte first = buffer.getByte(startIndex);
+        boolean hasExtension = (first & 0b0001_0000) != 0;
+        int cc = first & 0x0f;
+        byte type = buffer.getByte(startIndex + 1);
+        if (type != RTP_PAYLOAD_TYPE) {
+            return null;
+        }
+        int headerLen = RTP_HEADER_SIZE + (cc << 2);
+        if (totalLength < headerLen + (hasExtension ? 4 : 0)) {
+            return null;
+        }
+        short extensionLength = 0;
+        if (hasExtension) {
+            extensionLength = (short) buffer.getInt(startIndex + headerLen);
+            headerLen += 4;
+        }
+        boolean success;
+        if (startIndex == 0 && buffer.nioBufferCount() == 1) {
+            buffer.readerIndex(headerLen);
+            try {
+                success = crypto.decrypt(extensionLength, userId, buffer, decryptBuffer);
+            } finally {
+                buffer.readerIndex(startIndex);
+            }
+        } else {
+            ByteBuffer nio = buffer.nioBuffer(startIndex, totalLength);
+            nio.position(headerLen);
+            success = crypto.decrypt(extensionLength, userId, nio, decryptBuffer);
+        }
+        if (!success) {
+            log.warn("Failed to decrypt audio packet for user {}", userId);
+            return null;
+        }
+        return decryptBuffer.nioBuffer();
     }
 
     public void asEncryptedPacket(CryptoAdapter crypto, ResizingByteBuf buffer) {

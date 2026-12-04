@@ -16,7 +16,8 @@
 
 package net.dv8tion.jda.internal.audio;
 
-import com.sun.jna.ptr.PointerByReference;
+import io.github.lajczik.opus4j.Opus;
+import io.github.lajczik.opus4j.OpusException;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.socket.DatagramChannel;
 import it.unimi.dsi.fastutil.ints.Int2LongMap;
@@ -41,20 +42,16 @@ import net.dv8tion.jda.internal.utils.IOUtil;
 import net.dv8tion.jda.internal.utils.JDALogger;
 import net.dv8tion.jda.internal.utils.ResizingByteBuf;
 import org.slf4j.Logger;
-import tomp2p.opuswrapper.Opus;
 
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
-import java.nio.IntBuffer;
 import java.nio.ShortBuffer;
 import java.util.*;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -66,13 +63,18 @@ public class AudioConnection {
     public static final long MAX_UINT_32 = 4294967295L;
 
     static final ByteBuffer silenceBytes = ByteBuffer.wrap(new byte[] {(byte) 0xF8, (byte) 0xFF, (byte) 0xFE});
+    private static final short[] SILENCE_PCM = new short[1920];
+    private static final CombinedAudio SILENCE_COMBINED_AUDIO = new CombinedAudio(List.of(), SILENCE_PCM);
     private static boolean printedError = false;
     protected final ReentrantLock readyLock = new ReentrantLock();
     protected final Condition readyCondvar = readyLock.newCondition();
+    final Object receiveLock = new Object();
+    private final ReentrantLock systemLock = new ReentrantLock();
+    private final Object ssrcLock = new Object();
     private final ResizingByteBuf decryptBuffer = new ResizingByteBuf(1024);
     private final Int2LongMap ssrcMap;
     private final Int2ObjectMap<Decoder> opusDecoders = new Int2ObjectOpenHashMap<>();
-    private final HashMap<User, Queue<AudioData>> combinedQueue = new HashMap<>();
+    private final Map<User, Queue<AudioData>> combinedQueue = new ConcurrentHashMap<>();
     private final String threadIdentifier;
     private final AudioWebSocket webSocket;
     private final JDAImpl api;
@@ -80,13 +82,12 @@ public class AudioConnection {
     private ShortBuffer opusInputBuffer = null;
     private ByteBuffer opusOutputBuffer = null;
     private AudioChannel channel;
-    private PointerByReference opusEncoder;
+    private long opusEncoder;
     private ScheduledExecutorService combinedAudioExecutor;
     private IAudioSendSystem sendSystem;
     private PacketProvider packetProvider;
-    private Thread receiveThread;
     private long queueTimeout;
-    private boolean shutdown = false;
+    private volatile boolean shutdown = false;
 
     private volatile AudioSendHandler sendHandler = null;
     private volatile AudioReceiveHandler receiveHandler = null;
@@ -184,39 +185,46 @@ public class AudioConnection {
         webSocket.close(closeStatus);
     }
 
-    public synchronized void shutdown() {
-        shutdown = true;
-        if (sendSystem != null) {
-            sendSystem.shutdown();
-            sendSystem = null;
-        }
-        if (packetProvider != null) {
-            packetProvider.release();
-            packetProvider = null;
-        }
-        if (receiveThread != null) {
-            receiveThread.interrupt();
-            receiveThread = null;
-        }
-        if (udpChannel != null) {
-            udpChannel.close();
-            udpChannel = null;
-        }
-        if (combinedAudioExecutor != null) {
-            combinedAudioExecutor.shutdownNow();
-            combinedAudioExecutor = null;
-        }
-        if (opusEncoder != null) {
-            Opus.INSTANCE.opus_encoder_destroy(opusEncoder);
-            opusEncoder = null;
-        }
+    public void shutdown() {
+        systemLock.lock();
+        try {
+            shutdown = true;
+            if (sendSystem != null) {
+                sendSystem.shutdown();
+                sendSystem = null;
+            }
+            if (packetProvider != null) {
+                packetProvider.release();
+                packetProvider = null;
+            }
+            if (udpChannel != null) {
+                udpChannel.close();
+                udpChannel = null;
+            }
+            if (combinedAudioExecutor != null) {
+                combinedAudioExecutor.shutdownNow();
+                combinedAudioExecutor = null;
+            }
+            if (opusEncoder != 0L) {
+                Opus.destroyEncoder(opusEncoder);
+                opusEncoder = 0L;
+            }
 
-        decryptBuffer.release();
+            synchronized (receiveLock) {
+                decryptBuffer.release();
+            }
 
-        opusDecoders.values().forEach(Decoder::close);
-        opusDecoders.clear();
+            synchronized (ssrcLock) {
+                ssrcMap.clear();
+                opusDecoders.values().forEach(Decoder::close);
+                opusDecoders.clear();
+            }
+            combinedQueue.clear();
 
-        MiscUtil.locked(readyLock, readyCondvar::signalAll);
+            MiscUtil.locked(readyLock, readyCondvar::signalAll);
+        } finally {
+            systemLock.unlock();
+        }
     }
 
     public AudioWebSocket getWebSocket() {
@@ -236,14 +244,18 @@ public class AudioConnection {
                 .start(() -> {
                     getJDA().setContext();
 
+                    AtomicBoolean timedOut = new AtomicBoolean();
                     boolean ready = MiscUtil.locked(readyLock, () -> {
                         long timeout = getGuild().getAudioManager().getConnectTimeout();
                         while (!webSocket.isReady()) {
+                            if (shutdown) {
+                                return false;
+                            }
                             try {
                                 boolean activated = readyCondvar.await(timeout, TimeUnit.MILLISECONDS);
                                 if (!activated) {
-                                    webSocket.close(ConnectionStatus.ERROR_CONNECTION_TIMEOUT);
-                                    shutdown = true;
+                                    timedOut.set(true);
+                                    return false;
                                 }
                                 if (shutdown) {
                                     return false;
@@ -257,7 +269,12 @@ public class AudioConnection {
                         return true;
                     });
 
-                    if (ready) {
+                    if (timedOut.get()) {
+                        webSocket.close(ConnectionStatus.ERROR_CONNECTION_TIMEOUT);
+                        shutdown = true;
+                        return;
+                    }
+                    if (ready && !shutdown) {
                         setupSendSystem();
                         setupReceiveSystem();
                     }
@@ -265,83 +282,105 @@ public class AudioConnection {
     }
 
     protected void removeUserSSRC(long userId) {
-        for (Int2LongMap.Entry entry : ssrcMap.int2LongEntrySet()) {
-            if (entry.getLongValue() == userId) {
-                int ssrc = entry.getIntKey();
-                ssrcMap.remove(ssrc);
-                Decoder decoder = opusDecoders.remove(ssrc);
-                if (decoder != null) { // cleanup decoder
-                    decoder.close();
+        Decoder removedDecoder = null;
+        synchronized (ssrcLock) {
+            for (Int2LongMap.Entry entry : ssrcMap.int2LongEntrySet()) {
+                if (entry.getLongValue() == userId) {
+                    int ssrc = entry.getIntKey();
+                    ssrcMap.remove(ssrc);
+                    removedDecoder = opusDecoders.remove(ssrc);
+                    break;
                 }
-                return;
             }
         }
+        if (removedDecoder != null) { // cleanup decoder
+            removedDecoder.close();
+        }
+        combinedQueue.keySet().removeIf(u -> u.getIdLong() == userId);
     }
 
     protected void updateUserSSRC(int ssrc, long userId) {
-        if (ssrcMap.containsKey(ssrc)) {
-            long previousId = ssrcMap.get(ssrc);
-            if (previousId != userId) {
-                // Different User already existed with this ssrc. What should we do? Just
-                // replace?
-                // Probably should nuke the old opusDecoder.
-                // Log for now and see if any user report the error.
-                LOG.error(
-                        "Yeah.. So.. JDA received a UserSSRC update for an ssrc that already had a User set. Inform"
-                                + " devs.\n"
-                                + "ChannelId: {} SSRC: {} oldId: {} newId: {}",
-                        channel.getId(),
-                        ssrc,
-                        previousId,
-                        userId);
-            }
-        } else {
-            ssrcMap.put(ssrc, userId);
+        synchronized (ssrcLock) {
+            if (ssrcMap.containsKey(ssrc)) {
+                long previousId = ssrcMap.get(ssrc);
+                if (previousId != userId) {
+                    // Different User already existed with this ssrc. What should we do? Just
+                    // replace?
+                    // Probably should nuke the old opusDecoder.
+                    // Log for now and see if any user report the error.
+                    LOG.error(
+                            "Yeah.. So.. JDA received a UserSSRC update for an ssrc that already had a User set. Inform"
+                                    + " devs.\n"
+                                    + "ChannelId: {} SSRC: {} oldId: {} newId: {}",
+                            channel.getId(),
+                            ssrc,
+                            previousId,
+                            userId);
+                }
+            } else {
+                ssrcMap.put(ssrc, userId);
 
-            // Only create a decoder if we are actively handling received audio.
-            if (receiveHandler != null && AudioNatives.ensureOpus()) {
-                opusDecoders.put(ssrc, new Decoder(ssrc));
+                // Only create a decoder if we are actively handling received audio.
+                if (receiveHandler != null && AudioNatives.ensureOpus()) {
+                    opusDecoders.put(ssrc, new Decoder(ssrc));
+                }
             }
         }
     }
 
     /* Internals */
 
-    private synchronized void setupSendSystem() {
-        if (udpChannel != null && udpChannel.isActive() && sendHandler != null && sendSystem == null) {
-            setSpeaking(speakingMode);
-            IAudioSendFactory factory = getJDA().getAudioSendFactory();
-            packetProvider = new PacketProvider();
-            sendSystem = factory.createSendSystem(packetProvider);
-            sendSystem.setContextMap(getJDA().getContextMap());
-            sendSystem.start();
-        } else if (sendHandler == null && sendSystem != null) {
-            sendSystem.shutdown();
-            sendSystem = null;
-            if (packetProvider != null) {
-                packetProvider.release();
-                packetProvider = null;
-            }
+    private void setupSendSystem() {
+        systemLock.lock();
+        try {
+            if (udpChannel != null && udpChannel.isActive() && sendHandler != null && sendSystem == null) {
+                setSpeaking(speakingMode);
+                IAudioSendFactory factory = getJDA().getAudioSendFactory();
+                packetProvider = new PacketProvider();
+                sendSystem = factory.createSendSystem(packetProvider);
+                sendSystem.setContextMap(getJDA().getContextMap());
+                sendSystem.start();
+            } else if (sendHandler == null && sendSystem != null) {
+                sendSystem.shutdown();
+                sendSystem = null;
+                if (packetProvider != null) {
+                    packetProvider.release();
+                    packetProvider = null;
+                }
 
-            if (opusEncoder != null) {
-                Opus.INSTANCE.opus_encoder_destroy(opusEncoder);
-                opusEncoder = null;
+                if (opusEncoder != 0L) {
+                    Opus.destroyEncoder(opusEncoder);
+                    opusEncoder = 0L;
+                }
             }
+        } finally {
+            systemLock.unlock();
         }
     }
 
-    private synchronized void setupReceiveSystem() {
-        if (receiveHandler != null && receiveHandler.canReceiveCombined()) {
-            setupCombinedExecutor();
-        } else if (receiveHandler == null || !receiveHandler.canReceiveCombined()) {
-            if (combinedAudioExecutor != null) {
-                combinedAudioExecutor.shutdownNow();
-                combinedAudioExecutor = null;
+    private void setupReceiveSystem() {
+        systemLock.lock();
+        try {
+            if (shutdown) {
+                return;
             }
-            if (receiveHandler == null) {
-                opusDecoders.values().forEach(Decoder::close);
-                opusDecoders.clear();
+            if (receiveHandler != null && receiveHandler.canReceiveCombined()) {
+                setupCombinedExecutor();
+            } else if (receiveHandler == null || !receiveHandler.canReceiveCombined()) {
+                if (combinedAudioExecutor != null) {
+                    combinedAudioExecutor.shutdownNow();
+                    combinedAudioExecutor = null;
+                }
+                combinedQueue.clear();
+                if (receiveHandler == null) {
+                    synchronized (ssrcLock) {
+                        opusDecoders.values().forEach(Decoder::close);
+                        opusDecoders.clear();
+                    }
+                }
             }
+        } finally {
+            systemLock.unlock();
         }
     }
 
@@ -350,45 +389,75 @@ public class AudioConnection {
         boolean shouldDecode = handler != null && (handler.canReceiveUser() || handler.canReceiveCombined());
         boolean canReceive = handler != null
                 && (handler.canReceiveUser() || handler.canReceiveCombined() || handler.canReceiveEncoded());
-        if (canReceive && webSocket.getSecretKey() != null) {
+        if (!shutdown && canReceive && webSocket.getSecretKey() != null && buffer.readableBytes() >= 12) {
             couldReceive = true;
 
-            AudioPacket audioPacket = new AudioPacket(buffer);
-            int ssrc = audioPacket.getSSRC();
-            long userId = ssrcMap.getOrDefault(ssrc, 0L);
-            if (userId == 0L) {
-                return;
-            }
-
-            AudioPacket decryptedPacket = audioPacket.asDecryptAudioPacket(webSocket.crypto, userId, decryptBuffer);
-            if (decryptedPacket == null) {
-                return;
-            }
-
-            Decoder decoder = opusDecoders.get(ssrc);
-            if (decoder == null) {
-                if (AudioNatives.ensureOpus()) {
-                    opusDecoders.put(ssrc, decoder = new Decoder(ssrc));
-                } else if (!handler.canReceiveEncoded()) {
-                    LOG.error("Unable to decode audio due to missing opus binaries!");
+            int ssrc = AudioPacket.readSSRC(buffer);
+            long userId;
+            Decoder decoder;
+            synchronized (ssrcLock) {
+                userId = ssrcMap.getOrDefault(ssrc, 0L);
+                if (userId == 0L) {
                     return;
                 }
-            }
-            OpusPacket opusPacket = new OpusPacket(decryptedPacket, userId, decoder);
-            if (handler.canReceiveEncoded()) {
-                handler.handleEncodedAudio(opusPacket);
-            }
-            if (!shouldDecode || !opusPacket.canDecode()) {
-                return;
+                boolean canReceiveEncoded = handler.canReceiveEncoded();
+                decoder = opusDecoders.get(ssrc);
+                if (decoder == null && (shouldDecode || canReceiveEncoded)) {
+                    if (AudioNatives.ensureOpus()) {
+                        decoder = new Decoder(ssrc);
+                        opusDecoders.put(ssrc, decoder);
+                    } else if (!canReceiveEncoded) {
+                        LOG.error("Unable to decode audio due to missing opus binaries!");
+                        return;
+                    }
+                }
             }
 
-            User user = getJDA().getUserById(userId);
-            if (user == null) {
-                LOG.warn("Received audio data with a known SSRC, but the userId associate with the SSRC"
-                        + " is unknown to JDA! You likely need to cache members.");
-                return;
+            boolean canReceiveEncoded = handler.canReceiveEncoded();
+            short[] decodedAudio;
+            User user = null;
+            synchronized (receiveLock) {
+                if (shutdown || webSocket.crypto == null) {
+                    return;
+                }
+                if (canReceiveEncoded) {
+                    AudioPacket audioPacket = new AudioPacket(buffer);
+                    AudioPacket decryptedPacket =
+                            audioPacket.asDecryptAudioPacket(webSocket.crypto, userId, decryptBuffer);
+                    if (decryptedPacket == null) {
+                        return;
+                    }
+                    OpusPacket opusPacket = new OpusPacket(decryptedPacket, userId, decoder);
+                    handler.handleEncodedAudio(opusPacket);
+                    if (!shouldDecode || !opusPacket.canDecode()) {
+                        return;
+                    }
+                    user = getJDA().getUserById(userId);
+                    if (user == null) {
+                        LOG.warn("Received audio data with a known SSRC, but the userId associate with the SSRC"
+                                + " is unknown to JDA! You likely need to cache members.");
+                        return;
+                    }
+                    decodedAudio = opusPacket.decode();
+                } else {
+                    char seq = AudioPacket.readSequence(buffer);
+                    if (!shouldDecode || decoder == null || !decoder.isInOrder(seq)) {
+                        return;
+                    }
+                    user = getJDA().getUserById(userId);
+                    if (user == null) {
+                        LOG.warn("Received audio data with a known SSRC, but the userId associate with the SSRC"
+                                + " is unknown to JDA! You likely need to cache members.");
+                        return;
+                    }
+                    ByteBuffer decrypted = AudioPacket.decryptPacket(buffer, webSocket.crypto, userId, decryptBuffer);
+                    if (decrypted == null) {
+                        return;
+                    }
+                    int timestamp = AudioPacket.readTimestamp(buffer);
+                    decodedAudio = decoder.decodeFromOpus(seq, timestamp, decrypted);
+                }
             }
-            short[] decodedAudio = opusPacket.decode();
             if (decodedAudio == null) {
                 return;
             }
@@ -408,89 +477,117 @@ public class AudioConnection {
         }
     }
 
-    private synchronized void setupCombinedExecutor() {
-        if (combinedAudioExecutor == null) {
-            combinedAudioExecutor = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform()
-                    .daemon(true)
-                    .name(threadIdentifier + " Combined Thread")
-                    .uncaughtExceptionHandler((thread, throwable) -> {
-                        LOG.error(
-                                "I have no idea how, but there was an uncaught exception in the combinedAudioExecutor",
-                                throwable);
-                        JDAImpl api = getJDA();
-                        api.handleEvent(new ExceptionEvent(api, throwable, true));
-                    })
-                    .factory());
-            combinedAudioExecutor.scheduleAtFixedRate(
-                    () -> {
-                        getJDA().setContext();
-                        try {
-                            List<User> users = new ArrayList<>();
-                            List<short[]> audioParts = new ArrayList<>();
-                            if (receiveHandler != null && receiveHandler.canReceiveCombined()) {
-                                long currentTime = System.currentTimeMillis();
-                                for (Map.Entry<User, Queue<AudioData>> entry : combinedQueue.entrySet()) {
-                                    User user = entry.getKey();
-                                    Queue<AudioData> queue = entry.getValue();
+    private void setupCombinedExecutor() {
+        systemLock.lock();
+        try {
+            if (combinedAudioExecutor == null) {
+                combinedAudioExecutor = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform()
+                        .daemon(true)
+                        .name(threadIdentifier + " Combined Thread")
+                        .uncaughtExceptionHandler((thread, throwable) -> {
+                            LOG.error(
+                                    "I have no idea how, but there was an uncaught exception in the combinedAudioExecutor",
+                                    throwable);
+                            JDAImpl api = getJDA();
+                            api.handleEvent(new ExceptionEvent(api, throwable, true));
+                        })
+                        .factory());
+                final List<short[]> reusableParts = new ArrayList<>(4);
+                combinedAudioExecutor.scheduleAtFixedRate(
+                        () -> {
+                            getJDA().setContext();
+                            try {
+                                AudioReceiveHandler handler = receiveHandler;
+                                if (handler != null && handler.canReceiveCombined()) {
+                                    if (combinedQueue.isEmpty()) {
+                                        handler.handleCombinedAudio(SILENCE_COMBINED_AUDIO);
+                                        return;
+                                    }
+                                    int queueCount = combinedQueue.size();
+                                    List<User> users = null;
+                                    reusableParts.clear();
+                                    long currentTime = System.currentTimeMillis();
+                                    for (Map.Entry<User, Queue<AudioData>> entry : combinedQueue.entrySet()) {
+                                        Queue<AudioData> queue = entry.getValue();
 
-                                    if (queue.isEmpty()) {
-                                        continue;
+                                        if (queue.isEmpty()) {
+                                            continue;
+                                        }
+
+                                        AudioData audioData = queue.poll();
+                                        // Make sure the audio packet is younger than 100ms
+                                        while (audioData != null && currentTime - audioData.time > queueTimeout) {
+                                            audioData = queue.poll();
+                                        }
+
+                                        // If none of the audio packets were younger than 100ms, then
+                                        // there is nothing to add.
+                                        if (audioData == null) {
+                                            continue;
+                                        }
+                                        if (users == null) {
+                                            users = new ArrayList<>(queueCount);
+                                        }
+                                        users.add(entry.getKey());
+                                        reusableParts.add(audioData.data);
                                     }
 
-                                    AudioData audioData = queue.poll();
-                                    // Make sure the audio packet is younger than 100ms
-                                    while (audioData != null && currentTime - audioData.time > queueTimeout) {
-                                        audioData = queue.poll();
-                                    }
-
-                                    // If none of the audio packets were younger than 100ms, then
-                                    // there is nothing to add.
-                                    if (audioData == null) {
-                                        continue;
-                                    }
-                                    users.add(user);
-                                    audioParts.add(audioData.data);
-                                }
-
-                                if (!audioParts.isEmpty()) {
-                                    int audioLength = audioParts.stream()
-                                            .mapToInt(it -> it.length)
-                                            .max()
-                                            .getAsInt();
-                                    short[] mix = new short[1920]; // 960 PCM samples for each channel
-                                    int sample;
-                                    for (int i = 0; i < audioLength; i++) {
-                                        sample = 0;
-                                        for (Iterator<short[]> iterator = audioParts.iterator(); iterator.hasNext(); ) {
-                                            short[] audio = iterator.next();
-                                            if (i < audio.length) {
-                                                sample += audio[i];
-                                            } else {
-                                                iterator.remove();
+                                    int partCount = reusableParts.size();
+                                    if (partCount > 0) {
+                                        short[] mix = new short[1920]; // 960 PCM samples for each channel
+                                        if (partCount == 1) {
+                                            short[] src = reusableParts.get(0);
+                                            System.arraycopy(src, 0, mix, 0, Math.min(src.length, 1920));
+                                        } else {
+                                            int audioLength = 0;
+                                            for (int p = 0; p < partCount; p++) {
+                                                int len = reusableParts.get(p).length;
+                                                if (len > audioLength) {
+                                                    audioLength = len;
+                                                }
+                                            }
+                                            int activeCount = partCount;
+                                            for (int i = 0; i < audioLength; i++) {
+                                                int sample = 0;
+                                                for (int p = 0; p < activeCount; ) {
+                                                    short[] audio = reusableParts.get(p);
+                                                    if (i < audio.length) {
+                                                        sample += audio[i];
+                                                        p++;
+                                                    } else {
+                                                        int lastIdx = --activeCount;
+                                                        if (p != lastIdx) {
+                                                            reusableParts.set(p, reusableParts.get(lastIdx));
+                                                        }
+                                                    }
+                                                }
+                                                if (sample > Short.MAX_VALUE) {
+                                                    mix[i] = Short.MAX_VALUE;
+                                                } else if (sample < Short.MIN_VALUE) {
+                                                    mix[i] = Short.MIN_VALUE;
+                                                } else {
+                                                    mix[i] = (short) sample;
+                                                }
                                             }
                                         }
-                                        if (sample > Short.MAX_VALUE) {
-                                            mix[i] = Short.MAX_VALUE;
-                                        } else if (sample < Short.MIN_VALUE) {
-                                            mix[i] = Short.MIN_VALUE;
-                                        } else {
-                                            mix[i] = (short) sample;
-                                        }
+                                        reusableParts.clear();
+                                        handler.handleCombinedAudio(new CombinedAudio(users, mix));
+                                    } else {
+                                        // No audio to mix, provide 20 MS of silence.
+                                        // (960 PCM samples for each channel)
+                                        handler.handleCombinedAudio(SILENCE_COMBINED_AUDIO);
                                     }
-                                    receiveHandler.handleCombinedAudio(new CombinedAudio(users, mix));
-                                } else {
-                                    // No audio to mix, provide 20 MS of silence.
-                                    // (960 PCM samples for each channel)
-                                    receiveHandler.handleCombinedAudio(new CombinedAudio(List.of(), new short[1920]));
                                 }
+                            } catch (Exception e) {
+                                LOG.error("There was some unexpected exception in the combinedAudioExecutor!", e);
                             }
-                        } catch (Exception e) {
-                            LOG.error("There was some unexpected exception in the combinedAudioExecutor!", e);
-                        }
-                    },
-                    0,
-                    20,
-                    TimeUnit.MILLISECONDS);
+                        },
+                        0,
+                        20,
+                        TimeUnit.MILLISECONDS);
+            }
+        } finally {
+            systemLock.unlock();
         }
     }
 
@@ -516,8 +613,13 @@ public class AudioConnection {
             opusOutputBuffer.clear();
         }
 
-        int result = Opus.INSTANCE.opus_encode(
-                opusEncoder, inputShorts, OpusPacket.OPUS_FRAME_SIZE, opusOutputBuffer, opusOutputBuffer.capacity());
+        int result;
+        try {
+            result = Opus.encode(opusEncoder, inputShorts, OpusPacket.OPUS_FRAME_SIZE, opusOutputBuffer);
+        } catch (OpusException ex) {
+            LOG.error("Received error code from opus_encode(...): {}", ex.getErrorCode(), ex);
+            return null;
+        }
         if (result <= 0) {
             LOG.error("Received error code from opus_encode(...): {}", result);
             return null;
@@ -551,7 +653,9 @@ public class AudioConnection {
         private int timestamp = 0; // Used to sync up our packets within the same timeframe of other people
         // talking.
         private ByteBuffer temporaryDirectBuffer = null;
+        private final Object packetLock = new Object();
         private ByteBuffer datagramBuffer = null;
+        private boolean released = false;
 
         @Nonnull
         @Override
@@ -620,16 +724,36 @@ public class AudioConnection {
 
         @Override
         public ByteBuffer getNextPacketRaw(boolean unused) {
-            return provideNextPacket() ? buffer.nioBuffer() : null;
+            synchronized (packetLock) {
+                return (!shutdown && !released && provideNextPacket()) ? buffer.nioBuffer() : null;
+            }
         }
 
         @Override
         public ByteBuf getNextPacketByteBuf(boolean unused) {
-            return provideNextPacket() ? buffer.buffer().retainedSlice() : null;
+            synchronized (packetLock) {
+                if (shutdown || released || !provideNextPacket()) {
+                    return null;
+                }
+                ByteBuf src = buffer.buffer();
+                int len = src.readableBytes();
+                DatagramChannel ch = udpChannel;
+                ByteBuf packetBuf = (ch != null ? ch.alloc() : src.alloc()).ioBuffer(len);
+                try {
+                    packetBuf.writeBytes(src, src.readerIndex(), len);
+                    return packetBuf;
+                } catch (Throwable t) {
+                    packetBuf.release();
+                    throw t;
+                }
+            }
         }
 
         public void release() {
-            buffer.release();
+            synchronized (packetLock) {
+                released = true;
+                buffer.release();
+            }
         }
 
         private ByteBuffer ensureDirect(ByteBuffer buffer) {
@@ -638,7 +762,7 @@ public class AudioConnection {
             }
 
             if (temporaryDirectBuffer == null) {
-                temporaryDirectBuffer = ByteBuffer.allocateDirect(buffer.remaining());
+                temporaryDirectBuffer = ByteBuffer.allocateDirect(Math.max(1024, buffer.remaining()));
             }
 
             temporaryDirectBuffer = IOUtil.replace(temporaryDirectBuffer, buffer);
@@ -646,7 +770,7 @@ public class AudioConnection {
         }
 
         private ByteBuffer encodeAudio(ByteBuffer rawAudio) {
-            if (opusEncoder == null) {
+            if (opusEncoder == 0L) {
                 if (!AudioNatives.ensureOpus()) {
                     if (!printedError) {
                         LOG.error("Unable to process PCM audio without opus binaries!");
@@ -654,11 +778,11 @@ public class AudioConnection {
                     printedError = true;
                     return null;
                 }
-                IntBuffer error = IntBuffer.allocate(1);
-                opusEncoder = Opus.INSTANCE.opus_encoder_create(
-                        OpusPacket.OPUS_SAMPLE_RATE, OpusPacket.OPUS_CHANNEL_COUNT, Opus.OPUS_APPLICATION_AUDIO, error);
-                if (error.get() != Opus.OPUS_OK && opusEncoder == null) {
-                    LOG.error("Received error status from opus_encoder_create(...): {}", error.get());
+                try {
+                    opusEncoder = Opus.createEncoder(
+                            OpusPacket.OPUS_SAMPLE_RATE, OpusPacket.OPUS_CHANNEL_COUNT, Opus.APPLICATION_AUDIO);
+                } catch (OpusException ex) {
+                    LOG.error("{}", ex.getMessage());
                     return null;
                 }
             }
@@ -679,8 +803,7 @@ public class AudioConnection {
         }
 
         private void loadEncryptedPacketData(ByteBuffer rawAudio) {
-            AudioPacket packet = new AudioPacket(seq, timestamp, webSocket.getSSRC(), rawAudio);
-            packet.asEncryptedPacket(webSocket.crypto, buffer);
+            AudioPacket.writeEncryptedPacket(seq, timestamp, webSocket.getSSRC(), rawAudio, webSocket.crypto, buffer);
         }
 
         @Override

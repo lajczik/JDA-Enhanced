@@ -31,7 +31,7 @@ public class CombinedAudio {
     protected short[] audioData;
 
     public CombinedAudio(@Nonnull List<User> users, @Nonnull short[] audioData) {
-        this.users = Collections.unmodifiableList(users);
+        this.users = users.isEmpty() ? List.of() : Collections.unmodifiableList(users);
         this.audioData = audioData;
     }
 

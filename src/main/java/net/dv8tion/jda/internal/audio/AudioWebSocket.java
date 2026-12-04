@@ -27,6 +27,10 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.codec.http.*;
 import io.netty.handler.codec.http.websocketx.*;
 import io.netty.handler.ssl.SslContext;
+import io.netty.handler.timeout.IdleState;
+import io.netty.handler.timeout.IdleStateEvent;
+import io.netty.handler.timeout.IdleStateHandler;
+import io.netty.util.ReferenceCountUtil;
 import net.dv8tion.jda.api.JDAInfo;
 import net.dv8tion.jda.api.audio.SpeakingMode;
 import net.dv8tion.jda.api.audio.dave.DaveProtocolCallbacks;
@@ -54,8 +58,11 @@ import org.slf4j.Logger;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
 import java.util.EnumSet;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import javax.annotation.Nonnull;
@@ -63,10 +70,15 @@ import javax.annotation.Nonnull;
 class AudioWebSocket implements DaveProtocolCallbacks {
     public static final Logger LOG = JDALogger.getLog(AudioWebSocket.class);
     public static final int DISCORD_SECRET_KEY_LENGTH = 32;
-    private static final byte[] UDP_KEEP_ALIVE = {(byte) 0xC9, 0, 0, 0, 0, 0, 0, 0, 0};
+    private static final ByteBuf UDP_KEEP_ALIVE_BUF =
+            Unpooled.unreleasableBuffer(Unpooled.wrappedBuffer(new byte[] {(byte) 0xC9, 0, 0, 0, 0, 0, 0, 0, 0})
+                    .asReadOnly());
+    private static final int MAX_BINARY_SCRATCH_CAPACITY = 64 * 1024;
     private final AudioConnection audioConnection;
     private final ConnectionListener listener;
     private final ScheduledExecutorService keepAlivePool;
+    private final ConcurrentLinkedQueue<Object> payloadQueue = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean payloadDraining = new AtomicBoolean(false);
     private final Guild guild;
     private final String sessionId;
     private final String token;
@@ -79,6 +91,7 @@ class AudioWebSocket implements DaveProtocolCallbacks {
     protected volatile CloseFrameInfo serverCloseFrame;
     protected volatile CloseFrameInfo clientCloseFrame;
     private DaveSession daveSession;
+    private final AtomicInteger missedHeartbeats = new AtomicInteger(0);
     private volatile ConnectionStatus connectionStatus = ConnectionStatus.NOT_CONNECTED;
     private boolean ready = false;
     private boolean reconnecting = false;
@@ -86,6 +99,7 @@ class AudioWebSocket implements DaveProtocolCallbacks {
     private int ssrc;
     private byte[] secretKey;
     private Future<?> keepAliveHandle;
+    private ByteBuffer binaryScratch;
     private InetSocketAddress address;
     private long sequence;
 
@@ -127,23 +141,107 @@ class AudioWebSocket implements DaveProtocolCallbacks {
         }
     }
 
-    private static ByteBuffer toByteBuffer(ByteBuf buf) {
+    private ByteBuffer toByteBuffer(ByteBuf buf) {
         if (buf.nioBufferCount() == 1) {
             return buf.nioBuffer();
         }
-        // Consolidate multiple NIO buffers into a single contiguous ByteBuffer
-        // without leaking a copy() ByteBuf
         ByteBuffer[] nioBuffers = buf.nioBuffers();
         int totalLen = 0;
         for (ByteBuffer b : nioBuffers) {
             totalLen += b.remaining();
         }
-        ByteBuffer combined = ByteBuffer.allocateDirect(totalLen);
+        ByteBuffer combined = this.binaryScratch;
+        if (combined == null || combined.capacity() < totalLen) {
+            combined = ByteBuffer.allocateDirect(totalLen);
+            if (totalLen <= MAX_BINARY_SCRATCH_CAPACITY) {
+                this.binaryScratch = combined;
+            }
+        } else {
+            combined.clear();
+        }
         for (ByteBuffer b : nioBuffers) {
             combined.put(b);
         }
         combined.flip();
         return combined;
+    }
+
+    private void enqueueConnect(HttpHeaders headers) {
+        if (shutdown) {
+            return;
+        }
+        payloadQueue.add(headers);
+        schedulePayloadDrain();
+    }
+
+    private void enqueueFrame(WebSocketFrame frame) {
+        if (shutdown) {
+            return;
+        }
+        frame.retain();
+        payloadQueue.add(frame);
+        schedulePayloadDrain();
+    }
+
+    private void schedulePayloadDrain() {
+        if (shutdown || !payloadDraining.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            getJDA().getCallbackPool().execute(this::drainPayloads);
+        } catch (RejectedExecutionException ex) {
+            payloadDraining.set(false);
+            clearPendingPayloads();
+        }
+    }
+
+    private void drainPayloads() {
+        try {
+            getJDA().setContext();
+            while (!shutdown) {
+                Object task = payloadQueue.poll();
+                if (task == null) {
+                    break;
+                }
+                try {
+                    if (task instanceof HttpHeaders headers) {
+                        onConnected(headers);
+                    } else if (task instanceof BinaryWebSocketFrame bin) {
+                        onBinaryMessage(bin.content());
+                    } else if (task instanceof TextWebSocketFrame txt) {
+                        onTextMessage(txt.content());
+                    }
+                } catch (Throwable t) {
+                    LOG.error("Encountered exception while processing audio gateway payload", t);
+                } finally {
+                    if (task instanceof WebSocketFrame frame) {
+                        ReferenceCountUtil.safeRelease(frame);
+                    }
+                }
+            }
+        } finally {
+            if (shutdown) {
+                clearPendingPayloads();
+            }
+            payloadDraining.set(false);
+            if (!shutdown && !payloadQueue.isEmpty() && payloadDraining.compareAndSet(false, true)) {
+                try {
+                    getJDA().getCallbackPool().execute(this::drainPayloads);
+                } catch (RejectedExecutionException ex) {
+                    payloadDraining.set(false);
+                    clearPendingPayloads();
+                }
+            }
+        }
+    }
+
+    private void clearPendingPayloads() {
+        Object task;
+        while ((task = payloadQueue.poll()) != null) {
+            if (task instanceof WebSocketFrame frame) {
+                ReferenceCountUtil.safeRelease(frame);
+            }
+        }
     }
 
     /* Used by AudioConnection */
@@ -152,18 +250,20 @@ class AudioWebSocket implements DaveProtocolCallbacks {
         if (LOG.isTraceEnabled()) {
             LOG.trace("<- {}", message);
         }
-        if (channel != null && channel.isActive()) {
-            ByteBuf buf = channel.alloc().buffer();
+        Channel ch = this.channel;
+        if (ch != null && ch.isActive()) {
+            ByteBuf buf = ch.alloc().buffer(96);
             SerializationUtil.writeJson(buf, message.toMap());
-            channel.writeAndFlush(new TextWebSocketFrame(buf));
+            ch.writeAndFlush(new TextWebSocketFrame(buf), ch.voidPromise());
         }
     }
 
     protected void send(String message) {
         LOG.trace("<- {}", message);
-        if (channel != null && channel.isActive()) {
-            ByteBuf buf = ByteBufUtil.writeUtf8(channel.alloc(), message);
-            channel.writeAndFlush(new TextWebSocketFrame(buf));
+        Channel ch = this.channel;
+        if (ch != null && ch.isActive()) {
+            ByteBuf buf = ByteBufUtil.writeUtf8(ch.alloc(), message);
+            ch.writeAndFlush(new TextWebSocketFrame(buf), ch.voidPromise());
         }
     }
 
@@ -200,12 +300,14 @@ class AudioWebSocket implements DaveProtocolCallbacks {
             NettyConfig nettyConfig = getJDA().getNettyConfig();
             this.group = getJDA().getAudioEventLoopGroup();
             this.ownsEventLoopGroup = false;
+            this.missedHeartbeats.set(0);
 
             HttpHeaders customHeaders = new DefaultHttpHeaders();
             customHeaders.add(
                     HttpHeaderNames.USER_AGENT, getJDA().getRequester().getUserAgent());
             WebSocketClientHandshaker handshaker =
                     NettyUtils.newHandshaker(uri, customHeaders, nettyConfig.getMaxFramePayloadLength());
+            CompletableFuture<Void> handshakeFuture = new CompletableFuture<>();
 
             changeStatus(ConnectionStatus.CONNECTING_AWAITING_WEBSOCKET_CONNECT);
 
@@ -219,24 +321,48 @@ class AudioWebSocket implements DaveProtocolCallbacks {
                     if (sslCtx != null) {
                         p.addLast("ssl", sslCtx.newHandler(ch.alloc(), host, port));
                     }
+                    p.addLast("idle-handler", new IdleStateHandler(120, 0, 0, TimeUnit.SECONDS));
                     p.addLast("http-codec", new HttpClientCodec());
                     p.addLast(
                             "http-aggregator",
                             new HttpObjectAggregator(nettyConfig.getHttpAggregatorMaxContentLength()));
-                    p.addLast("ws-handler", new AudioWebSocketHandler(handshaker));
+                    p.addLast("ws-handler", new AudioWebSocketHandler(handshaker, handshakeFuture));
                 }
             });
 
             ChannelFuture connectFuture = b.connect(host, port);
-            this.channel = connectFuture.channel();
+            Channel pendingChannel = connectFuture.channel();
+            this.channel = pendingChannel;
+            io.netty.util.concurrent.ScheduledFuture<?> handshakeTimeout = pendingChannel
+                    .eventLoop()
+                    .schedule(
+                            () -> {
+                                if (handshakeFuture.completeExceptionally(
+                                        new TimeoutException("Audio WebSocket handshake timed out"))) {
+                                    LOG.warn("Timed out waiting for Audio WebSocket handshake to {}", wssEndpoint);
+                                    pendingChannel.close();
+                                    if (NettyUtils.isSameChannel(this.channel, pendingChannel)) {
+                                        this.channel = null;
+                                    }
+                                    close(ConnectionStatus.ERROR_WEBSOCKET_UNABLE_TO_CONNECT);
+                                }
+                            },
+                            15,
+                            TimeUnit.SECONDS);
+            handshakeFuture.whenComplete((ignored, err) -> handshakeTimeout.cancel(false));
             connectFuture.addListener((ChannelFutureListener) future -> {
                 if (!future.isSuccess()) {
-                    LOG.warn(
-                            "Failed to establish websocket connection to {}: {}\n"
-                                    + "Closing connection and attempting to reconnect.",
-                            wssEndpoint,
-                            future.cause().getMessage());
-                    close(ConnectionStatus.ERROR_WEBSOCKET_UNABLE_TO_CONNECT);
+                    if (handshakeFuture.completeExceptionally(future.cause())) {
+                        LOG.warn(
+                                "Failed to establish websocket connection to {}: {}\n"
+                                        + "Closing connection and attempting to reconnect.",
+                                wssEndpoint,
+                                future.cause().getMessage());
+                        if (NettyUtils.isSameChannel(this.channel, pendingChannel)) {
+                            this.channel = null;
+                        }
+                        close(ConnectionStatus.ERROR_WEBSOCKET_UNABLE_TO_CONNECT);
+                    }
                 }
             });
         } catch (Exception e) {
@@ -269,14 +395,21 @@ class AudioWebSocket implements DaveProtocolCallbacks {
             }
             if (channel != null && channel.isActive()) {
                 clientCloseFrame = new CloseFrameInfo(1000, null);
-                channel.writeAndFlush(new CloseWebSocketFrame(1000, null)).addListener(ChannelFutureListener.CLOSE);
+                NettyUtils.closeWebSocket(channel, 1000, null);
             }
             clearCloseFrames();
+            clearPendingPayloads();
+            binaryScratch = null;
             if (ownsEventLoopGroup && group != null) {
                 group.shutdownGracefully();
             }
 
             audioConnection.shutdown();
+            CryptoAdapter adapter = this.crypto;
+            this.crypto = null;
+            if (adapter != null) {
+                adapter.release();
+            }
             daveSession.destroy();
 
             AudioChannel disconnectedChannel = manager.getConnectedChannel();
@@ -379,7 +512,8 @@ class AudioWebSocket implements DaveProtocolCallbacks {
     public void onTextMessage(ByteBuf data) {
         try {
             boolean deduplicate = getJDA().getSessionConfig().isStringDeduplication();
-            handleEvent(DataObject.fromJson(data, deduplicate));
+            boolean lazy = getJDA().getSessionConfig().isLazyParsing();
+            handleEvent(DataObject.fromJson(data, deduplicate, lazy));
         } catch (Exception ex) {
             LOG.error("Encountered exception trying to handle an event message", ex);
         }
@@ -457,20 +591,22 @@ class AudioWebSocket implements DaveProtocolCallbacks {
     }
 
     private void sendBinary(int opcode, ByteBuffer payload) {
-        if (channel != null && channel.isActive()) {
-            ByteBuf buffer = channel.alloc().buffer(1 + payload.remaining());
+        Channel ch = this.channel;
+        if (ch != null && ch.isActive()) {
+            ByteBuf buffer = ch.alloc().buffer(1 + payload.remaining());
             buffer.writeByte(opcode);
             buffer.writeBytes(payload);
-            channel.writeAndFlush(new BinaryWebSocketFrame(buffer));
+            ch.writeAndFlush(new BinaryWebSocketFrame(buffer), ch.voidPromise());
         }
     }
 
     private void sendBinary(int opcode, ByteBuf payload) {
-        if (channel != null && channel.isActive()) {
-            ByteBuf buffer = channel.alloc().buffer(1 + payload.readableBytes());
+        Channel ch = this.channel;
+        if (ch != null && ch.isActive()) {
+            ByteBuf buffer = ch.alloc().buffer(1 + payload.readableBytes());
             buffer.writeByte(opcode);
             buffer.writeBytes(payload);
-            channel.writeAndFlush(new BinaryWebSocketFrame(buffer));
+            ch.writeAndFlush(new BinaryWebSocketFrame(buffer), ch.voidPromise());
         }
     }
 
@@ -562,32 +698,46 @@ class AudioWebSocket implements DaveProtocolCallbacks {
                     LOG.debug("Using encryption mode " + encryption.getKey());
                 }
 
-                // Find our external IP and Port using Discord
-                InetSocketAddress externalIpAndPort;
-
+                // Find our external IP and Port using Discord off the Netty EventLoop so UDP discovery cannot deadlock
+                // it
                 changeStatus(ConnectionStatus.CONNECTING_ATTEMPTING_UDP_DISCOVERY);
-                int tries = 0;
-                do {
-                    externalIpAndPort = handleUdpDiscovery(new InetSocketAddress(ip, port), ssrc);
-                    tries++;
-                    if (externalIpAndPort == null && tries > 5) {
-                        close(ConnectionStatus.ERROR_UDP_UNABLE_TO_CONNECT);
+                final int readySsrc = ssrc;
+                final String readyIp = ip;
+                final int readyPort = port;
+                final AudioEncryption readyEncryption = encryption;
+                Thread.ofVirtual().name(guild.getId() + " Audio-UDP-Discovery").start(() -> {
+                    getJDA().setContext();
+                    InetSocketAddress externalIpAndPort;
+                    int tries = 0;
+                    do {
+                        if (shutdown) {
+                            return;
+                        }
+                        externalIpAndPort = handleUdpDiscovery(new InetSocketAddress(readyIp, readyPort), readySsrc);
+                        tries++;
+                        if (externalIpAndPort == null && tries > 5) {
+                            close(ConnectionStatus.ERROR_UDP_UNABLE_TO_CONNECT);
+                            return;
+                        }
+                    } while (externalIpAndPort == null);
+
+                    if (shutdown || channel == null || !channel.isActive()) {
                         return;
                     }
-                } while (externalIpAndPort == null);
 
-                daveSession.assignSsrcToCodec(DaveSession.Codec.OPUS, ssrc);
+                    daveSession.assignSsrcToCodec(DaveSession.Codec.OPUS, readySsrc);
 
-                DataObject object = DataObject.empty()
-                        .put("protocol", "udp")
-                        .put(
-                                "data",
-                                DataObject.empty()
-                                        .put("address", externalIpAndPort.getHostString())
-                                        .put("port", externalIpAndPort.getPort())
-                                        .put("mode", encryption.getKey())); // Discord requires encryption
-                send(VoiceCode.SELECT_PROTOCOL, object);
-                changeStatus(ConnectionStatus.CONNECTING_AWAITING_READY);
+                    DataObject object = DataObject.empty()
+                            .put("protocol", "udp")
+                            .put(
+                                    "data",
+                                    DataObject.empty()
+                                            .put("address", externalIpAndPort.getHostString())
+                                            .put("port", externalIpAndPort.getPort())
+                                            .put("mode", readyEncryption.getKey())); // Discord requires encryption
+                    send(VoiceCode.SELECT_PROTOCOL, object);
+                    changeStatus(ConnectionStatus.CONNECTING_AWAITING_READY);
+                });
                 break;
             }
             case VoiceCode.RESUMED: {
@@ -602,7 +752,7 @@ class AudioWebSocket implements DaveProtocolCallbacks {
                 LOG.trace("-> SESSION_DESCRIPTION {}", contentAll);
                 send(
                         VoiceCode.USER_SPEAKING_UPDATE, // required to receive audio?
-                        DataObject.empty().put("delay", 0).put("speaking", 0).put("ssrc", ssrc));
+                        DataObject.empty(4).put("delay", 0).put("speaking", 0).put("ssrc", ssrc));
                 // secret_key is an array of 32 ints that are less than 256, so they are bytes.
                 DataArray keyArray = contentAll.getObject("d").getArray("secret_key");
 
@@ -611,7 +761,16 @@ class AudioWebSocket implements DaveProtocolCallbacks {
                     secretKey[i] = (byte) keyArray.getInt(i);
                 }
 
-                crypto = new DaveCryptoAdapter(CryptoAdapter.getAdapter(encryption, secretKey), daveSession, ssrc);
+                CryptoAdapter nextCrypto =
+                        new DaveCryptoAdapter(CryptoAdapter.getAdapter(encryption, secretKey), daveSession, ssrc);
+                CryptoAdapter previousCrypto;
+                synchronized (audioConnection.receiveLock) {
+                    previousCrypto = this.crypto;
+                    this.crypto = nextCrypto;
+                }
+                if (previousCrypto != null) {
+                    previousCrypto.release();
+                }
                 daveSession.onSelectProtocolAck(contentAll.getObject("d").getInt("dave_protocol_version"));
 
                 LOG.debug("Audio connection has finished connecting!");
@@ -627,6 +786,7 @@ class AudioWebSocket implements DaveProtocolCallbacks {
             }
             case VoiceCode.HEARTBEAT_ACK: {
                 LOG.trace("-> HEARTBEAT_ACK {}", contentAll);
+                missedHeartbeats.set(0);
                 long ping =
                         System.currentTimeMillis() - contentAll.getObject("d").getLong("t");
                 listener.onPing(ping);
@@ -768,11 +928,15 @@ class AudioWebSocket implements DaveProtocolCallbacks {
             Bootstrap udpBootstrap = new Bootstrap();
             udpBootstrap
                     .group(this.group)
-                    .channel(NettyUtils.getDatagramChannelClass(nettyConfig.isUseNativeTransport()))
+                    .channel(NettyUtils.getDatagramChannelClass(nettyConfig.getResolvedTransport()))
                     .handler(datagramHandler);
 
             ChannelFuture bindFuture = udpBootstrap.bind(0).sync();
             DatagramChannel udpChannel = (DatagramChannel) bindFuture.channel();
+            if (shutdown) {
+                udpChannel.close();
+                return null;
+            }
             audioConnection.udpChannel = udpChannel;
 
             // Create a byte buffer of length 74 containing our ssrc.
@@ -805,21 +969,31 @@ class AudioWebSocket implements DaveProtocolCallbacks {
         if (keepAliveHandle != null) {
             LOG.error("Setting up a KeepAlive runnable while the previous one seems to still be active!!");
         }
+        missedHeartbeats.set(0);
+        NettyUtils.configureReaderIdleTimeout(this.channel, Math.max(30_000L, keepAliveInterval * 2L + 15_000L));
 
         Runnable keepAliveRunnable = () -> {
             getJDA().setContext();
-            if (channel != null && channel.isActive()) // TCP keep-alive
+            Channel ch = this.channel;
+            if (ch != null && ch.isActive()) // TCP keep-alive
             {
-                DataObject packet = DataObject.empty().put("t", System.currentTimeMillis());
+                if (missedHeartbeats.getAndIncrement() >= 2) {
+                    missedHeartbeats.set(0);
+                    LOG.warn("Audio WebSocket missed 2 heartbeats! Reconnecting...");
+                    clientCloseFrame = new CloseFrameInfo(4900, "ZOMBIE CONNECTION");
+                    NettyUtils.closeWebSocket(ch, 4900, "ZOMBIE CONNECTION");
+                    return;
+                }
+                DataObject packet = DataObject.empty(4).put("t", System.currentTimeMillis());
                 if (sequence > 0) {
                     packet.put("seq_ack", sequence);
                 }
                 send(VoiceCode.HEARTBEAT, packet);
             }
-            if (audioConnection.udpChannel != null && audioConnection.udpChannel.isActive()) // UDP keep-alive
+            DatagramChannel udp = audioConnection.udpChannel;
+            if (udp != null && udp.isActive()) // UDP keep-alive
             {
-                ByteBuf keepAliveBuf = Unpooled.wrappedBuffer(UDP_KEEP_ALIVE);
-                audioConnection.udpChannel.writeAndFlush(new DatagramPacket(keepAliveBuf, address));
+                udp.writeAndFlush(new DatagramPacket(UDP_KEEP_ALIVE_BUF.retainedSlice(), address), udp.voidPromise());
             }
         };
 
@@ -837,10 +1011,12 @@ class AudioWebSocket implements DaveProtocolCallbacks {
 
     private class AudioWebSocketHandler extends SimpleChannelInboundHandler<Object> {
         private final WebSocketClientHandshaker handshaker;
+        private final CompletableFuture<Void> handshakeFuture;
         private boolean disconnectedHandled = false;
 
-        public AudioWebSocketHandler(WebSocketClientHandshaker handshaker) {
+        public AudioWebSocketHandler(WebSocketClientHandshaker handshaker, CompletableFuture<Void> handshakeFuture) {
             this.handshaker = handshaker;
+            this.handshakeFuture = handshakeFuture;
         }
 
         @Override
@@ -852,7 +1028,10 @@ class AudioWebSocket implements DaveProtocolCallbacks {
         @Override
         public void channelInactive(ChannelHandlerContext ctx) {
             getJDA().setContext();
-            if (!disconnectedHandled) {
+            if (!handshakeFuture.isDone()) {
+                handshakeFuture.completeExceptionally(new ClosedChannelException());
+            }
+            if (!disconnectedHandled && NettyUtils.isSameChannel(ctx.channel(), AudioWebSocket.this.channel)) {
                 disconnectedHandled = true;
                 onDisconnected(
                         serverCloseFrame, clientCloseFrame, serverCloseFrame != null || clientCloseFrame == null);
@@ -864,50 +1043,62 @@ class AudioWebSocket implements DaveProtocolCallbacks {
             getJDA().setContext();
             if (!handshaker.isHandshakeComplete()) {
                 if (msg instanceof FullHttpResponse response) {
-                    handshaker.finishHandshake(ctx.channel(), response);
-                    ChannelHandler httpAggregator = ctx.pipeline().get("http-aggregator");
-                    if (httpAggregator != null) {
-                        ctx.pipeline().remove(httpAggregator);
-                    }
                     int maxPayload = getJDA().getNettyConfig().getMaxFramePayloadLength();
-                    if (ctx.pipeline().get("ws-decoder") != null) {
-                        ctx.pipeline()
-                                .addAfter("ws-decoder", "ws-aggregator", new WebSocketFrameAggregator(maxPayload));
-                    } else {
-                        ctx.pipeline()
-                                .addBefore("ws-handler", "ws-aggregator", new WebSocketFrameAggregator(maxPayload));
-                    }
-                    onConnected(response.headers());
+                    NettyUtils.completeWebSocketHandshake(ctx, handshaker, response, maxPayload, LOG);
+                    handshakeFuture.complete(null);
+                    enqueueConnect(response.headers());
                     return;
                 }
             }
 
             if (msg instanceof WebSocketFrame frame) {
                 switch (frame) {
-                    case TextWebSocketFrame textFrame -> onTextMessage(textFrame.content());
-                    case BinaryWebSocketFrame binaryFrame -> onBinaryMessage(binaryFrame.content());
+                    case TextWebSocketFrame textFrame -> enqueueFrame(textFrame);
+                    case BinaryWebSocketFrame binaryFrame -> enqueueFrame(binaryFrame);
                     case CloseWebSocketFrame closeFrame -> {
                         int rawCode = closeFrame.statusCode();
                         String reason = closeFrame.reasonText();
-                        serverCloseFrame = new CloseFrameInfo(rawCode, reason);
-                        if (!disconnectedHandled) {
-                            disconnectedHandled = true;
-                            onDisconnected(serverCloseFrame, clientCloseFrame, true);
+                        if (NettyUtils.isSameChannel(ctx.channel(), AudioWebSocket.this.channel)) {
+                            serverCloseFrame = new CloseFrameInfo(rawCode, reason);
+                            if (!disconnectedHandled) {
+                                disconnectedHandled = true;
+                                onDisconnected(serverCloseFrame, clientCloseFrame, true);
+                            }
                         }
-                        ctx.close();
+                        NettyUtils.ackCloseFrame(ctx, closeFrame);
                     }
                     case PingWebSocketFrame pingFrame ->
                         ctx.writeAndFlush(
-                                new PongWebSocketFrame(pingFrame.content().retain()));
+                                new PongWebSocketFrame(pingFrame.content().retain()), ctx.voidPromise());
                     default -> {}
                 }
             }
         }
 
         @Override
+        public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+            if (evt instanceof IdleStateEvent idle && idle.state() == IdleState.READER_IDLE) {
+                if (NettyUtils.isSameChannel(ctx.channel(), AudioWebSocket.this.channel)) {
+                    LOG.warn("Audio WebSocket timed out waiting for inbound data; closing...");
+                    clientCloseFrame = new CloseFrameInfo(4900, "READ IDLE TIMEOUT");
+                    NettyUtils.closeWebSocket(ctx.channel(), 4900, "READ IDLE TIMEOUT");
+                } else {
+                    ctx.close();
+                }
+                return;
+            }
+            super.userEventTriggered(ctx, evt);
+        }
+
+        @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
             getJDA().setContext();
-            handleCallbackError(cause);
+            if (!handshakeFuture.isDone()) {
+                handshakeFuture.completeExceptionally(cause);
+            }
+            if (NettyUtils.isSameChannel(ctx.channel(), AudioWebSocket.this.channel)) {
+                handleCallbackError(cause);
+            }
             ctx.close();
         }
     }

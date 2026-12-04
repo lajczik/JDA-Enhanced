@@ -75,16 +75,19 @@ public final class OpusPacket implements Comparable<OpusPacket> {
         }
         int byteIndex = 0;
         byte[] audio = new byte[decoded.length * 2];
-        for (short s : decoded) {
-            if (volume != 1.0) {
-                s = (short) (s * volume);
+        if (volume == 1.0) {
+            for (short s : decoded) {
+                audio[byteIndex] = (byte) ((s >>> 8) & 0xFF);
+                audio[byteIndex + 1] = (byte) (s & 0xFF);
+                byteIndex += 2;
             }
-
-            byte leftByte = (byte) ((s >>> 8) & 0xFF);
-            byte rightByte = (byte) (s & 0xFF);
-            audio[byteIndex] = leftByte;
-            audio[byteIndex + 1] = rightByte;
-            byteIndex += 2;
+        } else {
+            for (short s : decoded) {
+                short scaled = (short) (s * volume);
+                audio[byteIndex] = (byte) ((scaled >>> 8) & 0xFF);
+                audio[byteIndex + 1] = (byte) (scaled & 0xFF);
+                byteIndex += 2;
+            }
         }
         return audio;
     }

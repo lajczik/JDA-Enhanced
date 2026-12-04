@@ -16,36 +16,32 @@
 
 package net.dv8tion.jda.internal.audio;
 
-import com.sun.jna.ptr.PointerByReference;
+import io.github.lajczik.opus4j.Opus;
+import io.github.lajczik.opus4j.OpusException;
 import net.dv8tion.jda.api.audio.OpusPacket;
-import tomp2p.opuswrapper.Opus;
 
 import java.nio.ByteBuffer;
-import java.nio.IntBuffer;
+import java.nio.ByteOrder;
 import java.nio.ShortBuffer;
 
 /**
  * Class that wraps functionality around the Opus decoder.
  */
 public class Decoder {
-    protected final ShortBuffer decodeBuffer = ShortBuffer.allocate(4096);
+    protected final ShortBuffer decodeBuffer =
+            ByteBuffer.allocateDirect(4096 * 2).order(ByteOrder.nativeOrder()).asShortBuffer();
     protected int ssrc;
     protected char lastSeq;
     protected int lastTimestamp;
-    protected PointerByReference opusDecoder;
-    protected byte[] decodeInputBuffer = new byte[1024];
+    protected long opusDecoder;
+    protected ByteBuffer decodeInputBuffer = ByteBuffer.allocateDirect(1024);
 
     protected Decoder(int ssrc) {
         this.ssrc = ssrc;
         this.lastSeq = Character.MAX_VALUE;
         this.lastTimestamp = -1;
 
-        IntBuffer error = IntBuffer.allocate(1);
-        opusDecoder =
-                Opus.INSTANCE.opus_decoder_create(OpusPacket.OPUS_SAMPLE_RATE, OpusPacket.OPUS_CHANNEL_COUNT, error);
-        if (error.get() != Opus.OPUS_OK && opusDecoder == null) {
-            throw new IllegalStateException("Received error code from opus_decoder_create(...): " + error.get());
-        }
+        this.opusDecoder = Opus.createDecoder(OpusPacket.OPUS_SAMPLE_RATE, OpusPacket.OPUS_CHANNEL_COUNT);
     }
 
     public boolean isInOrder(char newSeq) {
@@ -57,25 +53,47 @@ public class Decoder {
     }
 
     public short[] decodeFromOpus(AudioPacket decryptedPacket) {
+        if (decryptedPacket == null) {
+            return decodeFromOpus((char) 0, -1, null);
+        }
+        return decodeFromOpus(
+                decryptedPacket.getSequence(), decryptedPacket.getTimestamp(), decryptedPacket.getEncodedAudio());
+    }
+
+    public synchronized short[] decodeFromOpus(char sequence, int timestamp, ByteBuffer encodedAudio) {
+        if (opusDecoder == 0L) {
+            return null;
+        }
         int result;
         decodeBuffer.clear();
-        if (decryptedPacket == null) // Flag for packet-loss
-        {
-            result = Opus.INSTANCE.opus_decode(opusDecoder, null, 0, decodeBuffer, OpusPacket.OPUS_FRAME_SIZE, 0);
-            lastSeq = Character.MAX_VALUE;
-            lastTimestamp = -1;
-        } else {
-            this.lastSeq = decryptedPacket.getSequence();
-            this.lastTimestamp = decryptedPacket.getTimestamp();
+        try {
+            if (encodedAudio == null) // Flag for packet-loss
+            {
+                result = Opus.decode(opusDecoder, null, decodeBuffer, OpusPacket.OPUS_FRAME_SIZE, 0);
+                lastSeq = Character.MAX_VALUE;
+                lastTimestamp = -1;
+            } else {
+                this.lastSeq = sequence;
+                this.lastTimestamp = timestamp;
 
-            ByteBuffer encodedAudio = decryptedPacket.getEncodedAudio();
-            int length = encodedAudio.remaining();
-            if (decodeInputBuffer.length < length) {
-                decodeInputBuffer = new byte[length];
+                ByteBuffer directInput;
+                if (encodedAudio.isDirect()) {
+                    directInput = encodedAudio;
+                } else {
+                    int length = encodedAudio.remaining();
+                    if (decodeInputBuffer.capacity() < length) {
+                        decodeInputBuffer = ByteBuffer.allocateDirect(length);
+                    }
+                    decodeInputBuffer.clear();
+                    decodeInputBuffer.put(encodedAudio.duplicate());
+                    decodeInputBuffer.flip();
+                    directInput = decodeInputBuffer;
+                }
+                result = Opus.decode(opusDecoder, directInput, decodeBuffer, OpusPacket.OPUS_FRAME_SIZE, 0);
             }
-            encodedAudio.slice().get(decodeInputBuffer, 0, length);
-            result = Opus.INSTANCE.opus_decode(
-                    opusDecoder, decodeInputBuffer, length, decodeBuffer, OpusPacket.OPUS_FRAME_SIZE, 0);
+        } catch (OpusException ex) {
+            handleDecodeError(ex.getErrorCode());
+            return null;
         }
 
         // If we get a result that is less than 0, then there was an error. Return null as a
@@ -121,9 +139,9 @@ public class Decoder {
     }
 
     protected synchronized void close() {
-        if (opusDecoder != null) {
-            Opus.INSTANCE.opus_decoder_destroy(opusDecoder);
-            opusDecoder = null;
+        if (opusDecoder != 0L) {
+            Opus.destroyDecoder(opusDecoder);
+            opusDecoder = 0L;
         }
     }
 }

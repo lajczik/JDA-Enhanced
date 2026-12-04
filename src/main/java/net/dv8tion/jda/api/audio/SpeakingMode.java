@@ -32,6 +32,8 @@ public enum SpeakingMode {
 
     private final int raw;
 
+    private static final SpeakingMode[] VALUES = values();
+
     SpeakingMode(int raw) {
         this.raw = raw;
     }
@@ -50,8 +52,7 @@ public enum SpeakingMode {
         if (mask == 0) {
             return modes;
         }
-        SpeakingMode[] values = SpeakingMode.values();
-        for (SpeakingMode mode : values) {
+        for (SpeakingMode mode : VALUES) {
             if ((mode.raw & mask) == mode.raw) {
                 modes.add(mode);
             }

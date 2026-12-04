@@ -20,8 +20,6 @@ import net.dv8tion.jda.api.utils.data.DataArray;
 
 import java.util.EnumSet;
 import java.util.Locale;
-import java.util.Objects;
-import java.util.stream.Collectors;
 
 public enum AudioEncryption {
     // ordered by priority descending
@@ -50,11 +48,14 @@ public enum AudioEncryption {
     }
 
     public static EnumSet<AudioEncryption> fromArray(DataArray modes) {
-        return modes.stream(DataArray::getString)
-                .map(mode -> mode.toLowerCase(Locale.ROOT))
-                .map(AudioEncryption::forMode)
-                .filter(Objects::nonNull)
-                .collect(Collectors.toCollection(() -> EnumSet.noneOf(AudioEncryption.class)));
+        EnumSet<AudioEncryption> set = EnumSet.noneOf(AudioEncryption.class);
+        for (int i = 0; i < modes.length(); i++) {
+            AudioEncryption enc = forMode(modes.getString(i).toLowerCase(Locale.ROOT));
+            if (enc != null) {
+                set.add(enc);
+            }
+        }
+        return set;
     }
 
     public static AudioEncryption forMode(String mode) {

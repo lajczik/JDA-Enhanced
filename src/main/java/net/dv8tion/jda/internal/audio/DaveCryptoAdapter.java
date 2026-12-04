@@ -45,6 +45,17 @@ public class DaveCryptoAdapter implements CryptoAdapter {
     }
 
     @Override
+    public void release() {
+        if (encryptBuffer != null) {
+            encryptBuffer.release();
+        }
+        if (decryptBuffer != null) {
+            decryptBuffer.release();
+        }
+        transportCryptoAdapter.release();
+    }
+
+    @Override
     public void encrypt(ResizingByteBuf output, ByteBuffer audio) {
         int maxSize = daveSession.getMaxEncryptedFrameSize(DaveSession.MediaType.AUDIO, audio.remaining());
 
