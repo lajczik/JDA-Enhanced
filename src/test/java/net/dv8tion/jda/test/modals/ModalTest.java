@@ -61,9 +61,10 @@ public class ModalTest extends AbstractSnapshotTest {
     @MethodSource("modalComponents")
     @ParameterizedTest
     void testEnabledComponents(SelectMenu component) {
-        assertThatNoException().isThrownBy(() -> Modal.create("id", "title")
-                .addComponents(Label.of("label", component))
-                .build());
+        assertThatNoException()
+                .isThrownBy(() -> Modal.create("id", "title")
+                        .addComponents(Label.of("label", component))
+                        .build());
     }
 
     @Test

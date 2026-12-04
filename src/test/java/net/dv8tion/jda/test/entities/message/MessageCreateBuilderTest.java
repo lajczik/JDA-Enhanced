@@ -56,7 +56,7 @@ public class MessageCreateBuilderTest extends AbstractSnapshotTest {
 
         Set<String> expectedCalls = getMessageCreateBuilderSetters();
 
-        Arrays.asList("setFiles", "setAllowedMentions", "setMentionedRoles", "setMentionedUsers")
+        Arrays.asList("setFiles", "setAllowedMentions", "setMentionedRoles", "setMentionedUsers", "setMentions")
                 .forEach(expectedCalls::remove);
 
         assertInteractionsContainMethods(builder, expectedCalls);
@@ -75,6 +75,7 @@ public class MessageCreateBuilderTest extends AbstractSnapshotTest {
                 .setAllowedMentions(List.of())
                 .setMentionedRoles(List.of())
                 .setMentionedUsers(List.of())
+                .setMentions(List.of())
                 .setFiles(TestResourceUtil.getFileUpload(Resources.LOGO_PNG))
                 .setPoll(MessagePollData.builder("Is this tested?")
                         .addAnswer("Yes")

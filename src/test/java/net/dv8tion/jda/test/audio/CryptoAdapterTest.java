@@ -206,4 +206,62 @@ public class CryptoAdapterTest {
             assertThat(decrypted.getSSRC()).isEqualTo(TEST_SSRC);
         }
     }
+
+    @EnumSource
+    @ParameterizedTest
+    void decryptReturnsFalseForTruncatedCiphertext(AudioEncryption encryption) {
+        byte[] key = new byte[32];
+        ThreadLocalRandom.current().nextBytes(key);
+        CryptoAdapter adapter = CryptoAdapter.getAdapter(encryption, key);
+        // 12-byte RTP header + 4-byte nonce suffix -> ciphertext length is 0 (< 16-byte AEAD tag)
+        ByteBuffer truncated = ByteBuffer.allocate(16);
+        truncated.position(12);
+        try (ResizingByteBuf decrypted = new ResizingByteBuf(128)) {
+            assertThat(adapter.decrypt((short) 0, Constants.MINN_USER_ID, truncated, decrypted))
+                    .isFalse();
+        } finally {
+            adapter.release();
+        }
+    }
+
+    @org.junit.jupiter.api.Test
+    void xchacha20MatchesIetfTestVectors() {
+        java.util.HexFormat hex = java.util.HexFormat.of();
+        byte[] hKey = hex.parseHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        byte[] hNonce = hex.parseHex("000000090000004a0000000031415927");
+        byte[] expectedSubkey = hex.parseHex("82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc");
+        assertThat(CryptoAdapter.XChaCha20Poly1305Adapter.hChaCha20(hKey, hNonce))
+                .isEqualTo(expectedSubkey);
+
+        byte[] key = hex.parseHex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+        byte[] nonce24 = hex.parseHex("404142434445464748494a4b4c4d4e4f5051525354555657");
+        byte[] aad = hex.parseHex("50515253c0c1c2c3c4c5c6c7");
+        byte[] plaintext =
+                hex.parseHex("4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966"
+                        + "204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c"
+                        + "2073756e73637265656e20776f756c642062652069742e");
+        byte[] expectedCtAndTag = hex.parseHex(
+                "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda"
+                        + "7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b23835"
+                        + "65d3fff921f9664c97637da9768812f615c68b13b52e"
+                        + "c0875924c1c7987947deafd8780acf49");
+
+        CryptoAdapter.XChaCha20Poly1305Adapter adapter = new CryptoAdapter.XChaCha20Poly1305Adapter(key);
+        ByteBuf out = io.netty.buffer.Unpooled.buffer(aad.length + expectedCtAndTag.length);
+        try {
+            out.writeBytes(aad);
+            adapter.encryptWithNonce(out, ByteBuffer.wrap(plaintext), nonce24);
+            byte[] actualCtAndTag = new byte[out.readableBytes() - aad.length];
+            out.getBytes(aad.length, actualCtAndTag);
+            assertThat(actualCtAndTag).isEqualTo(expectedCtAndTag);
+
+            byte[] decrypted = adapter.decryptInternally(expectedCtAndTag, aad, nonce24);
+            assertThat(decrypted).isEqualTo(plaintext);
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        } finally {
+            out.release();
+            adapter.release();
+        }
+    }
 }

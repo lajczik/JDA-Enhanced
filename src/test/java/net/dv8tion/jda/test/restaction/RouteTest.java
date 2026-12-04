@@ -101,4 +101,22 @@ class RouteTest {
         assertThat(major).contains("interaction_token=");
         assertThat(major).doesNotContain(longToken);
     }
+
+    @Test
+    void testZeroParamRouteIsCachedAndWithQueryParamsChains() {
+        Route.CompiledRoute gateway1 = Route.Misc.GATEWAY.compile();
+        Route.CompiledRoute gateway2 = Route.Misc.GATEWAY.compile();
+
+        assertThat(gateway1).isSameAs(gateway2);
+        assertThat(gateway1.getCompiledRoute()).isEqualTo("gateway");
+
+        Route.CompiledRoute withQuery =
+                gateway1.withQueryParams("v", "10").withQueryParams("encoding", "json", "extra", "a b");
+        assertThat(withQuery.getCompiledRoute()).isEqualTo("gateway?v=10&encoding=json&extra=a%20b");
+
+        Route.CompiledRoute c1 = Route.Messages.GET_MESSAGE_HISTORY.compile("999");
+        Route.CompiledRoute c2 = Route.Messages.GET_MESSAGE_HISTORY.compile("999");
+        assertThat(c1).isEqualTo(c2);
+        assertThat(c1.hashCode()).isEqualTo(c2.hashCode());
+    }
 }

@@ -54,7 +54,13 @@ public class MessageEditBuilderTest extends AbstractSnapshotTest {
 
         Set<String> expectedCalls = getMessageEditBuilderSetters();
 
-        Arrays.asList("setFiles", "setAttachments", "setAllowedMentions", "setMentionedRoles", "setMentionedUsers")
+        Arrays.asList(
+                        "setFiles",
+                        "setAttachments",
+                        "setAllowedMentions",
+                        "setMentionedRoles",
+                        "setMentionedUsers",
+                        "setMentions")
                 .forEach(expectedCalls::remove);
 
         assertInteractionsContainMethods(builder, expectedCalls);
@@ -78,6 +84,7 @@ public class MessageEditBuilderTest extends AbstractSnapshotTest {
                 .setAllowedMentions(List.of())
                 .setMentionedRoles(List.of())
                 .setMentionedUsers(List.of())
+                .setMentions(List.of())
                 .setFiles(TestResourceUtil.getFileUpload(Resources.LOGO_PNG));
 
         assertInteractionsContainMethods(builder, getMessageEditBuilderSetters());

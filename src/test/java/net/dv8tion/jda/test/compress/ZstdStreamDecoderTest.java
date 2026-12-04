@@ -30,6 +30,7 @@ import io.netty.handler.codec.http.websocketx.ContinuationWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketFrameAggregator;
 import net.dv8tion.jda.api.utils.data.DataObject;
+import net.dv8tion.jda.internal.utils.FastWebSocketFrameAggregator;
 import net.dv8tion.jda.internal.utils.compress.ZstdStreamDecoder;
 import org.junit.jupiter.api.Test;
 
@@ -325,5 +326,57 @@ public class ZstdStreamDecoderTest {
 
         assertThat(frame.refCnt()).isEqualTo(0);
         channel.finishAndReleaseAll();
+    }
+
+    @Test
+    void testFastWebSocketFrameAggregatorFragmentedAndUnfragmented() {
+        EmbeddedChannel channel =
+                new EmbeddedChannel(new FastWebSocketFrameAggregator(65536 * 1024), new ZstdStreamDecoder());
+
+        String singleJson = "{\"op\":10,\"d\":{\"heartbeat_interval\":41250}}";
+        byte[] singleCompressed = Zstd.compress(singleJson.getBytes(StandardCharsets.UTF_8));
+        channel.writeInbound(new BinaryWebSocketFrame(true, 0, Unpooled.wrappedBuffer(singleCompressed)));
+        ByteBuf singleOut = channel.readInbound();
+        assertThat(singleOut).isNotNull();
+        try {
+            assertThat(DataObject.fromJson(singleOut).getInt("op")).isEqualTo(10);
+        } finally {
+            singleOut.release();
+        }
+
+        String fragJson = "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"d\":{\"content\":\"" + "B".repeat(4000) + "\"}}";
+        byte[] fragCompressed = Zstd.compress(fragJson.getBytes(StandardCharsets.UTF_8));
+        int split = fragCompressed.length / 2;
+        channel.writeInbound(new BinaryWebSocketFrame(false, 0, Unpooled.copiedBuffer(fragCompressed, 0, split)));
+        ByteBuf intermediate = channel.readInbound();
+        assertThat(intermediate).isNull();
+        channel.writeInbound(new ContinuationWebSocketFrame(
+                true, 0, Unpooled.copiedBuffer(fragCompressed, split, fragCompressed.length - split)));
+        ByteBuf fragOut = channel.readInbound();
+        assertThat(fragOut).isNotNull();
+        try {
+            DataObject obj = DataObject.fromJson(fragOut);
+            assertThat(obj.getObject("d").getString("content")).hasSize(4000);
+        } finally {
+            fragOut.release();
+        }
+
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
+    void testCorruptHugeHeapFrameReleasesInputBufferAndFrameCleanly() {
+        EmbeddedChannel channel = new EmbeddedChannel(new ZstdStreamDecoder());
+        // > 64KB triggers huge heap -> directIn copy path before decompressing invalid data
+        ByteBuf corruptHeap = Unpooled.buffer(80 * 1024);
+        corruptHeap.writeZero(80 * 1024);
+        BinaryWebSocketFrame frame = new BinaryWebSocketFrame(corruptHeap);
+
+        try {
+            assertThatThrownBy(() -> channel.writeInbound(frame)).isInstanceOf(Exception.class);
+        } finally {
+            assertThat(frame.refCnt()).isZero();
+            channel.finishAndReleaseAll();
+        }
     }
 }
