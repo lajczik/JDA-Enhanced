@@ -16,17 +16,13 @@
 
 package net.dv8tion.jda.internal.utils.cache;
 
-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
-import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import it.unimi.dsi.fastutil.longs.LongSet;
+import it.unimi.dsi.fastutil.longs.*;
 import net.dv8tion.jda.api.utils.LockIterator;
 import net.dv8tion.jda.api.utils.MiscUtil;
 import net.dv8tion.jda.api.utils.cache.CacheView;
 import net.dv8tion.jda.internal.utils.Checks;
 import net.dv8tion.jda.internal.utils.UnlockHook;
 
-import java.lang.reflect.Array;
 import java.util.*;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
@@ -37,56 +33,150 @@ import java.util.stream.StreamSupport;
 import javax.annotation.Nonnull;
 
 public abstract class AbstractCacheView<T> extends ReadWriteLockCache<T> implements CacheView<T> {
-    protected final Long2ObjectMap<T> elements = new Long2ObjectOpenHashMap<>();
-    protected final T[] emptyArray;
-    protected final Function<T, String> nameMapper;
-    protected final Class<T> type;
+    private static final int TRIM_THRESHOLD = 256;
+    private static final int MIN_TRIM_CAPACITY = 16;
 
-    @SuppressWarnings("unchecked")
+    protected Long2ObjectMap<T> elements;
+    protected final Function<T, String> nameMapper;
+    protected volatile int cachedSize;
+    private int highWaterSize;
+
     protected AbstractCacheView(Class<T> type, Function<T, String> nameMapper) {
+        this(type, nameMapper, Long2ObjectOpenHashMap.DEFAULT_INITIAL_SIZE);
+    }
+
+    protected AbstractCacheView(Class<T> type, Function<T, String> nameMapper, int initialCapacity) {
         this.nameMapper = nameMapper;
-        this.type = type;
-        this.emptyArray = (T[]) Array.newInstance(type, 0);
+        this.elements =
+                initialCapacity == 0 ? Long2ObjectMaps.emptyMap() : new Long2ObjectOpenHashMap<>(initialCapacity);
     }
 
     public void clear() {
-        try (UnlockHook hook = writeLock()) {
-            elements.clear();
+        ReentrantReadWriteLock.WriteLock writeLock = lock.writeLock();
+        if (lock.getReadHoldCount() > 0) {
+            throw new IllegalStateException("Unable to acquire write-lock while holding read-lock!");
         }
+        MiscUtil.tryLock(writeLock);
+        try {
+            onAcquireWriteLock();
+            clearCachedLists();
+            if (!elements.isEmpty()) {
+                elements.clear();
+                if (elements instanceof Long2ObjectOpenHashMap<T> map && highWaterSize >= TRIM_THRESHOLD) {
+                    map.trim(MIN_TRIM_CAPACITY);
+                }
+            }
+            this.highWaterSize = 0;
+            this.cachedSize = 0;
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    @Override
+    public UnlockHook writeLock() {
+        if (lock.getReadHoldCount() > 0) {
+            throw new IllegalStateException("Unable to acquire write-lock while holding read-lock!");
+        }
+        ReentrantReadWriteLock.WriteLock writeLock = lock.writeLock();
+        MiscUtil.tryLock(writeLock);
+        onAcquireWriteLock();
+        clearCachedLists();
+        return new UnlockHook(writeLock) {
+            @Override
+            public void close() {
+                updateSizeAndTrimLocked();
+                super.close();
+            }
+        };
+    }
+
+    private void updateSizeAndTrimLocked() {
+        int size = elements.size();
+        if (size > highWaterSize) {
+            highWaterSize = size;
+        } else if (elements instanceof Long2ObjectOpenHashMap<T> map
+                && highWaterSize >= TRIM_THRESHOLD
+                && size <= (highWaterSize >>> 2)) {
+            int target = Math.max(MIN_TRIM_CAPACITY, size);
+            map.trim(target);
+            highWaterSize = target;
+        }
+        this.cachedSize = size;
+    }
+
+    public int sizeFast() {
+        return lock.isWriteLockedByCurrentThread() ? elements.size() : cachedSize;
+    }
+
+    public boolean isEmptyFast() {
+        return sizeFast() == 0;
     }
 
     public Long2ObjectMap<T> getMap() {
         if (!lock.writeLock().isHeldByCurrentThread()) {
             throw new IllegalStateException("Cannot access map directly without holding write lock!");
         }
+        if (!(elements instanceof Long2ObjectOpenHashMap)) {
+            elements = new Long2ObjectOpenHashMap<>(2);
+        }
         return elements;
     }
 
     public T get(long id) {
-        try (UnlockHook hook = readLock()) {
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
             return elements.get(id);
+        } finally {
+            readLock.unlock();
         }
     }
 
     public T remove(long id) {
-        try (UnlockHook hook = writeLock()) {
-            return elements.remove(id);
+        if (lock.getReadHoldCount() > 0) {
+            throw new IllegalStateException("Unable to acquire write-lock while holding read-lock!");
+        }
+        ReentrantReadWriteLock.WriteLock writeLock = lock.writeLock();
+        MiscUtil.tryLock(writeLock);
+        try {
+            onAcquireWriteLock();
+            clearCachedLists();
+            if (elements.isEmpty()) {
+                return null;
+            }
+            T removed = elements.remove(id);
+            updateSizeAndTrimLocked();
+            return removed;
+        } finally {
+            writeLock.unlock();
         }
     }
 
     public LongSet keySet() {
-        try (UnlockHook hook = readLock()) {
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
             return new LongOpenHashSet(elements.keySet());
+        } finally {
+            readLock.unlock();
         }
     }
 
     @Override
     public void forEach(Consumer<? super T> action) {
         Objects.requireNonNull(action);
-        try (UnlockHook hook = readLock()) {
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
             for (T elem : elements.values()) {
                 action.accept(elem);
             }
+        } finally {
+            readLock.unlock();
         }
     }
 
@@ -107,75 +197,110 @@ public abstract class AbstractCacheView<T> extends ReadWriteLockCache<T> impleme
     @Nonnull
     @Override
     public List<T> asList() {
-        if (isEmpty()) {
-            return List.of();
+        List<T> cached = getCachedList();
+        if (cached != null) {
+            return cached;
         }
-        try (UnlockHook hook = readLock()) {
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
             List<T> list = getCachedList();
             if (list != null) {
                 return list;
             }
+            if (elements.isEmpty()) {
+                return List.of();
+            }
             list = new ArrayList<>(elements.size());
             list.addAll(elements.values());
             return cache(list);
+        } finally {
+            readLock.unlock();
         }
     }
 
     @Nonnull
     @Override
     public Set<T> asSet() {
-        if (isEmpty()) {
-            return Set.of();
+        Set<T> cached = getCachedSet();
+        if (cached != null) {
+            return cached;
         }
-        try (UnlockHook hook = readLock()) {
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
             Set<T> set = getCachedSet();
             if (set != null) {
                 return set;
             }
+            if (elements.isEmpty()) {
+                return Set.of();
+            }
             set = HashSet.newHashSet(elements.size());
             set.addAll(elements.values());
             return cache(set);
+        } finally {
+            readLock.unlock();
         }
     }
 
     @Override
     public long size() {
-        return elements.size();
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            return elements.size();
+        } finally {
+            readLock.unlock();
+        }
     }
 
     @Override
     public boolean isEmpty() {
-        return elements.isEmpty();
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            return elements.isEmpty();
+        } finally {
+            readLock.unlock();
+        }
     }
 
     @Nonnull
     @Override
     public List<T> getElementsByName(@Nonnull String name, boolean ignoreCase) {
         Checks.notEmpty(name, "Name");
-        if (elements.isEmpty()) {
-            return List.of();
-        }
         if (nameMapper == null) { // no getName method available
             throw new UnsupportedOperationException("The contained elements are not assigned with names.");
         }
-        if (isEmpty()) {
-            return List.of();
-        }
-        List<T> list = new ArrayList<>();
-        forEach(elem -> {
-            String elementName = nameMapper.apply(elem);
-            if (elementName != null && equals(ignoreCase, elementName, name)) {
-                list.add(elem);
+        List<T> list = null;
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
+            if (elements.isEmpty()) {
+                return List.of();
             }
-        });
-        return list; // must be modifiable because of SortedSnowflakeCacheView
+            for (T elem : elements.values()) {
+                String elementName = nameMapper.apply(elem);
+                if (elementName != null && equals(ignoreCase, elementName, name)) {
+                    if (list == null) {
+                        list = new ArrayList<>();
+                    }
+                    list.add(elem);
+                }
+            }
+        } finally {
+            readLock.unlock();
+        }
+        return list == null ? List.of() : list;
     }
 
     @Override
     public Spliterator<T> spliterator() {
-        try (UnlockHook hook = readLock()) {
-            return Spliterators.spliterator(elements.values(), Spliterator.IMMUTABLE);
-        }
+        return asList().spliterator();
     }
 
     @Nonnull
@@ -192,9 +317,22 @@ public abstract class AbstractCacheView<T> extends ReadWriteLockCache<T> impleme
 
     @Nonnull
     @Override
+    @SuppressWarnings("unchecked")
     public Iterator<T> iterator() {
-        try (UnlockHook hook = readLock()) {
-            return Arrays.asList(elements.values().toArray(emptyArray)).iterator();
+        List<T> cached = getCachedList();
+        if (cached != null) {
+            return cached.iterator();
+        }
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
+            if (elements.isEmpty()) {
+                return Collections.emptyIterator();
+            }
+            return (Iterator<T>) Arrays.asList(elements.values().toArray()).iterator();
+        } finally {
+            readLock.unlock();
         }
     }
 

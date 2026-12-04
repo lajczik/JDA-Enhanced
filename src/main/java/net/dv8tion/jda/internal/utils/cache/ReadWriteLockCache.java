@@ -28,8 +28,8 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public abstract class ReadWriteLockCache<T> {
     protected final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
-    protected WeakReference<List<T>> cachedList;
-    protected WeakReference<Set<T>> cachedSet;
+    protected volatile WeakReference<List<T>> cachedList;
+    protected volatile WeakReference<Set<T>> cachedSet;
 
     public UnlockHook writeLock() {
         if (lock.getReadHoldCount() > 0) {

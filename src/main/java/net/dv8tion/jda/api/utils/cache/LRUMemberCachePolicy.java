@@ -148,27 +148,22 @@ public class LRUMemberCachePolicy implements MemberCachePolicy {
 
     @Override
     public synchronized boolean cacheMember(@Nonnull Member member) {
+        if (this.useActiveMemberCache > 0 && this.activeMemberCache.containsKey(member)) {
+            // If the active member cache already tracks this member, update their timestamp and LRU position
+            this.activeMemberCache.putAndMoveToLast(member, now());
+            return true;
+        }
+
         int currentCount = this.counters.addTo(member, 1) + 1;
 
-        if (this.useActiveMemberCache > 0) {
-            // Check if this member is a high activity member or low activity member
-
-            // If the active member cache already tracks this member, update their timestamp
-            if (this.activeMemberCache.containsKey(member)) {
-                this.activeMemberCache.put(member, now());
-                return true;
-            }
-
-            // If the member is not tracked yet,
-            // promote them to high activity cache if they take up 10% of the queue
-            if (currentCount > this.useActiveMemberCache) {
-                // This step has O(n) time complexity because it needs to iterate the entire queue
-                // Worst-case: 10 x maxMembers operations
-                this.queue.removeIf((node) -> member.equals(node.member));
-                this.counters.removeInt(member);
-                this.activeMemberCache.put(member, now());
-                return true;
-            }
+        if (this.useActiveMemberCache > 0 && currentCount > this.useActiveMemberCache) {
+            // Promote member to high-activity cache if they exceed threshold
+            // This step has O(n) time complexity because it needs to iterate the entire queue
+            // Worst-case: 10 x maxMembers operations
+            this.queue.removeIf((node) -> member.equals(node.member));
+            this.counters.removeInt(member);
+            this.activeMemberCache.putAndMoveToLast(member, now());
+            return true;
         }
 
         // Otherwise use the queue, which has O(1) time complexity
@@ -184,13 +179,16 @@ public class LRUMemberCachePolicy implements MemberCachePolicy {
      * Removes the head of the queue, with a counter equal to 1.
      */
     private void evictOldest() {
-        Member unloadable = null;
         while (this.counters.size() + this.activeMemberCache.size() > this.maxMembers) {
+            Member unloadable = null;
             Member oldestActiveKey = this.activeMemberCache.isEmpty() ? null : this.activeMemberCache.firstKey();
             int oldestActiveVal =
                     oldestActiveKey != null ? this.activeMemberCache.getInt(oldestActiveKey) : Integer.MAX_VALUE;
 
             MemberNode removed = this.queue.poll();
+            if (removed == null && oldestActiveKey == null) {
+                break;
+            }
             if (removed == null || (oldestActiveKey != null && oldestActiveVal < removed.insertionTime())) {
                 this.activeMemberCache.removeFirstInt();
                 unloadable = oldestActiveKey;

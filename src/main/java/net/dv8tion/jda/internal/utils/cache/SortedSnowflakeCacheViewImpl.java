@@ -17,10 +17,11 @@
 package net.dv8tion.jda.internal.utils.cache;
 
 import net.dv8tion.jda.api.entities.ISnowflake;
+import net.dv8tion.jda.api.utils.MiscUtil;
 import net.dv8tion.jda.api.utils.cache.SortedSnowflakeCacheView;
-import net.dv8tion.jda.internal.utils.UnlockHook;
 
 import java.util.*;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
@@ -43,11 +44,16 @@ public class SortedSnowflakeCacheViewImpl<T extends ISnowflake & Comparable<? su
         this.comparator = comparator;
     }
 
+    public SortedSnowflakeCacheViewImpl(
+            Class<T> type, Function<T, String> nameMapper, Comparator<T> comparator, int initialCapacity) {
+        super(type, nameMapper, initialCapacity);
+        this.comparator = comparator;
+    }
+
     @Override
     public void forEach(@Nonnull Consumer<? super T> action) {
-        try (UnlockHook hook = readLock()) {
-            iterator().forEachRemaining(action);
-        }
+        Objects.requireNonNull(action);
+        asList().forEach(action);
     }
 
     @Override
@@ -58,35 +64,55 @@ public class SortedSnowflakeCacheViewImpl<T extends ISnowflake & Comparable<? su
     @Nonnull
     @Override
     public List<T> asList() {
-        if (isEmpty()) {
-            return List.of();
+        List<T> cached = getCachedList();
+        if (cached != null) {
+            return cached;
         }
-        try (UnlockHook hook = readLock()) {
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
             List<T> list = getCachedList();
             if (list != null) {
                 return list;
             }
+            if (elements.isEmpty()) {
+                return List.of();
+            }
             list = new ArrayList<>(elements.size());
-            elements.values().forEach(list::add);
-            list.sort(comparator);
+            list.addAll(elements.values());
+            if (list.size() > 1) {
+                list.sort(comparator);
+            }
             return cache(list);
+        } finally {
+            readLock.unlock();
         }
     }
 
     @Nonnull
     @Override
     public NavigableSet<T> asSet() {
-        if (isEmpty()) {
-            return Collections.emptyNavigableSet();
+        NavigableSet<T> cached = (NavigableSet<T>) getCachedSet();
+        if (cached != null) {
+            return cached;
         }
-        try (UnlockHook hook = readLock()) {
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
             NavigableSet<T> set = (NavigableSet<T>) getCachedSet();
             if (set != null) {
                 return set;
             }
+            if (elements.isEmpty()) {
+                return Collections.emptyNavigableSet();
+            }
             set = new TreeSet<>(comparator);
-            elements.values().forEach(set::add);
+            set.addAll(elements.values());
             return cache(set);
+        } finally {
+            readLock.unlock();
         }
     }
 
@@ -94,15 +120,15 @@ public class SortedSnowflakeCacheViewImpl<T extends ISnowflake & Comparable<? su
     @Override
     public List<T> getElementsByName(@Nonnull String name, boolean ignoreCase) {
         List<T> filtered = super.getElementsByName(name, ignoreCase);
-        filtered.sort(comparator);
+        if (filtered.size() > 1) {
+            filtered.sort(comparator);
+        }
         return filtered;
     }
 
     @Override
     public Spliterator<T> spliterator() {
-        try (UnlockHook hook = readLock()) {
-            return Spliterators.spliterator(iterator(), elements.size(), SPLIT_CHARACTERISTICS);
-        }
+        return asList().spliterator();
     }
 
     @Nonnull
@@ -120,22 +146,18 @@ public class SortedSnowflakeCacheViewImpl<T extends ISnowflake & Comparable<? su
     @Nonnull
     @Override
     public Stream<T> stream() {
-        return super.stream().sorted(comparator);
+        return asList().stream();
     }
 
     @Nonnull
     @Override
     public Stream<T> parallelStream() {
-        return super.parallelStream().sorted(comparator);
+        return asList().parallelStream();
     }
 
     @Nonnull
     @Override
     public Iterator<T> iterator() {
-        try (UnlockHook hook = readLock()) {
-            T[] arr = elements.values().toArray(emptyArray);
-            Arrays.sort(arr, comparator);
-            return Arrays.asList(arr).iterator();
-        }
+        return asList().iterator();
     }
 }

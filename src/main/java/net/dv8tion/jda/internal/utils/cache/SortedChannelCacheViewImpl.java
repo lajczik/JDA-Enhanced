@@ -16,15 +16,17 @@
 
 package net.dv8tion.jda.internal.utils.cache;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import net.dv8tion.jda.api.entities.channel.Channel;
+import net.dv8tion.jda.api.entities.channel.ChannelType;
+import net.dv8tion.jda.api.utils.MiscUtil;
 import net.dv8tion.jda.api.utils.cache.SortedChannelCacheView;
 import net.dv8tion.jda.internal.utils.Checks;
 import net.dv8tion.jda.internal.utils.Helpers;
-import net.dv8tion.jda.internal.utils.UnlockHook;
 
 import java.util.*;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import javax.annotation.Nonnull;
@@ -35,30 +37,93 @@ public class SortedChannelCacheViewImpl<T extends Channel & Comparable<? super T
         super(type);
     }
 
+    @Override
+    protected <C extends T> FilteredCacheView<C> createFilteredView(@Nonnull Class<C> type) {
+        return new SortedFilteredCacheView<>(type);
+    }
+
     @Nonnull
     @Override
     public <C extends T> SortedFilteredCacheView<C> ofType(@Nonnull Class<C> type) {
-        return new SortedFilteredCacheView<>(type);
+        return (SortedFilteredCacheView<C>) super.ofType(type);
     }
 
     @Nonnull
     @Override
     public List<T> asList() {
         List<T> list = getCachedList();
-        if (list == null) {
-            list = cache(new ArrayList<>(asSet()));
+        if (list != null) {
+            return list;
         }
-        return list;
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
+            list = getCachedList();
+            if (list != null) {
+                return list;
+            }
+            NavigableSet<T> cachedSet = (NavigableSet<T>) getCachedSet();
+            if (cachedSet != null) {
+                if (cachedSet.isEmpty()) {
+                    return List.of();
+                }
+                return cache(new ArrayList<>(cachedSet));
+            }
+            int total = 0;
+            for (Long2ObjectMap<T> cache : caches.values()) {
+                total += cache.size();
+            }
+            if (total == 0) {
+                return List.of();
+            }
+            List<T> newList = new ArrayList<>(total);
+            for (Long2ObjectMap<T> cache : caches.values()) {
+                if (!cache.isEmpty()) {
+                    newList.addAll(cache.values());
+                }
+            }
+            if (newList.size() > 1) {
+                newList.sort(Comparator.naturalOrder());
+            }
+            return cache(newList);
+        } finally {
+            readLock.unlock();
+        }
     }
 
     @Nonnull
     @Override
     public NavigableSet<T> asSet() {
         NavigableSet<T> set = (NavigableSet<T>) getCachedSet();
-        if (set == null) {
-            set = cache((NavigableSet<T>) applyStream(stream -> stream.collect(Collectors.toCollection(TreeSet::new))));
+        if (set != null) {
+            return set;
         }
-        return set;
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
+            set = (NavigableSet<T>) getCachedSet();
+            if (set != null) {
+                return set;
+            }
+            int total = 0;
+            for (Long2ObjectMap<T> cache : caches.values()) {
+                total += cache.size();
+            }
+            if (total == 0) {
+                return Collections.emptyNavigableSet();
+            }
+            NavigableSet<T> newSet = new TreeSet<>();
+            for (Long2ObjectMap<T> cache : caches.values()) {
+                if (!cache.isEmpty()) {
+                    newSet.addAll(cache.values());
+                }
+            }
+            return cache(newSet);
+        } finally {
+            readLock.unlock();
+        }
     }
 
     @Override
@@ -68,22 +133,74 @@ public class SortedChannelCacheViewImpl<T extends Channel & Comparable<? super T
 
     @Override
     public void forEach(@Nonnull Consumer<? super T> action) {
-        asSet().forEach(action);
+        asList().forEach(action);
     }
 
     @Nonnull
     @Override
-    public List<T> getElementsByName(@Nonnull String name) {
-        List<T> elements = super.getElementsByName(name);
-        elements.sort(Comparator.naturalOrder());
-        return elements;
+    public List<T> getElementsByName(@Nonnull String name, boolean ignoreCase) {
+        Checks.notEmpty(name, "Name");
+        List<T> list = null;
+        T single = null;
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
+            for (Long2ObjectMap<T> cache : caches.values()) {
+                if (cache.isEmpty()) {
+                    continue;
+                }
+                for (T channel : cache.values()) {
+                    if (Helpers.equals(channel.getName(), name, ignoreCase)) {
+                        if (single == null && list == null) {
+                            single = channel;
+                        } else {
+                            if (list == null) {
+                                list = new ArrayList<>(4);
+                                list.add(single);
+                                single = null;
+                            }
+                            list.add(channel);
+                        }
+                    }
+                }
+            }
+        } finally {
+            readLock.unlock();
+        }
+        if (single != null) {
+            return List.of(single);
+        }
+        if (list == null) {
+            return List.of();
+        }
+        list.sort(Comparator.naturalOrder());
+        return Collections.unmodifiableList(list);
     }
 
     @Nonnull
     @Override
     public Stream<T> streamUnordered() {
-        try (UnlockHook hook = readLock()) {
-            return caches.values().stream().flatMap(cache -> cache.values().stream()).toList().stream();
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
+            int total = 0;
+            for (Long2ObjectMap<T> cache : caches.values()) {
+                total += cache.size();
+            }
+            if (total == 0) {
+                return Stream.empty();
+            }
+            List<T> elements = new ArrayList<>(total);
+            for (Long2ObjectMap<T> cache : caches.values()) {
+                if (!cache.isEmpty()) {
+                    elements.addAll(cache.values());
+                }
+            }
+            return elements.stream();
+        } finally {
+            readLock.unlock();
         }
     }
 
@@ -95,13 +212,13 @@ public class SortedChannelCacheViewImpl<T extends Channel & Comparable<? super T
 
     @Override
     public Spliterator<T> spliterator() {
-        return asSet().spliterator();
+        return asList().spliterator();
     }
 
     @Nonnull
     @Override
     public Iterator<T> iterator() {
-        return asSet().iterator();
+        return asList().iterator();
     }
 
     public class SortedFilteredCacheView<C extends T> extends FilteredCacheView<C>
@@ -113,37 +230,146 @@ public class SortedChannelCacheViewImpl<T extends Channel & Comparable<? super T
         @Nonnull
         @Override
         public List<C> asList() {
-            return applyStream(stream -> stream.sorted().toList());
+            List<C> list;
+            ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+            MiscUtil.tryLock(readLock);
+            try {
+                onAcquireReadLock();
+                int total = 0;
+                for (ChannelType ct : matchingTypes) {
+                    Long2ObjectMap<C> map = getMap(ct);
+                    if (map != null) {
+                        total += map.size();
+                    }
+                }
+                if (total == 0) {
+                    return List.of();
+                }
+                list = new ArrayList<>(total);
+                for (ChannelType ct : matchingTypes) {
+                    Long2ObjectMap<C> map = getMap(ct);
+                    if (map != null && !map.isEmpty()) {
+                        list.addAll(map.values());
+                    }
+                }
+            } finally {
+                readLock.unlock();
+            }
+            if (list.size() > 1) {
+                list.sort(Comparator.naturalOrder());
+            }
+            return Collections.unmodifiableList(list);
         }
 
         @Nonnull
         @Override
         public NavigableSet<C> asSet() {
-            return applyStream(stream -> stream.collect(Collectors.collectingAndThen(
-                    Collectors.toCollection(TreeSet::new), Collections::unmodifiableNavigableSet)));
+            List<C> snapshot;
+            ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+            MiscUtil.tryLock(readLock);
+            try {
+                onAcquireReadLock();
+                int total = 0;
+                for (ChannelType ct : matchingTypes) {
+                    Long2ObjectMap<C> map = getMap(ct);
+                    if (map != null) {
+                        total += map.size();
+                    }
+                }
+                if (total == 0) {
+                    return Collections.emptyNavigableSet();
+                }
+                snapshot = new ArrayList<>(total);
+                for (ChannelType ct : matchingTypes) {
+                    Long2ObjectMap<C> map = getMap(ct);
+                    if (map != null && !map.isEmpty()) {
+                        snapshot.addAll(map.values());
+                    }
+                }
+            } finally {
+                readLock.unlock();
+            }
+            NavigableSet<C> set = new TreeSet<>(snapshot);
+            return Collections.unmodifiableNavigableSet(set);
         }
 
         @Nonnull
         @Override
         public List<C> getElementsByName(@Nonnull String name, boolean ignoreCase) {
             Checks.notEmpty(name, "Name");
-            return applyStream(stream -> stream.filter(it -> Helpers.equals(name, it.getName(), ignoreCase))
-                    .sorted()
-                    .toList());
+            List<C> list = null;
+            C single = null;
+            ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+            MiscUtil.tryLock(readLock);
+            try {
+                onAcquireReadLock();
+                for (ChannelType ct : matchingTypes) {
+                    Long2ObjectMap<C> map = getMap(ct);
+                    if (map == null || map.isEmpty()) {
+                        continue;
+                    }
+                    for (C channel : map.values()) {
+                        if (Helpers.equals(name, channel.getName(), ignoreCase)) {
+                            if (single == null && list == null) {
+                                single = channel;
+                            } else {
+                                if (list == null) {
+                                    list = new ArrayList<>(4);
+                                    list.add(single);
+                                    single = null;
+                                }
+                                list.add(channel);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                readLock.unlock();
+            }
+            if (single != null) {
+                return List.of(single);
+            }
+            if (list == null) {
+                return List.of();
+            }
+            list.sort(Comparator.naturalOrder());
+            return Collections.unmodifiableList(list);
         }
 
         @Nonnull
         @Override
         public Stream<C> streamUnordered() {
-            List<C> elements =
-                    applyStream(stream -> stream.filter(type::isInstance).toList());
-            return elements.stream();
+            ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+            MiscUtil.tryLock(readLock);
+            try {
+                onAcquireReadLock();
+                int total = 0;
+                for (ChannelType ct : matchingTypes) {
+                    Long2ObjectMap<C> map = getMap(ct);
+                    if (map != null) {
+                        total += map.size();
+                    }
+                }
+                if (total == 0) {
+                    return Stream.empty();
+                }
+                List<C> elements = new ArrayList<>(total);
+                for (ChannelType ct : matchingTypes) {
+                    Long2ObjectMap<C> map = getMap(ct);
+                    if (map != null && !map.isEmpty()) {
+                        elements.addAll(map.values());
+                    }
+                }
+                return elements.stream();
+            } finally {
+                readLock.unlock();
+            }
         }
 
         @Nonnull
         @Override
         public Stream<C> parallelStreamUnordered() {
-            return stream().parallel();
+            return streamUnordered().parallel();
         }
 
         @Nonnull
@@ -159,7 +385,7 @@ public class SortedChannelCacheViewImpl<T extends Channel & Comparable<? super T
 
         @Override
         public void forEach(Consumer<? super C> action) {
-            stream().forEach(action);
+            asList().forEach(action);
         }
     }
 }

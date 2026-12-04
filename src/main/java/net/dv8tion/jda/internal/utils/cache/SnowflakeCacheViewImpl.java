@@ -27,11 +27,12 @@ public class SnowflakeCacheViewImpl<T extends ISnowflake> extends AbstractCacheV
         super(type, nameMapper);
     }
 
+    public SnowflakeCacheViewImpl(Class<T> type, Function<T, String> nameMapper, int initialCapacity) {
+        super(type, nameMapper, initialCapacity);
+    }
+
     @Override
     public T getElementById(long id) {
-        if (elements.isEmpty()) {
-            return null;
-        }
         return get(id);
     }
 }

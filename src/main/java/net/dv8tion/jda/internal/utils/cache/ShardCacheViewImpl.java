@@ -89,10 +89,10 @@ public class ShardCacheViewImpl extends ReadWriteLockCache<JDA> implements Shard
     @Nonnull
     @Override
     public List<JDA> asList() {
-        if (isEmpty()) {
-            return List.of();
-        }
         try (UnlockHook hook = readLock()) {
+            if (elements.isEmpty()) {
+                return List.of();
+            }
             List<JDA> list = getCachedList();
             if (list != null) {
                 return list;
@@ -104,10 +104,10 @@ public class ShardCacheViewImpl extends ReadWriteLockCache<JDA> implements Shard
     @Nonnull
     @Override
     public Set<JDA> asSet() {
-        if (isEmpty()) {
-            return Set.of();
-        }
         try (UnlockHook hook = readLock()) {
+            if (elements.isEmpty()) {
+                return Set.of();
+            }
             Set<JDA> set = getCachedSet();
             if (set != null) {
                 return set;
@@ -132,23 +132,27 @@ public class ShardCacheViewImpl extends ReadWriteLockCache<JDA> implements Shard
 
     @Override
     public long size() {
-        return elements.size();
+        try (UnlockHook hook = readLock()) {
+            return elements.size();
+        }
     }
 
     @Override
     public boolean isEmpty() {
-        return elements.isEmpty();
+        try (UnlockHook hook = readLock()) {
+            return elements.isEmpty();
+        }
     }
 
     @Nonnull
     @Override
     public List<JDA> getElementsByName(@Nonnull String name, boolean ignoreCase) {
         Checks.notEmpty(name, "Name");
-        if (elements.isEmpty()) {
-            return List.of();
-        }
 
         try (UnlockHook hook = readLock()) {
+            if (elements.isEmpty()) {
+                return List.of();
+            }
             List<JDA> list = new ArrayList<>();
             for (JDA elem : elements.values()) {
                 String elementName = elem.getShardInfo().getShardString();
@@ -171,9 +175,7 @@ public class ShardCacheViewImpl extends ReadWriteLockCache<JDA> implements Shard
 
     @Override
     public Spliterator<JDA> spliterator() {
-        try (UnlockHook hook = readLock()) {
-            return Spliterators.spliterator(iterator(), size(), Spliterator.IMMUTABLE | Spliterator.NONNULL);
-        }
+        return asList().spliterator();
     }
 
     @Nonnull

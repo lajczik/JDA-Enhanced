@@ -416,5 +416,9 @@ public interface CacheView<T> extends Iterable<T> {
         public SimpleCacheView(@Nonnull Class<T> type, @Nullable Function<T, String> nameMapper) {
             super(type, nameMapper);
         }
+
+        public SimpleCacheView(@Nonnull Class<T> type, @Nullable Function<T, String> nameMapper, int initialCapacity) {
+            super(type, nameMapper, initialCapacity);
+        }
     }
 }
