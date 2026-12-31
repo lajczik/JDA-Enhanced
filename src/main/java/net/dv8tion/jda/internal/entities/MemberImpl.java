@@ -41,22 +41,52 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 public class MemberImpl implements Member, MemberMixin<MemberImpl> {
-    private static final int PENDING_BIT = 1 << 31;
+    // Layout of the packed "meta" field: 42 bits join timestamp (epoch millis) | 21 bits member flags | 1 bit pending
+    private static final long PENDING_BIT = 1L;
+    private static final int FLAGS_SHIFT = 1;
+    private static final int FLAGS_BITS = 21;
+    private static final int INLINE_FLAGS_MASK = (1 << FLAGS_BITS) - 1;
+    private static final int JOIN_DATE_SHIFT = FLAGS_SHIFT + FLAGS_BITS;
+    private static final long JOIN_DATE_MASK = -1L << JOIN_DATE_SHIFT;
+    private static final long MAX_JOIN_DATE = -1L >>> JOIN_DATE_SHIFT;
+    private static final int FLAGS_MASK = ~(1 << 31);
     private static final Role[] EMPTY_ROLES = new Role[0];
 
-    private volatile Role[] roles;
+    // Either null, Role[] (most members), or MemberExtras which then also holds the roles.
+    // Every write must happen while holding the monitor of this instance.
+    private volatile Object data;
     private volatile int roleOrderVersion;
 
     private GuildImpl guild;
     private User user;
-    private volatile MemberExtras extras;
-    private long joinDate;
-    private int flags;
+    private long meta;
 
     public MemberImpl(GuildImpl guild, User user) {
         this.guild = guild;
         this.user = user;
-        this.joinDate = 0;
+    }
+
+    @Nullable
+    private MemberExtras extras() {
+        return this.data instanceof MemberExtras e ? e : null;
+    }
+
+    @Nullable
+    private Role[] roles() {
+        Object d = this.data;
+        if (d instanceof MemberExtras e) {
+            return e.roles;
+        }
+        return (Role[]) d;
+    }
+
+    // Must be called while holding the monitor of this instance
+    private void updateRoles(@Nullable Role[] roles) {
+        MemberExtras e = extras();
+        this.data = e == null
+                ? roles
+                : new MemberExtras(
+                        roles, e.nickname, e.avatarId, e.bannerId, e.boostDate, e.timeOutEnd, e.overflowFlags);
     }
 
     @Override
@@ -84,7 +114,12 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
     @Nonnull
     @Override
     public GuildImpl getGuild() {
-        GuildImpl realGuild = (GuildImpl) user.getJDA().getGuildById(guild.getIdLong());
+        // The held instance stays the cached one until the guild is detached, this avoids a global lookup
+        GuildImpl current = guild;
+        if (!current.isDetached()) {
+            return current;
+        }
+        GuildImpl realGuild = (GuildImpl) user.getJDA().getGuildById(current.getIdLong());
         if (realGuild != null) {
             guild = realGuild;
         }
@@ -101,39 +136,39 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
     @Override
     public OffsetDateTime getTimeJoined() {
         if (hasTimeJoined()) {
-            return Helpers.toOffset(joinDate);
+            return Helpers.toOffset(meta >>> JOIN_DATE_SHIFT);
         }
         return getGuild().getTimeCreated();
     }
 
     @Override
     public boolean hasTimeJoined() {
-        return joinDate != 0;
+        return (meta >>> JOIN_DATE_SHIFT) != 0;
     }
 
     @Nullable
     @Override
     public OffsetDateTime getTimeBoosted() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null && e.boostDate != 0 ? Helpers.toOffset(e.boostDate) : null;
     }
 
     @Override
     public boolean isBoosting() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null && e.boostDate != 0;
     }
 
     @Nullable
     @Override
     public OffsetDateTime getTimeOutEnd() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null && e.timeOutEnd != 0 ? Helpers.toOffset(e.timeOutEnd) : null;
     }
 
     @Override
     public MemberImpl setTimeOutEnd(long time) {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         if (e == null) {
             if (time == 0) {
                 return this;
@@ -142,20 +177,14 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
             return this;
         }
         synchronized (this) {
-            updateExtras(
-                    this.extras,
-                    getNicknameLocked(),
-                    getAvatarIdLocked(),
-                    getBannerIdLocked(),
-                    getBoostDateLocked(),
-                    time);
+            updateExtras(getNicknameLocked(), getAvatarIdLocked(), getBannerIdLocked(), getBoostDateLocked(), time);
         }
         return this;
     }
 
     @Override
     public boolean isTimedOut() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null && e.timeOutEnd > System.currentTimeMillis();
     }
 
@@ -195,13 +224,13 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
 
     @Override
     public String getNickname() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null ? e.nickname : null;
     }
 
     @Override
     public MemberImpl setNickname(String nickname) {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         if (e == null) {
             if (nickname == null) {
                 return this;
@@ -211,25 +240,20 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
         }
         synchronized (this) {
             updateExtras(
-                    this.extras,
-                    nickname,
-                    getAvatarIdLocked(),
-                    getBannerIdLocked(),
-                    getBoostDateLocked(),
-                    getTimeOutEndLocked());
+                    nickname, getAvatarIdLocked(), getBannerIdLocked(), getBoostDateLocked(), getTimeOutEndLocked());
         }
         return this;
     }
 
     @Override
     public String getAvatarId() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null ? e.avatarId : null;
     }
 
     @Override
     public MemberImpl setAvatarId(String avatarId) {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         if (e == null) {
             if (avatarId == null) {
                 return this;
@@ -239,25 +263,20 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
         }
         synchronized (this) {
             updateExtras(
-                    this.extras,
-                    getNicknameLocked(),
-                    avatarId,
-                    getBannerIdLocked(),
-                    getBoostDateLocked(),
-                    getTimeOutEndLocked());
+                    getNicknameLocked(), avatarId, getBannerIdLocked(), getBoostDateLocked(), getTimeOutEndLocked());
         }
         return this;
     }
 
     @Override
     public String getBannerId() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null ? e.bannerId : null;
     }
 
     @Override
     public MemberImpl setBannerId(String bannerId) {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         if (e == null) {
             if (bannerId == null) {
                 return this;
@@ -267,12 +286,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
         }
         synchronized (this) {
             updateExtras(
-                    this.extras,
-                    getNicknameLocked(),
-                    getAvatarIdLocked(),
-                    bannerId,
-                    getBoostDateLocked(),
-                    getTimeOutEndLocked());
+                    getNicknameLocked(), getAvatarIdLocked(), bannerId, getBoostDateLocked(), getTimeOutEndLocked());
         }
         return this;
     }
@@ -280,45 +294,56 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
     @Nonnull
     @Override
     public String getEffectiveName() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         String nick = e != null ? e.nickname : null;
         return nick != null ? nick : getUser().getEffectiveName();
     }
 
     private String getNicknameLocked() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null ? e.nickname : null;
     }
 
     private String getAvatarIdLocked() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null ? e.avatarId : null;
     }
 
     private String getBannerIdLocked() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null ? e.bannerId : null;
     }
 
     private long getBoostDateLocked() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null ? e.boostDate : 0L;
     }
 
     private long getTimeOutEndLocked() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null ? e.timeOutEnd : 0L;
     }
 
+    // Must be called while holding the monitor of this instance
+    private void updateExtras(String nickname, String avatarId, String bannerId, long boostDate, long timeOutEnd) {
+        MemberExtras e = extras();
+        updateExtras(nickname, avatarId, bannerId, boostDate, timeOutEnd, e != null ? e.overflowFlags : 0);
+    }
+
+    // Must be called while holding the monitor of this instance
     private void updateExtras(
-            MemberExtras current, String nickname, String avatarId, String bannerId, long boostDate, long timeOutEnd) {
-        if (nickname == null && avatarId == null && bannerId == null && boostDate == 0L && timeOutEnd == 0L) {
-            if (current != null) {
-                this.extras = null;
-            }
+            String nickname, String avatarId, String bannerId, long boostDate, long timeOutEnd, int overflowFlags) {
+        Role[] roles = roles();
+        if (nickname == null
+                && avatarId == null
+                && bannerId == null
+                && boostDate == 0L
+                && timeOutEnd == 0L
+                && overflowFlags == 0) {
+            this.data = roles;
             return;
         }
-        this.extras = new MemberExtras(nickname, avatarId, bannerId, boostDate, timeOutEnd);
+        this.data = new MemberExtras(roles, nickname, avatarId, bannerId, boostDate, timeOutEnd, overflowFlags);
     }
 
     private Role[] ensureRolesSorted(Role[] arr) {
@@ -330,7 +355,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
             return arr;
         }
         synchronized (this) {
-            arr = this.roles;
+            arr = roles();
             if (arr == null || arr.length <= 1) {
                 return arr;
             }
@@ -357,7 +382,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
                 }
             }
             this.roleOrderVersion = curVer;
-            this.roles = arr;
+            updateRoles(arr);
             return arr;
         }
     }
@@ -365,7 +390,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
     @Nonnull
     @Override
     public List<Role> getRoles() {
-        Role[] arr = ensureRolesSorted(this.roles);
+        Role[] arr = ensureRolesSorted(roles());
         if (arr == null || arr.length == 0) {
             return List.of();
         }
@@ -379,26 +404,26 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
         GuildImpl g = getGuild();
         int ver = g.getRolePositionVersion();
         if (newRoles == null || newRoles.length == 0) {
-            this.roles = null;
+            updateRoles(null);
             this.roleOrderVersion = ver;
             return;
         }
         if (newRoles.length == 1) {
             Role single = newRoles[0];
             this.roleOrderVersion = ver;
-            this.roles = single instanceof RoleImpl impl ? impl.asSingletonArray() : newRoles;
+            updateRoles(single instanceof RoleImpl impl ? impl.asSingletonArray() : newRoles);
             return;
         }
         Arrays.sort(newRoles, Comparator.reverseOrder());
         this.roleOrderVersion = ver;
         Role[] interned = g.internRoles(newRoles);
-        this.roles = interned != null ? interned : newRoles;
+        updateRoles(interned != null ? interned : newRoles);
     }
 
     @Nonnull
     @Override
     public Collection<Role> getUnsortedRoles() {
-        Role[] arr = this.roles;
+        Role[] arr = roles();
         if (arr == null || arr.length == 0) {
             return List.of();
         }
@@ -410,13 +435,13 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
 
     @Nonnull
     public Role[] getRolesArray() {
-        Role[] arr = this.roles;
+        Role[] arr = roles();
         return arr != null ? arr : EMPTY_ROLES;
     }
 
     @Nonnull
     public Role[] getSortedRolesArray() {
-        Role[] arr = ensureRolesSorted(this.roles);
+        Role[] arr = ensureRolesSorted(roles());
         return arr != null ? arr : EMPTY_ROLES;
     }
 
@@ -439,7 +464,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
     @Nullable
     @Override
     public Role getRole(long roleId) {
-        Role[] arr = this.roles;
+        Role[] arr = roles();
         if (arr == null) {
             return null;
         }
@@ -464,7 +489,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
         if (roleIds.length == 0) {
             return false;
         }
-        Role[] arr = this.roles;
+        Role[] arr = roles();
         if (arr == null || arr.length == 0) {
             return false;
         }
@@ -484,7 +509,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
         if (roles.length == 0) {
             return false;
         }
-        Role[] arr = this.roles;
+        Role[] arr = roles();
         if (arr == null || arr.length == 0) {
             return false;
         }
@@ -505,7 +530,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
         if (roles.isEmpty()) {
             return false;
         }
-        Role[] arr = this.roles;
+        Role[] arr = roles();
         if (arr == null || arr.length == 0) {
             return false;
         }
@@ -526,7 +551,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
         if (roleIds.length == 0) {
             return true;
         }
-        Role[] arr = this.roles;
+        Role[] arr = roles();
         if (arr == null || arr.length < roleIds.length) {
             return false;
         }
@@ -551,7 +576,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
         if (roles.length == 0) {
             return true;
         }
-        Role[] arr = this.roles;
+        Role[] arr = roles();
         if (arr == null || arr.length == 0) {
             return false;
         }
@@ -577,7 +602,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
         if (roles.isEmpty()) {
             return true;
         }
-        Role[] arr = this.roles;
+        Role[] arr = roles();
         if (arr == null || arr.length == 0) {
             return false;
         }
@@ -599,7 +624,9 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
 
     @Override
     public int getFlagsRaw() {
-        return flags & ~PENDING_BIT;
+        int inline = (int) (meta >>> FLAGS_SHIFT) & INLINE_FLAGS_MASK;
+        MemberExtras e = extras();
+        return e != null ? inline | e.overflowFlags : inline;
     }
 
     @Nonnull
@@ -644,7 +671,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
     @Nonnull
     @Override
     public RoleColors getColors() {
-        Role[] arr = ensureRolesSorted(this.roles);
+        Role[] arr = ensureRolesSorted(roles());
         if (arr == null || arr.length == 0) {
             return RoleColors.DEFAULT;
         }
@@ -735,7 +762,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
 
     @Override
     public boolean isPending() {
-        return (this.flags & PENDING_BIT) != 0;
+        return (meta & PENDING_BIT) != 0;
     }
 
     @Override
@@ -750,11 +777,11 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
     }
 
     @Override
-    public MemberImpl setPending(boolean pending) {
+    public synchronized MemberImpl setPending(boolean pending) {
         if (pending) {
-            this.flags |= PENDING_BIT;
+            this.meta |= PENDING_BIT;
         } else {
-            this.flags &= ~PENDING_BIT;
+            this.meta &= ~PENDING_BIT;
         }
         return this;
     }
@@ -766,8 +793,8 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
     }
 
     @Override
-    public MemberImpl setJoinDate(long joinDate) {
-        this.joinDate = joinDate;
+    public synchronized MemberImpl setJoinDate(long joinDate) {
+        this.meta = (this.meta & ~JOIN_DATE_MASK) | (Math.clamp(joinDate, 0L, MAX_JOIN_DATE) << JOIN_DATE_SHIFT);
         return this;
     }
 
@@ -791,7 +818,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
 
     @Override
     public MemberImpl setBoostDate(long boostDate) {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         if (e == null) {
             if (boostDate == 0) {
                 return this;
@@ -801,19 +828,27 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
         }
         synchronized (this) {
             updateExtras(
-                    this.extras,
-                    getNicknameLocked(),
-                    getAvatarIdLocked(),
-                    getBannerIdLocked(),
-                    boostDate,
-                    getTimeOutEndLocked());
+                    getNicknameLocked(), getAvatarIdLocked(), getBannerIdLocked(), boostDate, getTimeOutEndLocked());
         }
         return this;
     }
 
     @Override
-    public MemberImpl setFlags(int flags) {
-        this.flags = (this.flags & PENDING_BIT) | (flags & ~PENDING_BIT);
+    public synchronized MemberImpl setFlags(int flags) {
+        long inline = flags & INLINE_FLAGS_MASK;
+        this.meta = (this.meta & ~((long) INLINE_FLAGS_MASK << FLAGS_SHIFT)) | (inline << FLAGS_SHIFT);
+        // Discord currently uses 11 bits, this keeps potential future flags intact without growing every member
+        int overflowFlags = flags & FLAGS_MASK & ~INLINE_FLAGS_MASK;
+        MemberExtras e = extras();
+        if (overflowFlags != (e != null ? e.overflowFlags : 0)) {
+            updateExtras(
+                    getNicknameLocked(),
+                    getAvatarIdLocked(),
+                    getBannerIdLocked(),
+                    getBoostDateLocked(),
+                    getTimeOutEndLocked(),
+                    overflowFlags);
+        }
         return this;
     }
 
@@ -822,7 +857,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
             return false;
         }
         synchronized (this) {
-            Role[] cur = this.roles;
+            Role[] cur = roles();
             if (cur == null || cur.length == 0) {
                 return false;
             }
@@ -837,7 +872,7 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
                 return false;
             }
             if (cur.length == 1) {
-                this.roles = null;
+                updateRoles(null);
                 return true;
             }
             Role[] next = new Role[cur.length - 1];
@@ -849,18 +884,18 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
                 System.arraycopy(cur, idx + 1, next, idx, tail);
             }
             Role[] interned = getGuild().internRoles(next);
-            this.roles = interned != null ? interned : next;
+            updateRoles(interned != null ? interned : next);
             return true;
         }
     }
 
     public long getBoostDateRaw() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null ? e.boostDate : 0L;
     }
 
     public long getTimeOutEndRaw() {
-        MemberExtras e = this.extras;
+        MemberExtras e = extras();
         return e != null ? e.timeOutEnd : 0L;
     }
 
@@ -893,18 +928,29 @@ public class MemberImpl implements Member, MemberMixin<MemberImpl> {
     }
 
     private static final class MemberExtras {
+        final Role[] roles;
         final String nickname;
         final String avatarId;
         final String bannerId;
         final long boostDate;
         final long timeOutEnd;
+        final int overflowFlags;
 
-        MemberExtras(String nickname, String avatarId, String bannerId, long boostDate, long timeOutEnd) {
+        MemberExtras(
+                Role[] roles,
+                String nickname,
+                String avatarId,
+                String bannerId,
+                long boostDate,
+                long timeOutEnd,
+                int overflowFlags) {
+            this.roles = roles;
             this.nickname = nickname;
             this.avatarId = avatarId;
             this.bannerId = bannerId;
             this.boostDate = boostDate;
             this.timeOutEnd = timeOutEnd;
+            this.overflowFlags = overflowFlags;
         }
     }
 

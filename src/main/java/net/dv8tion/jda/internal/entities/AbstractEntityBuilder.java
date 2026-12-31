@@ -216,6 +216,14 @@ public abstract class AbstractEntityBuilder {
                 .setIcon(json.getString("icon", null));
     }
 
+    /**
+     * Discord keeps sending the end of a timeout long after it expired.
+     * These are equivalent to no timeout, so there is no need to keep them in memory.
+     */
+    protected static long skipExpiredTimeOut(long timeOutEnd) {
+        return timeOutEnd > System.currentTimeMillis() ? timeOutEnd : 0L;
+    }
+
     protected void configureMember(DataObject memberJson, MemberMixin<?> member) {
         member.setNickname(memberJson.getString("nick", null));
         member.setAvatarId(memberJson.getString("avatar", null));
@@ -230,7 +238,7 @@ public abstract class AbstractEntityBuilder {
 
         long timeOutTimestamp = memberJson.isNull("communication_disabled_until")
                 ? 0
-                : Helpers.toTimestamp(memberJson.getString("communication_disabled_until"));
+                : skipExpiredTimeOut(Helpers.toTimestamp(memberJson.getString("communication_disabled_until")));
         member.setTimeOutEnd(timeOutTimestamp);
 
         if (!memberJson.isNull("pending")) {

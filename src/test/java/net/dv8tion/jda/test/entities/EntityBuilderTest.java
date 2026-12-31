@@ -89,8 +89,16 @@ class EntityBuilderTest extends IntegrationTest {
 
         reset(jda);
 
-        when(jda.getGuildById(eq(Constants.GUILD_ID))).thenReturn(newGuild);
+        // No lookup is needed while the guild is still in use
         assertThat(createdChannel.getGuild()).isSameAs(newGuild);
+        verify(jda, never()).getGuildById(anyLong());
+
+        // Once the guild is detached, the channel has to switch to the currently cached instance
+        GuildImpl replacement = mock(GuildImpl.class);
+        when(newGuild.isDetached()).thenReturn(true);
+        when(newGuild.getIdLong()).thenReturn(Constants.GUILD_ID);
+        when(jda.getGuildById(eq(Constants.GUILD_ID))).thenReturn(replacement);
+        assertThat(createdChannel.getGuild()).isSameAs(replacement);
 
         verify(jda, times(1)).getGuildById(anyLong());
     }

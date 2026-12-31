@@ -82,6 +82,7 @@ import net.dv8tion.jda.internal.requests.restaction.pagination.BanPaginationActi
 import net.dv8tion.jda.internal.utils.Checks;
 import net.dv8tion.jda.internal.utils.EntityString;
 import net.dv8tion.jda.internal.utils.Helpers;
+import net.dv8tion.jda.internal.utils.PermissionUtil;
 import net.dv8tion.jda.internal.utils.UnlockHook;
 import net.dv8tion.jda.internal.utils.cache.*;
 import net.dv8tion.jda.internal.utils.concurrent.task.GatewayTask;
@@ -191,6 +192,36 @@ public class GuildImpl implements Guild {
         return detached;
     }
 
+    private static int hashRoleArray(@Nonnull Role[] roles) {
+        int hash = 1;
+        for (Role role : roles) {
+            long roleId = role.getIdLong();
+            hash = 31 * hash + (int) (roleId ^ (roleId >>> 32));
+        }
+        return hash;
+    }
+
+    // Every bucket consists of 2 neighboring slots, the first one is the most recently used
+    private static int roleArraySlot(int hash, int tableLength) {
+        int bucketMask = (tableLength >>> 1) - 1;
+        return ((hash ^ (hash >>> 16)) & bucketMask) << 1;
+    }
+
+    // Keeps the known arrays when the member count outgrows the table, so members loaded later still share them
+    private static Role[][] growRoleArrayCache(@Nullable Role[][] oldTable, int slots) {
+        Role[][] table = new Role[slots][];
+        if (oldTable == null) {
+            return table;
+        }
+        for (Role[] roles : oldTable) {
+            if (roles != null) {
+                int idx = roleArraySlot(hashRoleArray(roles), slots);
+                table[table[idx] == null ? idx : idx + 1] = roles;
+            }
+        }
+        return table;
+    }
+
     @SuppressWarnings("ReferenceEquality")
     private static boolean sameRoleArray(@Nullable Role[] a, @Nonnull Role[] b) {
         if (a == null || a.length != b.length) {
@@ -204,12 +235,21 @@ public class GuildImpl implements Guild {
         return true;
     }
 
-    public void resetForReload() {
-        // Uncache previous channels from global cache
+    private void uncacheGlobalChannels() {
+        // Copy the channels first, so we never acquire the lock of this guild while holding the global one.
+        // Other code acquires them in the opposite order.
+        List<GuildChannel> channels = this.channelCache.streamUnordered().toList();
         ChannelCacheViewImpl<Channel> channelsView = getJDA().getChannelsView();
         try (UnlockHook hook = channelsView.writeLock()) {
-            this.channelCache.forEachUnordered(channel -> channelsView.remove(channel.getType(), channel.getIdLong()));
+            for (GuildChannel channel : channels) {
+                channelsView.remove(channel.getType(), channel.getIdLong());
+            }
         }
+    }
+
+    public void resetForReload() {
+        // Uncache previous channels from global cache
+        uncacheGlobalChannels();
 
         // Clear internal caches so they can be repopulated fresh
         this.channelCache.clear();
@@ -261,10 +301,7 @@ public class GuildImpl implements Guild {
         // this prevents some race-conditions for getting audio managers from guilds
         getJDA().getGuildsView().remove(id);
 
-        ChannelCacheViewImpl<Channel> channelsView = getJDA().getChannelsView();
-        try (UnlockHook hook = channelsView.writeLock()) {
-            this.channelCache.forEachUnordered(channel -> channelsView.remove(channel.getType(), channel.getIdLong()));
-        }
+        uncacheGlobalChannels();
 
         // Clear audio connection
         getJDA().getClient().removeAudioConnection(id);
@@ -282,9 +319,12 @@ public class GuildImpl implements Guild {
         // doesn't affect
         // Guild#getMembers for the leave event.
         LongSet memberIds = getMembersView().keySet(); // copies keys
-        getJDA().getGuildsView().stream()
-                .map(GuildImpl.class::cast)
-                .forEach(g -> memberIds.removeAll(g.getMembersView().keySet()));
+        for (Guild guild : getJDA().getGuildsView().asList()) {
+            if (memberIds.isEmpty()) {
+                break;
+            }
+            ((GuildImpl) guild).getMembersView().removeCachedIds(memberIds);
+        }
         // Remember, everything left in memberIds is removed from the userMap
         SnowflakeCacheViewImpl<User> userView = getJDA().getUsersView();
         try (UnlockHook hook = userView.writeLock()) {
@@ -294,9 +334,11 @@ public class GuildImpl implements Guild {
                     return; // don't remove selfUser from cache
                 }
                 userView.remove(memberId);
-                getJDA().getEventCache().clear(EventCache.Type.USER, memberId);
             });
+            memberIds.remove(selfId);
         }
+        EventCache eventCache = getJDA().getEventCache();
+        memberIds.forEach((long memberId) -> eventCache.clear(EventCache.Type.USER, memberId));
         this.detached = true;
     }
 
@@ -333,10 +375,7 @@ public class GuildImpl implements Guild {
         this.detached = true;
 
         // Uncache channels from global cache
-        ChannelCacheViewImpl<Channel> channelsView = getJDA().getChannelsView();
-        try (UnlockHook hook = channelsView.writeLock()) {
-            this.channelCache.forEachUnordered(channel -> channelsView.remove(channel.getType(), channel.getIdLong()));
-        }
+        uncacheGlobalChannels();
 
         // Clear internal caches to release large memory footprint
         this.channelCache.clear();
@@ -606,12 +645,8 @@ public class GuildImpl implements Guild {
 
     @Override
     public void pruneMemberCache() {
-        Member[] members;
-        try (UnlockHook h = memberCache.writeLock()) {
-            members = memberCache.getMap().values().toArray(new Member[0]);
-        }
         EntityBuilder builder = getJDA().getEntityBuilder();
-        for (Member m : members) {
+        for (Member m : memberCache.asList()) {
             builder.updateMemberCache((MemberImpl) m);
         }
     }
@@ -1251,9 +1286,7 @@ public class GuildImpl implements Guild {
     @Nonnull
     @Override
     public BanPaginationActionImpl retrieveBanList() {
-        if (!getSelfMember().hasPermission(Permission.BAN_MEMBERS)) {
-            throw new InsufficientPermissionException(this, Permission.BAN_MEMBERS);
-        }
+        PermissionUtil.requireAnyPermission(getSelfMember(), Permission.BAN_MEMBERS, Permission.VIEW_AUDIT_LOGS);
 
         return new BanPaginationActionImpl(this);
     }
@@ -1261,9 +1294,7 @@ public class GuildImpl implements Guild {
     @Nonnull
     @Override
     public RestAction<Ban> retrieveBan(@Nonnull UserSnowflake user) {
-        if (!getSelfMember().hasPermission(Permission.BAN_MEMBERS)) {
-            throw new InsufficientPermissionException(this, Permission.BAN_MEMBERS);
-        }
+        PermissionUtil.requireAnyPermission(getSelfMember(), Permission.BAN_MEMBERS, Permission.VIEW_AUDIT_LOGS);
 
         Checks.notNull(user, "User");
 
@@ -2554,15 +2585,8 @@ public class GuildImpl implements Guild {
             return;
         }
         GuildVoiceStateImpl current = this.voiceStateCache.getElementById(userId);
-        if (current == null || current.getMember() == member) {
-            return;
-        }
-
-        try (UnlockHook hook = this.voiceStateCache.writeLock()) {
-            GuildVoiceStateImpl voiceState = this.voiceStateCache.getMap().get(userId);
-            if (voiceState != null) {
-                voiceState.setMember(member);
-            }
+        if (current != null && current.getMember() != member) {
+            current.setMember(member);
         }
     }
 
@@ -2629,19 +2653,14 @@ public class GuildImpl implements Guild {
         }
         int targetBuckets = memberCount >= 4096L ? 4096 : (memberCount >= 512L ? 1024 : 256);
         int targetSlots = targetBuckets << 1;
-        int hash = 1;
-        for (int i = 0, len = sortedRoles.length; i < len; i++) {
-            long roleId = sortedRoles[i].getIdLong();
-            hash = 31 * hash + (int) (roleId ^ (roleId >>> 32));
-        }
+        int hash = hashRoleArray(sortedRoles);
         synchronized (roleArrayCacheLock) {
             Role[][] table = this.roleArrayCache;
             if (table == null || table.length < targetSlots) {
-                table = new Role[targetSlots][];
+                table = growRoleArrayCache(table, targetSlots);
                 this.roleArrayCache = table;
             }
-            int bucketMask = (table.length >>> 1) - 1;
-            int idx = ((hash ^ (hash >>> 16)) & bucketMask) << 1;
+            int idx = roleArraySlot(hash, table.length);
             Role[] slot0 = table[idx];
             if (sameRoleArray(slot0, sortedRoles)) {
                 return slot0;

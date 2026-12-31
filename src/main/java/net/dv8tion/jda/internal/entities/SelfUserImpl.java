@@ -42,7 +42,7 @@ public class SelfUserImpl extends UserImpl implements SelfUser {
         SelfUserImpl selfUser = new SelfUserImpl(other.id, jda);
         selfUser.setName(other.name)
                 .setGlobalName(other.globalName)
-                .setAvatarId(other.avatarId)
+                .setAvatarId(other.getAvatarId())
                 .setDiscriminator(other.getDiscriminatorInt())
                 .setBot(other.isBot());
         return selfUser.setVerified(other.verified)

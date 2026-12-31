@@ -30,9 +30,11 @@ import net.dv8tion.jda.internal.requests.RestActionImpl;
 import net.dv8tion.jda.internal.utils.EntityString;
 import net.dv8tion.jda.internal.utils.Helpers;
 
+import java.nio.charset.StandardCharsets;
 import java.util.EnumSet;
 import java.util.FormattableFlags;
 import java.util.Formatter;
+import java.util.HexFormat;
 import java.util.List;
 
 import javax.annotation.Nonnull;
@@ -45,10 +47,19 @@ public class UserImpl extends UserSnowflakeImpl implements User {
 
     protected final JDAImpl api;
 
+    private static final byte AVATAR_NONE = 0;
+    private static final byte AVATAR_STATIC = 1;
+    private static final byte AVATAR_ANIMATED = 2;
+    private static final byte AVATAR_RAW = 3;
+
     protected short discriminator;
+    // The avatar hash is 128-bit hex with an optional "a_" prefix. Storing the bits instead of a string saves
+    // about 60 bytes for each user. Guarded by the monitor of this instance.
+    private byte avatarType = AVATAR_NONE;
+    private long avatarHigh;
+    private long avatarLow;
     protected String name;
     protected String globalName;
-    protected String avatarId;
     protected int flags;
     protected volatile Object extra;
 
@@ -111,13 +122,89 @@ public class UserImpl extends UserSnowflakeImpl implements User {
 
     @Nullable
     @Override
-    public String getAvatarId() {
-        return avatarId;
+    public synchronized String getAvatarId() {
+        return switch (avatarType) {
+            case AVATAR_STATIC -> formatAvatar(false);
+            case AVATAR_ANIMATED -> formatAvatar(true);
+            case AVATAR_RAW -> getRawAvatarId();
+            default -> null;
+        };
     }
 
-    public UserImpl setAvatarId(String avatarId) {
-        this.avatarId = avatarId;
+    public synchronized UserImpl setAvatarId(String avatarId) {
+        byte type = getAvatarType(avatarId);
+        String rawAvatarId = type == AVATAR_RAW ? avatarId : null;
+        if (type == AVATAR_RAW || this.avatarType == AVATAR_RAW) {
+            updateExtra(getPrimaryGuild(), getProfile(), getPrivateChannelIdRaw(), rawAvatarId);
+        }
+        if (type == AVATAR_STATIC || type == AVATAR_ANIMATED) {
+            int offset = type == AVATAR_ANIMATED ? 2 : 0;
+            this.avatarHigh = HexFormat.fromHexDigitsToLong(avatarId, offset, offset + 16);
+            this.avatarLow = HexFormat.fromHexDigitsToLong(avatarId, offset + 16, offset + 32);
+        } else {
+            this.avatarHigh = 0L;
+            this.avatarLow = 0L;
+        }
+        this.avatarType = type;
         return this;
+    }
+
+    /**
+     * Equivalent to {@code Objects.equals(getAvatarId(), avatarId)}, without creating a new string.
+     */
+    public synchronized boolean hasAvatarId(@Nullable String avatarId) {
+        byte type = getAvatarType(avatarId);
+        if (type != this.avatarType) {
+            return false;
+        }
+        if (type == AVATAR_NONE) {
+            return true;
+        }
+        if (type == AVATAR_RAW) {
+            return avatarId.equals(getAvatarId());
+        }
+        int offset = type == AVATAR_ANIMATED ? 2 : 0;
+        return this.avatarHigh == HexFormat.fromHexDigitsToLong(avatarId, offset, offset + 16)
+                && this.avatarLow == HexFormat.fromHexDigitsToLong(avatarId, offset + 16, offset + 32);
+    }
+
+    private static byte getAvatarType(@Nullable String avatarId) {
+        if (avatarId == null) {
+            return AVATAR_NONE;
+        }
+        int length = avatarId.length();
+        boolean animated = length == 34 && avatarId.startsWith("a_");
+        if (!animated && length != 32) {
+            return AVATAR_RAW;
+        }
+        for (int i = animated ? 2 : 0; i < length; i++) {
+            char c = avatarId.charAt(i);
+            // Only lowercase digits can be restored to the exact same string
+            if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) {
+                return AVATAR_RAW;
+            }
+        }
+        return animated ? AVATAR_ANIMATED : AVATAR_STATIC;
+    }
+
+    private String formatAvatar(boolean animated) {
+        int offset = animated ? 2 : 0;
+        byte[] chars = new byte[offset + 32];
+        if (animated) {
+            chars[0] = 'a';
+            chars[1] = '_';
+        }
+        writeHex(chars, offset, avatarHigh);
+        writeHex(chars, offset + 16, avatarLow);
+        return new String(chars, StandardCharsets.ISO_8859_1);
+    }
+
+    private static void writeHex(byte[] chars, int offset, long value) {
+        for (int i = offset + 15; i >= offset; i--) {
+            int digit = (int) value & 0xF;
+            chars[i] = (byte) (digit < 10 ? '0' + digit : 'a' + digit - 10);
+            value >>>= 4;
+        }
     }
 
     @Nonnull
@@ -142,13 +229,7 @@ public class UserImpl extends UserSnowflakeImpl implements User {
     }
 
     public synchronized UserImpl setProfile(Profile profile) {
-        PrimaryGuild pg = getPrimaryGuild();
-        long pcId = getPrivateChannelIdRaw();
-        if (profile == null && pcId == 0L) {
-            this.extra = pg;
-        } else {
-            this.extra = new UserExtras(pg, profile, pcId);
-        }
+        updateExtra(getPrimaryGuild(), profile, getPrivateChannelIdRaw(), getRawAvatarId());
         return this;
     }
 
@@ -158,13 +239,18 @@ public class UserImpl extends UserSnowflakeImpl implements User {
     }
 
     private synchronized void setPrivateChannelIdRaw(long privateChannelId) {
-        PrimaryGuild pg = getPrimaryGuild();
-        Profile p = getProfile();
-        if (p == null && privateChannelId == 0L) {
-            this.extra = pg;
-        } else {
-            this.extra = new UserExtras(pg, p, privateChannelId);
-        }
+        updateExtra(getPrimaryGuild(), getProfile(), privateChannelId, getRawAvatarId());
+    }
+
+    private String getRawAvatarId() {
+        return this.extra instanceof UserExtras ue ? ue.rawAvatarId : null;
+    }
+
+    // Must be called while holding the monitor of this instance
+    private void updateExtra(PrimaryGuild primaryGuild, Profile profile, long privateChannelId, String rawAvatarId) {
+        this.extra = profile == null && privateChannelId == 0L && rawAvatarId == null
+                ? primaryGuild
+                : new UserExtras(primaryGuild, profile, privateChannelId, rawAvatarId);
     }
 
     @Nonnull
@@ -287,16 +373,7 @@ public class UserImpl extends UserSnowflakeImpl implements User {
     }
 
     public synchronized UserImpl setPrimaryGuild(PrimaryGuild primaryGuild) {
-        Object e = this.extra;
-        if (e instanceof UserExtras ue) {
-            if (ue.profile == null && ue.privateChannelId == 0L) {
-                this.extra = primaryGuild;
-            } else {
-                this.extra = new UserExtras(primaryGuild, ue.profile, ue.privateChannelId);
-            }
-        } else {
-            this.extra = primaryGuild;
-        }
+        updateExtra(primaryGuild, getProfile(), getPrivateChannelIdRaw(), getRawAvatarId());
         return this;
     }
 
@@ -304,11 +381,13 @@ public class UserImpl extends UserSnowflakeImpl implements User {
         final PrimaryGuild primaryGuild;
         final Profile profile;
         final long privateChannelId;
+        final String rawAvatarId;
 
-        UserExtras(PrimaryGuild primaryGuild, Profile profile, long privateChannelId) {
+        UserExtras(PrimaryGuild primaryGuild, Profile profile, long privateChannelId, String rawAvatarId) {
             this.primaryGuild = primaryGuild;
             this.profile = profile;
             this.privateChannelId = privateChannelId;
+            this.rawAvatarId = rawAvatarId;
         }
     }
 
