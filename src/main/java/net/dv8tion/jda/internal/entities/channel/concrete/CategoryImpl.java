@@ -26,18 +26,18 @@ import net.dv8tion.jda.api.entities.channel.middleman.GuildChannel;
 import net.dv8tion.jda.api.managers.channel.concrete.CategoryManager;
 import net.dv8tion.jda.api.requests.restaction.ChannelAction;
 import net.dv8tion.jda.api.requests.restaction.order.CategoryOrderAction;
-import net.dv8tion.jda.api.utils.MiscUtil;
 import net.dv8tion.jda.internal.entities.GuildImpl;
 import net.dv8tion.jda.internal.entities.channel.middleman.AbstractGuildChannelImpl;
 import net.dv8tion.jda.internal.entities.channel.mixin.concrete.CategoryMixin;
 import net.dv8tion.jda.internal.managers.channel.concrete.CategoryManagerImpl;
+import net.dv8tion.jda.internal.utils.CopyOnWriteLong2ObjectMap;
 import net.dv8tion.jda.internal.utils.PermissionUtil;
 
 import javax.annotation.Nonnull;
 
 public class CategoryImpl extends AbstractGuildChannelImpl<CategoryImpl>
         implements Category, CategoryMixin<CategoryImpl> {
-    private volatile Long2ObjectMap<PermissionOverride> overrides;
+    private volatile CopyOnWriteLong2ObjectMap<PermissionOverride> overrides;
 
     private int position;
 
@@ -135,12 +135,12 @@ public class CategoryImpl extends AbstractGuildChannelImpl<CategoryImpl>
 
     @Override
     public Long2ObjectMap<PermissionOverride> getPermissionOverrideMap() {
-        Long2ObjectMap<PermissionOverride> map = this.overrides;
+        CopyOnWriteLong2ObjectMap<PermissionOverride> map = this.overrides;
         if (map == null) {
             synchronized (this) {
                 map = this.overrides;
                 if (map == null) {
-                    this.overrides = map = MiscUtil.newLongMap(2);
+                    this.overrides = map = new CopyOnWriteLong2ObjectMap<>();
                 }
             }
         }
@@ -149,15 +149,15 @@ public class CategoryImpl extends AbstractGuildChannelImpl<CategoryImpl>
 
     @Override
     public Long2ObjectMap<PermissionOverride> getPermissionOverrideMapReadOnly() {
-        Long2ObjectMap<PermissionOverride> map = this.overrides;
-        return map != null ? map : Long2ObjectMaps.emptyMap();
+        CopyOnWriteLong2ObjectMap<PermissionOverride> map = this.overrides;
+        return map != null ? map.snapshot() : Long2ObjectMaps.emptyMap();
     }
 
     @Override
     public CategoryImpl setPosition(int position) {
         this.position = position;
         if (!isDetached()) {
-            getGuild().getChannelView().clearCachedLists();
+            getGuild().getChannelView().refreshCachedLists();
         }
         return this;
     }

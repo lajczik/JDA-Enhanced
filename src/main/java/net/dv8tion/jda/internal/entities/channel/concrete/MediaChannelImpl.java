@@ -27,13 +27,13 @@ import net.dv8tion.jda.api.entities.channel.unions.GuildChannelUnion;
 import net.dv8tion.jda.api.entities.emoji.Emoji;
 import net.dv8tion.jda.api.entities.emoji.EmojiUnion;
 import net.dv8tion.jda.api.managers.channel.concrete.MediaChannelManager;
-import net.dv8tion.jda.api.utils.MiscUtil;
 import net.dv8tion.jda.api.utils.data.DataObject;
 import net.dv8tion.jda.internal.entities.GuildImpl;
 import net.dv8tion.jda.internal.entities.channel.middleman.AbstractGuildChannelImpl;
 import net.dv8tion.jda.internal.entities.channel.mixin.concrete.MediaChannelMixin;
 import net.dv8tion.jda.internal.entities.emoji.CustomEmojiImpl;
 import net.dv8tion.jda.internal.managers.channel.concrete.MediaChannelManagerImpl;
+import net.dv8tion.jda.internal.utils.CopyOnWriteLong2ObjectMap;
 import net.dv8tion.jda.internal.utils.cache.SortedSnowflakeCacheViewImpl;
 
 import java.util.Comparator;
@@ -45,7 +45,7 @@ public class MediaChannelImpl extends AbstractGuildChannelImpl<MediaChannelImpl>
         implements MediaChannel, GuildChannelUnion, MediaChannelMixin<MediaChannelImpl> {
     private final SortedSnowflakeCacheViewImpl<ForumTag> tagCache =
             new SortedSnowflakeCacheViewImpl<>(ForumTag.class, ForumTag::getName, Comparator.naturalOrder(), 0);
-    private volatile Long2ObjectMap<PermissionOverride> overrides;
+    private volatile CopyOnWriteLong2ObjectMap<PermissionOverride> overrides;
     protected int defaultThreadSlowmode;
     private Emoji defaultReaction;
     private String topic;
@@ -92,12 +92,12 @@ public class MediaChannelImpl extends AbstractGuildChannelImpl<MediaChannelImpl>
 
     @Override
     public Long2ObjectMap<PermissionOverride> getPermissionOverrideMap() {
-        Long2ObjectMap<PermissionOverride> map = this.overrides;
+        CopyOnWriteLong2ObjectMap<PermissionOverride> map = this.overrides;
         if (map == null) {
             synchronized (this) {
                 map = this.overrides;
                 if (map == null) {
-                    this.overrides = map = MiscUtil.newLongMap(2);
+                    this.overrides = map = new CopyOnWriteLong2ObjectMap<>();
                 }
             }
         }
@@ -106,8 +106,8 @@ public class MediaChannelImpl extends AbstractGuildChannelImpl<MediaChannelImpl>
 
     @Override
     public Long2ObjectMap<PermissionOverride> getPermissionOverrideMapReadOnly() {
-        Long2ObjectMap<PermissionOverride> map = this.overrides;
-        return map != null ? map : Long2ObjectMaps.emptyMap();
+        CopyOnWriteLong2ObjectMap<PermissionOverride> map = this.overrides;
+        return map != null ? map.snapshot() : Long2ObjectMaps.emptyMap();
     }
 
     @Override
@@ -210,7 +210,7 @@ public class MediaChannelImpl extends AbstractGuildChannelImpl<MediaChannelImpl>
     public MediaChannelImpl setPosition(int position) {
         this.position = position;
         if (!isDetached()) {
-            getGuild().getChannelView().clearCachedLists();
+            getGuild().getChannelView().refreshCachedLists();
         }
         return this;
     }

@@ -37,20 +37,21 @@ public interface ICategorizableChannelMixin<T extends ICategorizableChannelMixin
         if (parentOverrides.size() != overrides.size()) {
             return false;
         }
+        if (parentOverrides.isEmpty()) {
+            return true;
+        }
 
         // Check that each override matches with the parent override
-        synchronized (parentOverrides) {
-            for (PermissionOverride override : parentOverrides.values()) {
-                PermissionOverride ourOverride = overrides.get(override.getIdLong());
-                // this means we don't have the parent override => not synced
-                if (ourOverride == null) {
-                    return false;
-                }
-                // Permissions are different => not synced
-                if (ourOverride.getAllowedRaw() != override.getAllowedRaw()
-                        || ourOverride.getDeniedRaw() != override.getDeniedRaw()) {
-                    return false;
-                }
+        for (PermissionOverride override : parentOverrides.values()) {
+            PermissionOverride ourOverride = overrides.get(override.getIdLong());
+            // this means we don't have the parent override => not synced
+            if (ourOverride == null) {
+                return false;
+            }
+            // Permissions are different => not synced
+            if (ourOverride.getAllowedRaw() != override.getAllowedRaw()
+                    || ourOverride.getDeniedRaw() != override.getDeniedRaw()) {
+                return false;
             }
         }
 

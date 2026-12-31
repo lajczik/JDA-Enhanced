@@ -20,13 +20,13 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.PermissionOverride;
-import net.dv8tion.jda.api.utils.MiscUtil;
 import net.dv8tion.jda.internal.entities.GuildImpl;
 import net.dv8tion.jda.internal.entities.channel.mixin.middleman.StandardGuildChannelMixin;
+import net.dv8tion.jda.internal.utils.CopyOnWriteLong2ObjectMap;
 
 public abstract class AbstractStandardGuildChannelImpl<T extends AbstractStandardGuildChannelImpl<T>>
         extends AbstractGuildChannelImpl<T> implements StandardGuildChannelMixin<T> {
-    protected volatile Long2ObjectMap<PermissionOverride> overrides;
+    protected volatile CopyOnWriteLong2ObjectMap<PermissionOverride> overrides;
 
     protected long parentCategoryId;
     protected int position;
@@ -47,12 +47,12 @@ public abstract class AbstractStandardGuildChannelImpl<T extends AbstractStandar
 
     @Override
     public Long2ObjectMap<PermissionOverride> getPermissionOverrideMap() {
-        Long2ObjectMap<PermissionOverride> map = this.overrides;
+        CopyOnWriteLong2ObjectMap<PermissionOverride> map = this.overrides;
         if (map == null) {
             synchronized (this) {
                 map = this.overrides;
                 if (map == null) {
-                    this.overrides = map = MiscUtil.newLongMap(2);
+                    this.overrides = map = new CopyOnWriteLong2ObjectMap<>();
                 }
             }
         }
@@ -61,8 +61,8 @@ public abstract class AbstractStandardGuildChannelImpl<T extends AbstractStandar
 
     @Override
     public Long2ObjectMap<PermissionOverride> getPermissionOverrideMapReadOnly() {
-        Long2ObjectMap<PermissionOverride> map = this.overrides;
-        return map != null ? map : Long2ObjectMaps.emptyMap();
+        CopyOnWriteLong2ObjectMap<PermissionOverride> map = this.overrides;
+        return map != null ? map.snapshot() : Long2ObjectMaps.emptyMap();
     }
 
     @Override
@@ -82,7 +82,7 @@ public abstract class AbstractStandardGuildChannelImpl<T extends AbstractStandar
 
     protected final void onPositionChange() {
         if (!isDetached()) {
-            ((GuildImpl) getGuild()).getChannelView().clearCachedLists();
+            ((GuildImpl) getGuild()).getChannelView().refreshCachedLists();
         }
     }
 }

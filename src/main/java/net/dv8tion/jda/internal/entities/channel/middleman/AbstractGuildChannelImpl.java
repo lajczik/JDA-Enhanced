@@ -41,6 +41,10 @@ public abstract class AbstractGuildChannelImpl<T extends AbstractGuildChannelImp
     @Nonnull
     @Override
     public Guild getGuild() {
+        // The held instance stays the cached one until the guild is detached, this avoids a global lookup
+        if (guild instanceof GuildImpl impl && !impl.isDetached()) {
+            return impl;
+        }
         Guild cachedGuild = getJDA().getGuildById(guild.getIdLong());
         if (cachedGuild instanceof GuildImpl) {
             return this.guild = cachedGuild;
