@@ -26,6 +26,7 @@ import org.jetbrains.annotations.Unmodifiable;
 
 import java.util.*;
 
+import javax.annotation.CheckReturnValue;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
@@ -48,7 +49,7 @@ public interface CheckboxGroup extends ICustomId, LabelChildComponent {
      *
      * @param customId The custom ID, can be used to pass data to handlers
      * @return The new builder
-     * @throws IllegalArgumentException If the ID is {@code null} or blank
+     * @throws IllegalArgumentException If the ID is {@code null}, blank, or longer than {@value #CUSTOM_ID_MAX_LENGTH} characters
      */
     @Nonnull
     static Builder create(@Nonnull String customId) {
@@ -57,6 +58,7 @@ public interface CheckboxGroup extends ICustomId, LabelChildComponent {
 
     @Nonnull
     @Override
+    @CheckReturnValue
     CheckboxGroup withUniqueId(int uniqueId);
 
     @Nonnull
@@ -123,7 +125,7 @@ public interface CheckboxGroup extends ICustomId, LabelChildComponent {
         protected boolean required = true;
 
         protected Builder(@Nonnull String customId) {
-            this.customId = customId;
+            setCustomId(customId);
         }
 
         /**

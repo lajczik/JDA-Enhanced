@@ -70,6 +70,7 @@ public interface ModalComponentTree extends ComponentTree<ModalTopLevelComponent
 
     @Nonnull
     @Override
+    @CheckReturnValue
     ModalComponentTree replace(@Nonnull ComponentReplacer replacer);
 
     @Nonnull

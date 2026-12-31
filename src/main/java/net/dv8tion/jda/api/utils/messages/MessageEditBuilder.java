@@ -34,6 +34,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 
+import javax.annotation.CheckReturnValue;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
@@ -122,6 +123,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
 
     @Nonnull
     @Override
+    @CheckReturnValue
     public MessageEditBuilder mentionRepliedUser(boolean mention) {
         super.mentionRepliedUser(mention);
         configuredFields |= MENTIONS;
@@ -130,6 +132,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
 
     @Nonnull
     @Override
+    @CheckReturnValue
     public MessageEditBuilder setAllowedMentions(@Nullable Collection<Message.MentionType> allowedMentions) {
         super.setAllowedMentions(allowedMentions);
         configuredFields |= MENTIONS;
@@ -138,6 +141,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
 
     @Nonnull
     @Override
+    @CheckReturnValue
     public MessageEditBuilder setMentions(@Nullable Collection<? extends IMentionable> mentions) {
         super.setMentions(mentions);
         configuredFields |= MENTIONS;
@@ -146,6 +150,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
 
     @Nonnull
     @Override
+    @CheckReturnValue
     public MessageEditBuilder setMentionedUsers(@Nullable Collection<String> userIds) {
         super.setMentionedUsers(userIds);
         configuredFields |= MENTIONS;
@@ -154,6 +159,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
 
     @Nonnull
     @Override
+    @CheckReturnValue
     public MessageEditBuilder setMentionedRoles(@Nullable Collection<String> roleIds) {
         super.setMentionedRoles(roleIds);
         configuredFields |= MENTIONS;
@@ -162,6 +168,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
 
     @Nonnull
     @Override
+    @CheckReturnValue
     public MessageEditBuilder addMentionedUsers(@Nonnull Collection<String> userIds) {
         super.addMentionedUsers(userIds);
         configuredFields |= MENTIONS;
@@ -170,6 +177,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
 
     @Nonnull
     @Override
+    @CheckReturnValue
     public MessageEditBuilder addMentionedRoles(@Nonnull Collection<String> roleIds) {
         super.addMentionedRoles(roleIds);
         configuredFields |= MENTIONS;
@@ -178,6 +186,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
 
     @Nonnull
     @Override
+    @CheckReturnValue
     public MessageEditBuilder addMentions(@Nonnull Collection<? extends IMentionable> mentions) {
         super.addMentions(mentions);
         configuredFields |= MENTIONS;
@@ -186,6 +195,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
 
     @Nonnull
     @Override
+    @CheckReturnValue
     @Deprecated(since = "6.7.0-enhanced")
     public MessageEditBuilder mention(@Nonnull Collection<? extends IMentionable> mentions) {
         return addMentions(mentions);
@@ -193,6 +203,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
 
     @Nonnull
     @Override
+    @CheckReturnValue
     @Deprecated(since = "6.7.0-enhanced")
     public MessageEditBuilder mentionUsers(@Nonnull Collection<String> userIds) {
         return addMentionedUsers(userIds);
@@ -200,6 +211,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
 
     @Nonnull
     @Override
+    @CheckReturnValue
     @Deprecated(since = "6.7.0-enhanced")
     public MessageEditBuilder mentionRoles(@Nonnull Collection<String> roleIds) {
         return addMentionedRoles(roleIds);
@@ -398,7 +410,7 @@ public class MessageEditBuilder extends AbstractMessageBuilder<MessageEditData, 
             if (ComponentsUtil.hasIllegalV1Components(components)) {
                 List<? extends Component> illegalComponents = ComponentsUtil.getIllegalV1Components(components);
                 throw new IllegalStateException(
-                        "Cannot build message with components other than ActionRow while using components V1, see #useComponentsV2, provided: "
+                        "Cannot build message requiring the components V2 flag without it being set, see #useComponentsV2, offenders: "
                                 + illegalComponents);
             }
         }

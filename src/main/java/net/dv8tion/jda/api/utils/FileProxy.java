@@ -26,6 +26,7 @@ import net.dv8tion.jda.api.exceptions.HttpException;
 import net.dv8tion.jda.api.requests.RestConfig;
 import net.dv8tion.jda.internal.utils.Checks;
 import net.dv8tion.jda.internal.utils.FutureUtil;
+import net.dv8tion.jda.internal.utils.Helpers;
 import reactor.core.Disposable;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
@@ -36,7 +37,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
-import java.net.URI;
 import java.nio.channels.FileChannel;
 import java.nio.file.*;
 import java.util.Objects;
@@ -235,15 +235,8 @@ public class FileProxy {
     @Nonnull
     @CheckReturnValue
     protected CompletableFuture<Path> downloadToPath(String url) {
-        URI uri = URI.create(url);
-        String path = uri.getPath();
-        Checks.check(path != null && !path.isEmpty(), "URL '%s' is invalid", url);
-
-        int lastSlash = path.lastIndexOf('/');
-        String fileName = lastSlash >= 0 ? path.substring(lastSlash + 1) : path;
-        Checks.check(!fileName.isEmpty(), "URL '%s' has no file name", url);
-
-        return downloadToPath(url, Paths.get(fileName));
+        // Download to a file named the same as the last segment of the URL
+        return downloadToPath(url, Paths.get(Helpers.getLastPathSegment(url)));
     }
 
     // API DOWNLOAD METHOD

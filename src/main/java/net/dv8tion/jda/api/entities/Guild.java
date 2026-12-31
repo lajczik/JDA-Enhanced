@@ -2967,7 +2967,8 @@ public interface Guild extends IGuildChannelContainer<GuildChannel>, ISnowflake,
      * </ul>
      *
      * @throws InsufficientPermissionException
-     *         If the logged in account does not have the {@link Permission#BAN_MEMBERS} permission.
+     *         If the logged in account does not have the {@link Permission#BAN_MEMBERS BAN_MEMBERS}
+     *         or {@link Permission#VIEW_AUDIT_LOGS VIEW_AUDIT_LOGS} permission.
      * @throws DetachedEntityException
      *         If this entity is {@link #isDetached() detached}
      *
@@ -2996,7 +2997,8 @@ public interface Guild extends IGuildChannelContainer<GuildChannel>, ISnowflake,
      *         This can be a user instance or {@link User#fromId(long)}.
      *
      * @throws InsufficientPermissionException
-     *         If the logged in account does not have the {@link Permission#BAN_MEMBERS} permission.
+     *         If the logged in account does not have the {@link Permission#BAN_MEMBERS BAN_MEMBERS}
+     *         or {@link Permission#VIEW_AUDIT_LOGS VIEW_AUDIT_LOGS} permission.
      * @throws DetachedEntityException
      *         If this entity is {@link #isDetached() detached}
      *

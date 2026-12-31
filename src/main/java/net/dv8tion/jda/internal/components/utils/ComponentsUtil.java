@@ -20,7 +20,6 @@ import net.dv8tion.jda.api.components.Component;
 import net.dv8tion.jda.api.components.IComponentUnion;
 import net.dv8tion.jda.api.components.ResolvedMedia;
 import net.dv8tion.jda.api.components.UnknownComponent;
-import net.dv8tion.jda.api.components.actionrow.ActionRow;
 import net.dv8tion.jda.api.components.replacer.ComponentReplacer;
 import net.dv8tion.jda.api.components.replacer.IReplaceable;
 import net.dv8tion.jda.api.components.textdisplay.TextDisplay;
@@ -149,12 +148,16 @@ public class ComponentsUtil {
     @Nonnull
     public static List<? extends Component> getIllegalV1Components(
             @Nonnull Collection<? extends Component> components) {
-        return components.stream().filter(c -> !(c instanceof ActionRow)).toList();
+        return ComponentIterator.createStream(components)
+                // Keep anything that requires the flag
+                .filter(c -> c.getType().requiresCV2MessageFlag())
+                .toList();
     }
 
     public static boolean hasIllegalV1Components(@Nonnull Collection<? extends Component> components) {
-        for (Component c : components) {
-            if (!(c instanceof ActionRow)) {
+        ComponentIterator iterator = ComponentIterator.create(components);
+        while (iterator.hasNext()) {
+            if (iterator.next().getType().requiresCV2MessageFlag()) {
                 return true;
             }
         }

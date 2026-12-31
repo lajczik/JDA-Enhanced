@@ -97,6 +97,7 @@ public class ReceivedMessage implements Message {
     protected final MessageReference messageReference;
     protected final User author;
     protected final Member member;
+    protected final User actor;
     protected final String content;
     protected final String nonce;
     protected final MessageActivity activity;
@@ -142,6 +143,7 @@ public class ReceivedMessage implements Message {
             String nonce,
             User author,
             Member member,
+            User actor,
             MessageActivity activity,
             MessagePoll poll,
             OffsetDateTime editTime,
@@ -175,6 +177,7 @@ public class ReceivedMessage implements Message {
         this.nonce = nonce;
         this.author = author;
         this.member = member;
+        this.actor = actor;
         this.activity = activity;
         this.editedTime = editTime;
         this.mentions = mentions;
@@ -493,6 +496,12 @@ public class ReceivedMessage implements Message {
     @Override
     public Member getMember() {
         return member;
+    }
+
+    @Nullable
+    @Override
+    public User getActor() {
+        return actor;
     }
 
     @Override

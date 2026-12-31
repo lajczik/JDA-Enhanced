@@ -64,6 +64,12 @@ public class MessageCreateActionImpl extends RestActionImpl<Message>
         defaultFailOnInvalidReply = fail;
     }
 
+    @Nonnull
+    @Override
+    public MessageChannel getChannel() {
+        return channel;
+    }
+
     @Override
     public MessageCreateBuilder getBuilder() {
         return builder;

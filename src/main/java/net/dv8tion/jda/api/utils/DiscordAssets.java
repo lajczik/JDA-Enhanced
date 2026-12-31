@@ -180,6 +180,8 @@ public final class DiscordAssets {
      *     <li>{@link ImageFormat#JPG JPG}</li>
      *     <li>{@link ImageFormat#STATIC_WEBP STATIC_WEBP}</li>
      *     <li>{@link ImageFormat#ANIMATED_WEBP ANIMATED_WEBP}</li>
+     *     <li>{@link ImageFormat#STATIC_AVIF STATIC_AVIF}</li>
+     *     <li>{@link ImageFormat#ANIMATED_AVIF ANIMATED_AVIF}</li>
      *     <li>{@link ImageFormat#GIF GIF}</li>
      * </ul>
      *
@@ -211,6 +213,8 @@ public final class DiscordAssets {
      *     <li>{@link ImageFormat#JPG JPG}</li>
      *     <li>{@link ImageFormat#STATIC_WEBP STATIC_WEBP}</li>
      *     <li>{@link ImageFormat#ANIMATED_WEBP ANIMATED_WEBP}</li>
+     *     <li>{@link ImageFormat#STATIC_AVIF STATIC_AVIF}</li>
+     *     <li>{@link ImageFormat#ANIMATED_AVIF ANIMATED_AVIF}</li>
      *     <li>{@link ImageFormat#GIF GIF}</li>
      * </ul>
      *
@@ -282,6 +286,8 @@ public final class DiscordAssets {
      *     <li>{@link ImageFormat#JPG JPG}</li>
      *     <li>{@link ImageFormat#STATIC_WEBP STATIC_WEBP}</li>
      *     <li>{@link ImageFormat#ANIMATED_WEBP ANIMATED_WEBP}</li>
+     *     <li>{@link ImageFormat#STATIC_AVIF STATIC_AVIF}</li>
+     *     <li>{@link ImageFormat#ANIMATED_AVIF ANIMATED_AVIF}</li>
      *     <li>{@link ImageFormat#GIF GIF}</li>
      * </ul>
      *
@@ -319,6 +325,8 @@ public final class DiscordAssets {
      *     <li>{@link ImageFormat#JPG JPG}</li>
      *     <li>{@link ImageFormat#STATIC_WEBP STATIC_WEBP}</li>
      *     <li>{@link ImageFormat#ANIMATED_WEBP ANIMATED_WEBP}</li>
+     *     <li>{@link ImageFormat#STATIC_AVIF STATIC_AVIF}</li>
+     *     <li>{@link ImageFormat#ANIMATED_AVIF ANIMATED_AVIF}</li>
      *     <li>{@link ImageFormat#GIF GIF}</li>
      * </ul>
      *
@@ -359,6 +367,8 @@ public final class DiscordAssets {
      *     <li>{@link ImageFormat#JPG JPG}</li>
      *     <li>{@link ImageFormat#STATIC_WEBP STATIC_WEBP}</li>
      *     <li>{@link ImageFormat#ANIMATED_WEBP ANIMATED_WEBP}</li>
+     *     <li>{@link ImageFormat#STATIC_AVIF STATIC_AVIF}</li>
+     *     <li>{@link ImageFormat#ANIMATED_AVIF ANIMATED_AVIF}</li>
      *     <li>{@link ImageFormat#GIF GIF}</li>
      * </ul>
      *
@@ -499,6 +509,8 @@ public final class DiscordAssets {
      *     <li>{@link ImageFormat#JPG JPG}</li>
      *     <li>{@link ImageFormat#STATIC_WEBP STATIC_WEBP}</li>
      *     <li>{@link ImageFormat#ANIMATED_WEBP ANIMATED_WEBP}</li>
+     *     <li>{@link ImageFormat#STATIC_AVIF STATIC_AVIF}</li>
+     *     <li>{@link ImageFormat#ANIMATED_AVIF ANIMATED_AVIF}</li>
      *     <li>{@link ImageFormat#GIF GIF}</li>
      * </ul>
      *
@@ -536,6 +548,8 @@ public final class DiscordAssets {
      *     <li>{@link ImageFormat#JPG JPG}</li>
      *     <li>{@link ImageFormat#STATIC_WEBP STATIC_WEBP}</li>
      *     <li>{@link ImageFormat#ANIMATED_WEBP ANIMATED_WEBP}</li>
+     *     <li>{@link ImageFormat#STATIC_AVIF STATIC_AVIF}</li>
+     *     <li>{@link ImageFormat#ANIMATED_AVIF ANIMATED_AVIF}</li>
      *     <li>{@link ImageFormat#GIF GIF}</li>
      * </ul>
      *
