@@ -101,18 +101,17 @@ public class EntityBuilder extends AbstractEntityBuilder {
     public static final String UNKNOWN_MESSAGE_TYPE = "UNKNOWN_MESSAGE_TYPE";
     public static final ComponentDeserializer DEFAULT_COMPONENT_DESERIALIZER = new ComponentDeserializer(
             List.of(), EnumSet.of(ComponentDeserializer.DeserializerFeature.REQUIRE_MEDIA_PROXY_URL));
-    private static final Set<String> richGameFields;
+    private static final String[] RICH_GAME_FIELDS = {
+        "application_id", "assets", "details", "flags", "party", "session_id", "sync_id"
+    };
 
-    static {
-        Set<String> tmp = new HashSet<>();
-        tmp.add("application_id");
-        tmp.add("assets");
-        tmp.add("details");
-        tmp.add("flags");
-        tmp.add("party");
-        tmp.add("session_id");
-        tmp.add("sync_id");
-        richGameFields = Collections.unmodifiableSet(tmp);
+    private static boolean hasRichGameField(DataObject gameJson) {
+        for (int i = 0; i < RICH_GAME_FIELDS.length; i++) {
+            if (gameJson.hasKey(RICH_GAME_FIELDS[i])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public EntityBuilder(JDAImpl api) {
@@ -150,9 +149,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
 
     public static Activity createActivity(DataObject gameJson) {
         String name = String.valueOf(gameJson.get("name"));
-        String url = gameJson.isNull("url") ? null : String.valueOf(gameJson.get("url"));
+        String url = gameJson.getString("url", null);
         Activity.ActivityType type;
-        Object rawType = gameJson.isNull("type") ? null : gameJson.get("type");
+        Object rawType = gameJson.toMap().get("type");
         if (rawType == null) {
             type = Activity.ActivityType.PLAYING;
         } else if (rawType instanceof Number n) {
@@ -168,27 +167,27 @@ public class EntityBuilder extends AbstractEntityBuilder {
         Activity.Timestamps timestamps = null;
         if (!gameJson.isNull("timestamps")) {
             DataObject obj = gameJson.getObject("timestamps");
-            long start, end;
-            start = obj.getLong("start", 0L);
-            end = obj.getLong("end", 0L);
+            long start = obj.getLong("start", 0L);
+            long end = obj.getLong("end", 0L);
             timestamps = new Activity.Timestamps(start, end);
         }
 
-        EmojiUnion emoji = null;
-        if (!gameJson.isNull("emoji")) {
-            emoji = createEmoji(gameJson.getObject("emoji"));
-        }
+        EmojiUnion emoji = gameJson.isNull("emoji") ? null : createEmoji(gameJson.getObject("emoji"));
 
+        String rawState = gameJson.getString("state", null);
+        String state;
         if (type == Activity.ActivityType.CUSTOM_STATUS) {
-            if (gameJson.hasKey("state")) {
-                name = gameJson.getString("state", "");
-                gameJson = gameJson.remove("state");
+            if (rawState != null) {
+                name = rawState;
+            } else if (gameJson.hasKey("state")) {
+                name = "";
             }
+            state = null;
+        } else {
+            state = rawState;
         }
 
-        String state = gameJson.isNull("state") ? null : String.valueOf(gameJson.get("state"));
-
-        if (Collections.disjoint(gameJson.keys(), richGameFields)) {
+        if (!hasRichGameField(gameJson)) {
             return new ActivityImpl(name, state, url, type, timestamps, emoji);
         }
 
@@ -197,12 +196,12 @@ public class EntityBuilder extends AbstractEntityBuilder {
         String sessionId = gameJson.getString("session_id", null);
         String syncId = gameJson.getString("sync_id", null);
         int flags = gameJson.getInt("flags", 0);
-        String details = gameJson.isNull("details") ? null : String.valueOf(gameJson.get("details"));
+        String details = gameJson.getString("details", null);
 
         RichPresence.Party party = null;
         if (!gameJson.isNull("party")) {
             DataObject obj = gameJson.getObject("party");
-            String partyId = obj.isNull("id") ? null : obj.getString("id");
+            String partyId = obj.getString("id", null);
             DataArray sizeArr = obj.isNull("size") ? null : obj.getArray("size");
             long size = 0, max = 0;
             if (sizeArr != null && !sizeArr.isEmpty()) {
@@ -216,13 +215,13 @@ public class EntityBuilder extends AbstractEntityBuilder {
         String largeImageKey = null, largeImageText = null;
         if (!gameJson.isNull("assets")) {
             DataObject assets = gameJson.getObject("assets");
-            if (!assets.isNull("small_image")) {
-                smallImageKey = String.valueOf(assets.get("small_image"));
-                smallImageText = assets.isNull("small_text") ? null : String.valueOf(assets.get("small_text"));
+            smallImageKey = assets.getString("small_image", null);
+            if (smallImageKey != null) {
+                smallImageText = assets.getString("small_text", null);
             }
-            if (!assets.isNull("large_image")) {
-                largeImageKey = String.valueOf(assets.get("large_image"));
-                largeImageText = assets.isNull("large_text") ? null : String.valueOf(assets.get("large_text"));
+            largeImageKey = assets.getString("large_image", null);
+            if (largeImageKey != null) {
+                largeImageText = assets.getString("large_text", null);
             }
         }
 
@@ -712,16 +711,16 @@ public class EntityBuilder extends AbstractEntityBuilder {
         Long2ObjectMap<DataObject> presences = presencesArray == null
                 ? Long2ObjectMaps.emptyMap()
                 : Helpers.convertToMap(o2 -> o2.getObject("user").getUnsignedLong("id"), presencesArray);
-        try (UnlockHook h1 = guildObj.getMembersView().writeLock();
-                UnlockHook h2 = getJDA().getUsersView().writeLock()) {
-            // Add members to cache when subscriptions are disabled when they appear here
-            // this is done because we can still keep track of members in voice channels
-            for (DataObject memberJson : members.values()) {
-                long userId = memberJson.getObject("user").getUnsignedLong("id");
-                DataObject voiceState = voiceStates.get(userId);
-                DataObject presence = presences.get(userId);
-                updateMemberCache(createMember(guildObj, memberJson, voiceState, presence));
-            }
+        // Add members to cache when subscriptions are disabled when they appear here
+        // this is done because we can still keep track of members in voice channels
+        //
+        // This must not hold the locks of the member and user cache for all members at once.
+        // Lookups on other threads would have to wait, and the cache policy can acquire its own locks.
+        for (DataObject memberJson : members.values()) {
+            long userId = memberJson.getObject("user").getUnsignedLong("id");
+            DataObject voiceState = voiceStates.get(userId);
+            DataObject presence = presences.get(userId);
+            updateMemberCache(createMember(guildObj, memberJson, voiceState, presence));
         }
 
         if (guildObj.getOwner() == null) {
@@ -858,7 +857,6 @@ public class EntityBuilder extends AbstractEntityBuilder {
         short oldDiscriminator = userObj.getDiscriminatorInt();
         String rawDiscrim = user.getString("discriminator", "0");
         short newDiscriminator = "0".equals(rawDiscrim) ? 0 : Short.parseShort(rawDiscrim);
-        String oldAvatar = userObj.getAvatarId();
         String newAvatar = user.getString("avatar", null);
         int oldFlags = userObj.getFlagsRaw();
         int newFlags = user.getInt("public_flags", 0);
@@ -891,7 +889,8 @@ public class EntityBuilder extends AbstractEntityBuilder {
                     userObj, oldDiscrimString));
         }
 
-        if (!Objects.equals(oldAvatar, newAvatar)) {
+        if (!userObj.hasAvatarId(newAvatar)) {
+            String oldAvatar = userObj.getAvatarId();
             userObj.setAvatarId(newAvatar);
             jda.handleEvent(new UserUpdateAvatarEvent(
                     jda, responseNumber,
@@ -956,54 +955,6 @@ public class EntityBuilder extends AbstractEntityBuilder {
                 .setStream(newVoiceStateJson.getBoolean("self_stream"))
                 .setRequestToSpeak(timestamp)
                 .updateConnectedChannel(audioChannel);
-    }
-
-    public void updateMemberCacheBatch(GuildImpl guild, List<MemberImpl> toCache, @Nullable List<MemberImpl> toRemove) {
-        if (!toCache.isEmpty()) {
-            MemberCacheViewImpl membersView = guild.getMembersView();
-            SnowflakeCacheViewImpl<User> usersView = getJDA().getUsersView();
-            try (UnlockHook hook1 = membersView.writeLock();
-                    UnlockHook hook2 = usersView.writeLock()) {
-                Long2ObjectMap<User> userMap = usersView.getMap();
-                Long2ObjectMap<Member> memberMap = membersView.getMap();
-                for (int i = 0, n = toCache.size(); i < n; i++) {
-                    MemberImpl member = toCache.get(i);
-                    User user = member.getUser();
-                    userMap.putIfAbsent(user.getIdLong(), user);
-                    memberMap.putIfAbsent(member.getIdLong(), member);
-                    if (member.isOwner()) {
-                        guild.setOwner(member);
-                    }
-                }
-            }
-            EventCache eventCache = getJDA().getEventCache();
-            long guildId = guild.getIdLong();
-            for (int i = 0, n = toCache.size(); i < n; i++) {
-                long userId = toCache.get(i).getIdLong();
-                eventCache.playbackCache(EventCache.Type.USER, userId);
-                eventCache.playbackCache(EventCache.Type.MEMBER, guildId ^ userId);
-            }
-        }
-        if (toRemove != null && !toRemove.isEmpty()) {
-            MemberCacheViewImpl membersView = guild.getMembersView();
-            CacheView.SimpleCacheView<MemberPresenceImpl> presenceView = guild.getPresenceView();
-            try (UnlockHook hook = membersView.writeLock()) {
-                Long2ObjectMap<Member> memberMap = membersView.getMap();
-                for (int i = 0, n = toRemove.size(); i < n; i++) {
-                    long memberId = toRemove.get(i).getIdLong();
-                    memberMap.remove(memberId);
-                    if (presenceView != null) {
-                        presenceView.remove(memberId);
-                    }
-                }
-            }
-            for (int i = 0, n = toRemove.size(); i < n; i++) {
-                long userId = toRemove.get(i).getIdLong();
-                if (!getJDA().hasAnyMutualGuild(userId)) {
-                    getJDA().getUsersView().remove(userId);
-                }
-            }
-        }
     }
 
     public boolean updateMemberCache(MemberImpl member, boolean forceRemove) {
@@ -1103,6 +1054,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
             long epoch = 0;
             if (!content.isNull("communication_disabled_until")) {
                 epoch = Helpers.toTimestamp(content.getString("communication_disabled_until"));
+            }
+            if (epoch != member.getTimeOutEndRaw()) {
+                epoch = skipExpiredTimeOut(epoch);
             }
             if (epoch != member.getTimeOutEndRaw()) {
                 OffsetDateTime oldTime = member.getTimeOutEnd();
@@ -1505,12 +1459,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
         if (channel == null) {
             ChannelCacheViewImpl<GuildChannel> guildView = guild.getChannelView();
             ChannelCacheViewImpl<Channel> globalView = getJDA().getChannelsView();
-            try (UnlockHook glock = guildView.writeLock();
-                    UnlockHook jlock = globalView.writeLock()) {
-                channel = new CategoryImpl(id, guild);
-                guildView.put(channel);
-                playbackCache = globalView.put(channel) == null;
-            }
+            channel = new CategoryImpl(id, guild);
+            guildView.put(channel);
+            playbackCache = globalView.put(channel) == null;
         }
 
         configureCategory(json, channel);
@@ -1543,12 +1494,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
         if (channel == null) {
             ChannelCacheViewImpl<GuildChannel> guildView = guildObj.getChannelView();
             ChannelCacheViewImpl<Channel> globalView = getJDA().getChannelsView();
-            try (UnlockHook glock = guildView.writeLock();
-                    UnlockHook jlock = globalView.writeLock()) {
-                channel = new TextChannelImpl(id, guildObj);
-                guildView.put(channel);
-                playbackCache = globalView.put(channel) == null;
-            }
+            channel = new TextChannelImpl(id, guildObj);
+            guildView.put(channel);
+            playbackCache = globalView.put(channel) == null;
         }
 
         configureTextChannel(json, channel);
@@ -1581,12 +1529,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
         if (channel == null) {
             ChannelCacheViewImpl<GuildChannel> guildView = guildObj.getChannelView();
             ChannelCacheViewImpl<Channel> globalView = getJDA().getChannelsView();
-            try (UnlockHook glock = guildView.writeLock();
-                    UnlockHook jlock = globalView.writeLock()) {
-                channel = new NewsChannelImpl(id, guildObj);
-                guildView.put(channel);
-                playbackCache = globalView.put(channel) == null;
-            }
+            channel = new NewsChannelImpl(id, guildObj);
+            guildView.put(channel);
+            playbackCache = globalView.put(channel) == null;
         }
 
         configureNewsChannel(json, channel);
@@ -1619,12 +1564,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
         if (channel == null) {
             ChannelCacheViewImpl<GuildChannel> guildView = guild.getChannelView();
             ChannelCacheViewImpl<Channel> globalView = getJDA().getChannelsView();
-            try (UnlockHook glock = guildView.writeLock();
-                    UnlockHook jlock = globalView.writeLock()) {
-                channel = new VoiceChannelImpl(id, guild);
-                guildView.put(channel);
-                playbackCache = globalView.put(channel) == null;
-            }
+            channel = new VoiceChannelImpl(id, guild);
+            guildView.put(channel);
+            playbackCache = globalView.put(channel) == null;
         }
 
         configureVoiceChannel(json, channel);
@@ -1657,12 +1599,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
         if (channel == null) {
             ChannelCacheViewImpl<GuildChannel> guildView = guild.getChannelView();
             ChannelCacheViewImpl<Channel> globalView = getJDA().getChannelsView();
-            try (UnlockHook glock = guildView.writeLock();
-                    UnlockHook jlock = globalView.writeLock()) {
-                channel = new StageChannelImpl(id, guild);
-                guildView.put(channel);
-                playbackCache = globalView.put(channel) == null;
-            }
+            channel = new StageChannelImpl(id, guild);
+            guildView.put(channel);
+            playbackCache = globalView.put(channel) == null;
         }
 
         configureStageChannel(json, channel);
@@ -1695,14 +1634,14 @@ public class EntityBuilder extends AbstractEntityBuilder {
         if (emojiRoles == null || emojiRoles.isEmpty()) {
             emojiObj.clearRoles();
         } else {
-            Set<Role> roleSet = emojiObj.getRoleSet();
-            roleSet.clear();
+            Set<Role> roleSet = HashSet.newHashSet(emojiRoles.length());
             for (int j = 0; j < emojiRoles.length(); j++) {
                 Role role = guildObj.getRoleById(emojiRoles.getUnsignedLong(j));
                 if (role != null) {
                     roleSet.add(role);
                 }
             }
+            emojiObj.setRoles(roleSet);
         }
         if (user != null) {
             emojiObj.setOwner(user);
@@ -1747,12 +1686,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
         if (channel == null) {
             ChannelCacheViewImpl<GuildChannel> guildView = guild.getChannelView();
             ChannelCacheViewImpl<Channel> globalView = getJDA().getChannelsView();
-            try (UnlockHook glock = guildView.writeLock();
-                    UnlockHook jlock = globalView.writeLock()) {
-                channel = new ForumChannelImpl(id, guild);
-                guildView.put(channel);
-                playbackCache = globalView.put(channel) == null;
-            }
+            channel = new ForumChannelImpl(id, guild);
+            guildView.put(channel);
+            playbackCache = globalView.put(channel) == null;
         }
         configureForumChannel(json, channel);
         Optional<DataArray> permissionOverwrites = json.optArray("permission_overwrites");
@@ -1784,12 +1720,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
         if (channel == null) {
             ChannelCacheViewImpl<GuildChannel> guildView = guild.getChannelView();
             ChannelCacheViewImpl<Channel> globalView = getJDA().getChannelsView();
-            try (UnlockHook glock = guildView.writeLock();
-                    UnlockHook jlock = globalView.writeLock()) {
-                channel = new MediaChannelImpl(id, guild);
-                guildView.put(channel);
-                playbackCache = globalView.put(channel) == null;
-            }
+            channel = new MediaChannelImpl(id, guild);
+            guildView.put(channel);
+            playbackCache = globalView.put(channel) == null;
         }
         configureMediaChannel(json, channel);
         Optional<DataArray> permissionOverwrites = json.optArray("permission_overwrites");
@@ -1871,9 +1804,11 @@ public class EntityBuilder extends AbstractEntityBuilder {
     }
 
     public void createOverridesPass(IPermissionContainerMixin<?> channel, DataArray overrides) {
+        // Collect them first, each write to the map of the channel makes a copy
+        Long2ObjectMap<PermissionOverride> created = new Long2ObjectOpenHashMap<>(overrides.length());
         for (int i = 0; i < overrides.length(); i++) {
             try {
-                createPermissionOverride(overrides.getObject(i), channel);
+                createPermissionOverride(overrides.getObject(i), channel, created);
             } catch (NoSuchElementException e) {
                 // Caused by Discord not properly clearing PermissionOverrides
                 // when a Member leaves a Guild.
@@ -1882,6 +1817,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
                 // Missing handling for a type
                 LOG.warn("{}. Ignoring PermissionOverride.", e.getMessage());
             }
+        }
+        if (!created.isEmpty()) {
+            channel.getPermissionOverrideMap().putAll(created);
         }
     }
 
@@ -2010,14 +1948,11 @@ public class EntityBuilder extends AbstractEntityBuilder {
         if (channel == null) {
             ChannelCacheViewImpl<GuildChannel> guildThreadView = guild.getChannelView();
             ChannelCacheViewImpl<Channel> threadView = getJDA().getChannelsView();
-            try (UnlockHook vlock = guildThreadView.writeLock();
-                    UnlockHook jlock = threadView.writeLock()) {
-                ChannelType type = ChannelType.fromId(json.getInt("type"));
-                channel = new ThreadChannelImpl(id, guild, type);
-                if (modifyCache) {
-                    guildThreadView.put(channel);
-                    playbackCache = threadView.put(channel) == null;
-                }
+            ChannelType type = ChannelType.fromId(json.getInt("type"));
+            channel = new ThreadChannelImpl(id, guild, type);
+            if (modifyCache) {
+                guildThreadView.put(channel);
+                playbackCache = threadView.put(channel) == null;
             }
         }
 
@@ -2303,6 +2238,8 @@ public class EntityBuilder extends AbstractEntityBuilder {
             updateUser((UserImpl) user, author);
         }
 
+        User actor = jsonObject.isNull("actor") ? null : createUser(jsonObject.getObject("actor"));
+
         // Message Reference (Reply or Pin)
         Message referencedMessage = null;
         if (!jsonObject.isNull("referenced_message")) {
@@ -2388,6 +2325,7 @@ public class EntityBuilder extends AbstractEntityBuilder {
                     nonce,
                     user,
                     member,
+                    actor,
                     editTime,
                     mentions,
                     flags,
@@ -2446,6 +2384,7 @@ public class EntityBuilder extends AbstractEntityBuilder {
                 nonce,
                 user,
                 member,
+                actor,
                 activity,
                 poll,
                 editTime,
@@ -3110,6 +3049,15 @@ public class EntityBuilder extends AbstractEntityBuilder {
 
     @Nullable
     public PermissionOverride createPermissionOverride(DataObject override, IPermissionContainerMixin<?> chan) {
+        return createPermissionOverride(override, chan, null);
+    }
+
+    // Adds new overrides to the created map instead of the channel, if it is provided
+    @Nullable
+    private PermissionOverride createPermissionOverride(
+            DataObject override,
+            IPermissionContainerMixin<?> chan,
+            @Nullable Long2ObjectMap<PermissionOverride> created) {
         int type = override.getInt("type");
         long id = override.getLong("id");
         boolean role = type == 0;
@@ -3135,7 +3083,9 @@ public class EntityBuilder extends AbstractEntityBuilder {
                 (PermissionOverrideImpl) chan.getPermissionOverrideMapReadOnly().get(id);
         if (permOverride == null) {
             permOverride = new PermissionOverrideImpl(chan, id, role);
-            chan.getPermissionOverrideMap().put(id, permOverride);
+            permOverride.setAllow(allow).setDeny(deny);
+            (created != null ? created : chan.getPermissionOverrideMap()).put(id, permOverride);
+            return permOverride;
         }
 
         return permOverride.setAllow(allow).setDeny(deny);

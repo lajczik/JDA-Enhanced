@@ -51,12 +51,12 @@ public abstract class AbstractMentions implements Mentions {
 
     protected final boolean mentionsEveryone;
 
-    protected List<User> mentionedUsers;
-    protected List<Member> mentionedMembers;
-    protected List<Role> mentionedRoles;
-    protected List<GuildChannel> mentionedChannels;
-    protected List<CustomEmoji> mentionedEmojis;
-    protected List<SlashCommandReference> mentionedSlashCommands;
+    protected volatile List<User> mentionedUsers;
+    protected volatile List<Member> mentionedMembers;
+    protected volatile List<Role> mentionedRoles;
+    protected volatile List<GuildChannel> mentionedChannels;
+    protected volatile List<CustomEmoji> mentionedEmojis;
+    protected volatile List<SlashCommandReference> mentionedSlashCommands;
 
     public AbstractMentions(String content, JDAImpl jda, @Nullable Guild guild, boolean mentionsEveryone) {
         this.content = content;
@@ -82,12 +82,21 @@ public abstract class AbstractMentions implements Mentions {
 
     @Nonnull
     @Override
-    public synchronized List<User> getUsers() {
-        if (mentionedUsers != null) {
-            return mentionedUsers;
+    public List<User> getUsers() {
+        List<User> mentions = this.mentionedUsers;
+        if (mentions == null) {
+            synchronized (this) {
+                mentions = this.mentionedUsers;
+                if (mentions == null) {
+                    this.mentionedUsers = mentions = createUsers();
+                }
+            }
         }
-        return mentionedUsers =
-                processMentions(Message.MentionType.USER, true, this::matchUser, Collectors.toUnmodifiableList());
+        return mentions;
+    }
+
+    private List<User> createUsers() {
+        return processMentions(Message.MentionType.USER, true, this::matchUser, Collectors.toUnmodifiableList());
     }
 
     @Nonnull
@@ -107,12 +116,21 @@ public abstract class AbstractMentions implements Mentions {
 
     @Nonnull
     @Override
-    public synchronized List<GuildChannel> getChannels() {
-        if (mentionedChannels != null) {
-            return mentionedChannels;
+    public List<GuildChannel> getChannels() {
+        List<GuildChannel> mentions = this.mentionedChannels;
+        if (mentions == null) {
+            synchronized (this) {
+                mentions = this.mentionedChannels;
+                if (mentions == null) {
+                    this.mentionedChannels = mentions = createChannels();
+                }
+            }
         }
-        return mentionedChannels =
-                processMentions(Message.MentionType.CHANNEL, true, this::matchChannel, Collectors.toUnmodifiableList());
+        return mentions;
+    }
+
+    private List<GuildChannel> createChannels() {
+        return processMentions(Message.MentionType.CHANNEL, true, this::matchChannel, Collectors.toUnmodifiableList());
     }
 
     @Nonnull
@@ -142,15 +160,24 @@ public abstract class AbstractMentions implements Mentions {
 
     @Nonnull
     @Override
-    public synchronized List<Role> getRoles() {
+    public List<Role> getRoles() {
         if (guild == null) {
             return List.of();
         }
-        if (mentionedRoles != null) {
-            return mentionedRoles;
+        List<Role> mentions = this.mentionedRoles;
+        if (mentions == null) {
+            synchronized (this) {
+                mentions = this.mentionedRoles;
+                if (mentions == null) {
+                    this.mentionedRoles = mentions = createRoles();
+                }
+            }
         }
-        return mentionedRoles =
-                processMentions(Message.MentionType.ROLE, true, this::matchRole, Collectors.toUnmodifiableList());
+        return mentions;
+    }
+
+    private List<Role> createRoles() {
+        return processMentions(Message.MentionType.ROLE, true, this::matchRole, Collectors.toUnmodifiableList());
     }
 
     @Nonnull
@@ -164,12 +191,21 @@ public abstract class AbstractMentions implements Mentions {
 
     @Nonnull
     @Override
-    public synchronized List<CustomEmoji> getCustomEmojis() {
-        if (mentionedEmojis != null) {
-            return mentionedEmojis;
+    public List<CustomEmoji> getCustomEmojis() {
+        List<CustomEmoji> mentions = this.mentionedEmojis;
+        if (mentions == null) {
+            synchronized (this) {
+                mentions = this.mentionedEmojis;
+                if (mentions == null) {
+                    this.mentionedEmojis = mentions = createCustomEmojis();
+                }
+            }
         }
-        return mentionedEmojis =
-                processMentions(Message.MentionType.EMOJI, true, this::matchEmoji, Collectors.toUnmodifiableList());
+        return mentions;
+    }
+
+    private List<CustomEmoji> createCustomEmojis() {
+        return processMentions(Message.MentionType.EMOJI, true, this::matchEmoji, Collectors.toUnmodifiableList());
     }
 
     @Nonnull
@@ -180,15 +216,24 @@ public abstract class AbstractMentions implements Mentions {
 
     @Nonnull
     @Override
-    public synchronized List<Member> getMembers() {
+    public List<Member> getMembers() {
         if (guild == null) {
             return List.of();
         }
-        if (mentionedMembers != null) {
-            return mentionedMembers;
+        List<Member> mentions = this.mentionedMembers;
+        if (mentions == null) {
+            synchronized (this) {
+                mentions = this.mentionedMembers;
+                if (mentions == null) {
+                    this.mentionedMembers = mentions = createMembers();
+                }
+            }
         }
-        return mentionedMembers =
-                processMentions(Message.MentionType.USER, true, this::matchMember, Collectors.toUnmodifiableList());
+        return mentions;
+    }
+
+    private List<Member> createMembers() {
+        return processMentions(Message.MentionType.USER, true, this::matchMember, Collectors.toUnmodifiableList());
     }
 
     @Nonnull
@@ -211,11 +256,21 @@ public abstract class AbstractMentions implements Mentions {
 
     @Nonnull
     @Override
-    public synchronized List<SlashCommandReference> getSlashCommands() {
-        if (mentionedSlashCommands != null) {
-            return mentionedSlashCommands;
+    public List<SlashCommandReference> getSlashCommands() {
+        List<SlashCommandReference> mentions = this.mentionedSlashCommands;
+        if (mentions == null) {
+            synchronized (this) {
+                mentions = this.mentionedSlashCommands;
+                if (mentions == null) {
+                    this.mentionedSlashCommands = mentions = createSlashCommands();
+                }
+            }
         }
-        return mentionedSlashCommands = processMentions(
+        return mentions;
+    }
+
+    private List<SlashCommandReference> createSlashCommands() {
+        return processMentions(
                 Message.MentionType.SLASH_COMMAND, true, this::matchSlashCommand, Collectors.toUnmodifiableList());
     }
 

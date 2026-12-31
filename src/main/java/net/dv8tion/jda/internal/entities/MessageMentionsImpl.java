@@ -33,7 +33,7 @@ import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
 
 public class MessageMentionsImpl extends AbstractMentions {
-    private final Long2ObjectMap<DataObject> userMentionMap;
+    private final Long2ObjectMap<Object> resolvedMentions;
     private final LongSet roleMentionMap;
 
     public MessageMentionsImpl(
@@ -44,8 +44,6 @@ public class MessageMentionsImpl extends AbstractMentions {
             DataArray userMentions,
             DataArray roleMentions) {
         super(content, jda, guild, mentionsEveryone);
-        int userLen = userMentions.length();
-        this.userMentionMap = userLen == 0 ? Long2ObjectMaps.emptyMap() : new Long2ObjectOpenHashMap<>(userLen);
         int roleLen = roleMentions.length();
         if (roleLen == 0) {
             this.roleMentionMap = LongSets.emptySet();
@@ -57,79 +55,105 @@ public class MessageMentionsImpl extends AbstractMentions {
             this.roleMentionMap = roles;
         }
 
+        int userLen = userMentions.length();
+        if (userLen == 0) {
+            this.resolvedMentions = Long2ObjectMaps.emptyMap();
+            this.mentionedMembers = List.of();
+            this.mentionedUsers = List.of();
+            return;
+        }
+
+        Long2ObjectMap<DataObject> rawMentions = new Long2ObjectOpenHashMap<>(userLen);
         for (int i = 0; i < userLen; i++) {
             DataObject obj = userMentions.getObject(i);
             if (obj.isNull("member")) {
-                this.userMentionMap.put(obj.getUnsignedLong("id"), obj.put("is_member", false));
+                rawMentions.put(obj.getUnsignedLong("id"), obj.put("is_member", false));
                 continue;
             }
 
             DataObject member = obj.getObject("member");
             obj.remove("member");
             member.put("user", obj).put("is_member", true);
-            this.userMentionMap.put(obj.getUnsignedLong("id"), member);
+            rawMentions.put(obj.getUnsignedLong("id"), member);
         }
 
-        // Eager parsing member mentions for caching purposes
-        getMembers();
-    }
-
-    @Nonnull
-    @Override
-    public synchronized List<Member> getMembers() {
-        if (guild == null) {
-            return List.of();
-        }
-        if (mentionedMembers != null) {
-            return mentionedMembers;
-        }
-        if (userMentionMap.isEmpty()) {
-            return mentionedMembers = List.of();
-        }
-
-        // Parse members from mentions array in order of appearance
         EntityBuilder entityBuilder = jda.getEntityBuilder();
-        LongSet unseen = new LongOpenHashSet(userMentionMap.keySet());
-        List<Member> members = processMentions(
-                Message.MentionType.USER,
-                false,
-                (matcher) -> {
-                    if (unseen.remove(Long.parseUnsignedLong(matcher.group(1)))) {
-                        return matchMember(matcher);
-                    }
-                    return null;
-                },
-                Collectors.toCollection(ArrayList::new));
+        Long2ObjectOpenHashMap<Object> resolved = new Long2ObjectOpenHashMap<>(userLen);
 
-        // Add reply mentions at beginning
-        for (LongIterator iter = unseen.iterator(); iter.hasNext(); ) {
-            DataObject mention = userMentionMap.get(iter.nextLong());
-            if (mention.getBoolean("is_member")) {
-                members.add(0, entityBuilder.createMember((GuildImpl) guild, mention));
+        if (guild != null) {
+            LongSet unseen = new LongOpenHashSet(rawMentions.keySet());
+            List<Member> members = processMentions(
+                    Message.MentionType.USER,
+                    false,
+                    (matcher) -> {
+                        long id = Long.parseUnsignedLong(matcher.group(1));
+                        if (!unseen.remove(id)) {
+                            return null;
+                        }
+                        DataObject member = rawMentions.get(id);
+                        return member != null && member.getBoolean("is_member")
+                                ? entityBuilder.createMember(guild, member)
+                                : null;
+                    },
+                    Collectors.toCollection(ArrayList::new));
+
+            for (LongIterator iter = unseen.iterator(); iter.hasNext(); ) {
+                DataObject mention = rawMentions.get(iter.nextLong());
+                if (mention != null && mention.getBoolean("is_member")) {
+                    members.add(0, entityBuilder.createMember(guild, mention));
+                }
+            }
+
+            for (int i = 0; i < members.size(); i++) {
+                MemberImpl m = (MemberImpl) members.get(i);
+                entityBuilder.updateMemberCache(m);
+                resolved.put(m.getIdLong(), m);
+            }
+            this.mentionedMembers = members.isEmpty() ? List.of() : List.copyOf(members);
+        }
+
+        for (Long2ObjectMap.Entry<DataObject> entry : rawMentions.long2ObjectEntrySet()) {
+            long id = entry.getLongKey();
+            if (!resolved.containsKey(id)) {
+                DataObject mention = entry.getValue();
+                User user = mention.getBoolean("is_member")
+                        ? entityBuilder.createUser(mention.getObject("user"))
+                        : entityBuilder.createUser(mention);
+                resolved.put(id, user);
             }
         }
-
-        // Update member cache
-        for (int i = 0; i < members.size(); i++) {
-            entityBuilder.updateMemberCache((MemberImpl) members.get(i));
-        }
-
-        return mentionedMembers = List.copyOf(members);
+        this.resolvedMentions = resolved;
     }
 
     @Nonnull
     @Override
-    public synchronized List<User> getUsers() {
-        if (mentionedUsers != null) {
-            return mentionedUsers;
+    public List<Member> getMembers() {
+        // These are already resolved by the constructor
+        List<Member> mentions = this.mentionedMembers;
+        return guild == null || mentions == null ? List.of() : mentions;
+    }
+
+    @Nonnull
+    @Override
+    public List<User> getUsers() {
+        List<User> mentions = this.mentionedUsers;
+        if (mentions == null) {
+            synchronized (this) {
+                mentions = this.mentionedUsers;
+                if (mentions == null) {
+                    this.mentionedUsers = mentions = createUsers();
+                }
+            }
         }
-        if (userMentionMap.isEmpty()) {
-            return mentionedUsers = List.of();
+        return mentions;
+    }
+
+    private List<User> createUsers() {
+        if (resolvedMentions.isEmpty()) {
+            return List.of();
         }
 
-        // Parse members from mentions array in order of appearance
-        EntityBuilder entityBuilder = jda.getEntityBuilder();
-        LongSet unseen = new LongOpenHashSet(userMentionMap.keySet());
+        LongSet unseen = new LongOpenHashSet(resolvedMentions.keySet());
         List<User> users = processMentions(
                 Message.MentionType.USER,
                 false,
@@ -143,22 +167,21 @@ public class MessageMentionsImpl extends AbstractMentions {
 
         // Add reply mentions at beginning
         for (LongIterator iter = unseen.iterator(); iter.hasNext(); ) {
-            DataObject mention = userMentionMap.get(iter.nextLong());
-            if (mention.getBoolean("is_member")) {
-                users.add(0, entityBuilder.createUser(mention.getObject("user")));
-            } else {
-                users.add(0, entityBuilder.createUser(mention));
+            Object entry = resolvedMentions.get(iter.nextLong());
+            User user = entry instanceof Member m ? m.getUser() : (User) entry;
+            if (user != null) {
+                users.add(0, user);
             }
         }
 
-        return mentionedUsers = List.copyOf(users);
+        return users.isEmpty() ? List.of() : List.copyOf(users);
     }
 
     @Nonnull
     @Override
     public synchronized List<Role> getRoles() {
         if (guild == null || roleMentionMap.isEmpty()) {
-            return mentionedRoles = List.of();
+            return List.of();
         }
         if (mentionedRoles != null) {
             return mentionedRoles;
@@ -170,24 +193,15 @@ public class MessageMentionsImpl extends AbstractMentions {
     @Override
     protected User matchUser(Matcher matcher) {
         long userId = MiscUtil.parseSnowflake(matcher.group(1));
-        DataObject mention = userMentionMap.get(userId);
-        if (mention == null) {
-            return null;
-        }
-        if (!mention.getBoolean("is_member")) {
-            return jda.getEntityBuilder().createUser(mention);
-        }
-        Member member = matchMember(matcher);
-        return member == null ? null : member.getUser();
+        Object entry = resolvedMentions.get(userId);
+        return entry instanceof Member m ? m.getUser() : (User) entry;
     }
 
     @Override
     protected Member matchMember(Matcher matcher) {
         long id = Long.parseUnsignedLong(matcher.group(1));
-        DataObject member = userMentionMap.get(id);
-        return member != null && member.getBoolean("is_member")
-                ? jda.getEntityBuilder().createMember((GuildImpl) guild, member)
-                : null;
+        Object entry = resolvedMentions.get(id);
+        return entry instanceof Member m ? m : null;
     }
 
     @Override
@@ -211,6 +225,6 @@ public class MessageMentionsImpl extends AbstractMentions {
 
     @Override
     protected boolean isUserMentioned(IMentionable mentionable) {
-        return userMentionMap.containsKey(mentionable.getIdLong());
+        return resolvedMentions.containsKey(mentionable.getIdLong());
     }
 }

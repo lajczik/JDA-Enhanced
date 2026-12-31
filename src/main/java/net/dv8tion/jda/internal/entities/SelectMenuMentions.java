@@ -74,15 +74,24 @@ public class SelectMenuMentions implements Mentions {
 
     @Nonnull
     @Override
-    public synchronized List<User> getUsers() {
-        if (cachedUsers != null) {
-            return cachedUsers;
+    public List<User> getUsers() {
+        List<User> mentions = this.cachedUsers;
+        if (mentions == null) {
+            synchronized (this) {
+                mentions = this.cachedUsers;
+                if (mentions == null) {
+                    this.cachedUsers = mentions = createUsers();
+                }
+            }
         }
+        return mentions;
+    }
 
+    private List<User> createUsers() {
         DataObject userMap = resolved.optObject("users").orElseGet(DataObject::empty);
         EntityBuilder builder = jda.getEntityBuilder();
 
-        return cachedUsers = values.stream()
+        return values.stream()
                 .map(id -> userMap.optObject(id).orElse(null))
                 .filter(Objects::nonNull)
                 .<User>map(builder::createUser)
@@ -97,17 +106,26 @@ public class SelectMenuMentions implements Mentions {
 
     @Nonnull
     @Override
-    public synchronized List<GuildChannel> getChannels() {
+    public List<GuildChannel> getChannels() {
         if (guild == null) {
             return List.of();
         }
-        if (cachedChannels != null) {
-            return cachedChannels;
+        List<GuildChannel> mentions = this.cachedChannels;
+        if (mentions == null) {
+            synchronized (this) {
+                mentions = this.cachedChannels;
+                if (mentions == null) {
+                    this.cachedChannels = mentions = createChannels();
+                }
+            }
         }
+        return mentions;
+    }
 
+    private List<GuildChannel> createChannels() {
         DataObject channelMap = resolved.optObject("channels").orElseGet(DataObject::empty);
 
-        return cachedChannels = values.stream()
+        return values.stream()
                 .map(id -> channelMap.optObject(id).orElse(null))
                 .filter(Objects::nonNull)
                 .map(json -> {
@@ -143,17 +161,26 @@ public class SelectMenuMentions implements Mentions {
 
     @Nonnull
     @Override
-    public synchronized List<Role> getRoles() {
+    public List<Role> getRoles() {
         if (guild == null) {
             return List.of();
         }
-        if (cachedRoles != null) {
-            return cachedRoles;
+        List<Role> mentions = this.cachedRoles;
+        if (mentions == null) {
+            synchronized (this) {
+                mentions = this.cachedRoles;
+                if (mentions == null) {
+                    this.cachedRoles = mentions = createRoles();
+                }
+            }
         }
+        return mentions;
+    }
 
+    private List<Role> createRoles() {
         DataObject roleMap = resolved.optObject("roles").orElseGet(DataObject::empty);
 
-        return cachedRoles = values.stream()
+        return values.stream()
                 .filter(roleMap::hasKey)
                 .map(roleMap::getObject)
                 .map(json -> {
@@ -198,18 +225,27 @@ public class SelectMenuMentions implements Mentions {
 
     @Nonnull
     @Override
-    public synchronized List<Member> getMembers() {
+    public List<Member> getMembers() {
         if (guild == null) {
             return List.of();
         }
-        if (cachedMembers != null) {
-            return cachedMembers;
+        List<Member> mentions = this.cachedMembers;
+        if (mentions == null) {
+            synchronized (this) {
+                mentions = this.cachedMembers;
+                if (mentions == null) {
+                    this.cachedMembers = mentions = createMembers();
+                }
+            }
         }
+        return mentions;
+    }
 
+    private List<Member> createMembers() {
         DataObject memberMap = resolved.optObject("members").orElseGet(DataObject::empty);
         DataObject userMap = resolved.optObject("users").orElseGet(DataObject::empty);
 
-        return cachedMembers = values.stream()
+        return values.stream()
                 .map(id -> memberMap.optObject(id).map(m -> m.put("id", id)).orElse(null))
                 .filter(Objects::nonNull)
                 .map(json -> json.put("user", userMap.getObject(json.getString("id"))))

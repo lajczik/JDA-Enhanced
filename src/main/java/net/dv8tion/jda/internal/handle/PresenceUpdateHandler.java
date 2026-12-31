@@ -52,7 +52,7 @@ public class PresenceUpdateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         // Ignore events for relationships, presences are guild only to us
         if (content.isNull("guild_id")) {
             log.debug("Received PRESENCE_UPDATE without guild_id. Ignoring event.");
@@ -113,15 +113,18 @@ public class PresenceUpdateHandler extends SocketHandler {
                 ? null
                 : content.getArray("activities");
         if (activityArray != null) {
-            if (activityArray.isEmpty()) {
-                handleActivities(List.of(), member, presence);
+            int len = activityArray.length();
+            if (len == 0) {
+                handleActivities(List.of(), member, presence, responseNumber);
+            } else if (len == 1) {
+                Activity single = parseSingleActivity(userId, activityArray);
+                if (single != null) {
+                    handleActivities(List.of(single), member, presence, responseNumber);
+                }
             } else {
-                int len = activityArray.length();
                 List<Activity> newActivities = new ArrayList<>(len);
                 if (parseActivities(userId, activityArray, newActivities)) {
-                    List<Activity> immutable =
-                            newActivities.size() == 1 ? List.of(newActivities.get(0)) : List.copyOf(newActivities);
-                    handleActivities(immutable, member, presence);
+                    handleActivities(List.copyOf(newActivities), member, presence, responseNumber);
                 }
             }
         }
@@ -145,6 +148,15 @@ public class PresenceUpdateHandler extends SocketHandler {
         return null;
     }
 
+    private Activity parseSingleActivity(long userId, DataArray activityArray) {
+        try {
+            return EntityBuilder.createActivity(activityArray.getObject(0));
+        } catch (Exception ex) {
+            logActivityParseFailure(userId, activityArray, ex);
+            return null;
+        }
+    }
+
     private boolean parseActivities(long userId, DataArray activityArray, List<Activity> newActivities) {
         boolean parsedActivity = false;
         try {
@@ -155,24 +167,28 @@ public class PresenceUpdateHandler extends SocketHandler {
                 parsedActivity = true;
             }
         } catch (Exception ex) {
-            if (EntityBuilder.LOG.isDebugEnabled()) {
-                EntityBuilder.LOG.warn(
-                        "Encountered exception trying to parse a presence! UserID: {} JSON: {}",
-                        userId,
-                        activityArray,
-                        ex);
-            } else {
-                EntityBuilder.LOG.warn(
-                        "Encountered exception trying to parse a presence! UserID: {} Message: {} Enable debug for details",
-                        userId,
-                        ex.getMessage());
-            }
+            logActivityParseFailure(userId, activityArray, ex);
         }
         return parsedActivity;
     }
 
+    private static void logActivityParseFailure(long userId, DataArray activityArray, Exception ex) {
+        if (EntityBuilder.LOG.isDebugEnabled()) {
+            EntityBuilder.LOG.warn(
+                    "Encountered exception trying to parse a presence! UserID: {} JSON: {}", userId, activityArray, ex);
+        } else {
+            EntityBuilder.LOG.warn(
+                    "Encountered exception trying to parse a presence! UserID: {} Message: {} Enable debug for details",
+                    userId,
+                    ex.getMessage());
+        }
+    }
+
     private void handleActivities(
-            List<Activity> newActivities, @Nullable MemberImpl member, MemberPresenceImpl presence) {
+            List<Activity> newActivities,
+            @Nullable MemberImpl member,
+            MemberPresenceImpl presence,
+            long responseNumber) {
         List<Activity> oldActivities = presence.getActivities();
         if (oldActivities.isEmpty() && newActivities.isEmpty()) {
             return;

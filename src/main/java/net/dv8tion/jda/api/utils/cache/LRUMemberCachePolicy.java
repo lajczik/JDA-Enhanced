@@ -24,9 +24,12 @@ import net.dv8tion.jda.api.utils.MemberCachePolicy;
 import net.dv8tion.jda.internal.utils.Checks;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 
 /**
  * An implementation of a Least-Recently-Used cache.
@@ -122,36 +125,79 @@ public class LRUMemberCachePolicy implements MemberCachePolicy {
     }
 
     @Nonnull
-    public synchronized LRUMemberCachePolicy withActiveMemberCache(boolean enabled) {
+    public LRUMemberCachePolicy withActiveMemberCache(boolean enabled) {
         return withActiveMemberCache(enabled ? this.maxMembers / 10 : 0);
     }
 
     @Nonnull
-    public synchronized LRUMemberCachePolicy withActiveMemberCache(int activityCount) {
-        this.useActiveMemberCache = activityCount;
+    public LRUMemberCachePolicy withActiveMemberCache(int activityCount) {
+        List<Member> evicted = new ArrayList<>();
+        synchronized (this) {
+            this.useActiveMemberCache = activityCount;
 
-        // disabled if 0
-        if (this.useActiveMemberCache < 1) {
-            // Move them all into the low activity cache
-            Set<Member> moved = this.activeMemberCache.keySet();
+            // disabled if 0
+            if (this.useActiveMemberCache < 1) {
+                // Move them all into the low activity cache
+                Set<Member> moved = this.activeMemberCache.keySet();
 
-            // Add them in insertion order to the queue,
-            // since the insertion order represents oldest to newest
-            moved.forEach(this::cacheMember);
+                // Add them in insertion order to the queue,
+                // since the insertion order represents oldest to newest
+                moved.forEach(member -> {
+                    List<Member> unloadable = trackMember(member);
+                    if (unloadable != null) {
+                        evicted.addAll(unloadable);
+                    }
+                });
+            }
+
+            this.activeMemberCache = new Object2IntLinkedOpenHashMap<>();
+            this.activeMemberCache.defaultReturnValue(0);
         }
 
-        this.activeMemberCache = new Object2IntLinkedOpenHashMap<>();
-        this.activeMemberCache.defaultReturnValue(0);
-
+        unloadMembers(evicted);
         return this;
     }
 
     @Override
-    public synchronized boolean cacheMember(@Nonnull Member member) {
+    public boolean cacheMember(@Nonnull Member member) {
+        List<Member> evicted;
+        synchronized (this) {
+            evicted = trackMember(member);
+        }
+        if (evicted != null) {
+            unloadMembers(evicted);
+        }
+        return true;
+    }
+
+    /**
+     * Unloads the evicted members, unless the sub-policy keeps them.
+     * This must not be called while holding the monitor, because it calls the sub-policy and locks the member cache.
+     */
+    private void unloadMembers(List<Member> evicted) {
+        for (Member member : evicted) {
+            if (!this.subPolicy.cacheMember(member) && !isTracked(member)) {
+                member.getGuild().unloadMember(member.getIdLong());
+            }
+        }
+    }
+
+    // Another thread could have used the member again after we evicted it
+    private synchronized boolean isTracked(Member member) {
+        return this.counters.containsKey(member) || this.activeMemberCache.containsKey(member);
+    }
+
+    /**
+     * Marks the member as most recently used.
+     *
+     * @return The members which were evicted by this, or null
+     */
+    @Nullable
+    private List<Member> trackMember(Member member) {
         if (this.useActiveMemberCache > 0 && this.activeMemberCache.containsKey(member)) {
             // If the active member cache already tracks this member, update their timestamp and LRU position
             this.activeMemberCache.putAndMoveToLast(member, now());
-            return true;
+            return null;
         }
 
         int currentCount = this.counters.addTo(member, 1) + 1;
@@ -163,22 +209,26 @@ public class LRUMemberCachePolicy implements MemberCachePolicy {
             this.queue.removeIf((node) -> member.equals(node.member));
             this.counters.removeInt(member);
             this.activeMemberCache.putAndMoveToLast(member, now());
-            return true;
+            return null;
         }
 
         // Otherwise use the queue, which has O(1) time complexity
         this.queue.add(new MemberNode(member));
 
-        evictOldest();
+        List<Member> evicted = evictOldest(member);
         trimQueue();
 
-        return true;
+        return evicted;
     }
 
     /**
      * Removes the head of the queue, with a counter equal to 1.
+     *
+     * <p>The newest member is only added to the member cache after this returns, so it must never be evicted here.
      */
-    private void evictOldest() {
+    @Nullable
+    private List<Member> evictOldest(Member newest) {
+        List<Member> evicted = null;
         while (this.counters.size() + this.activeMemberCache.size() > this.maxMembers) {
             Member unloadable = null;
             Member oldestActiveKey = this.activeMemberCache.isEmpty() ? null : this.activeMemberCache.firstKey();
@@ -189,7 +239,9 @@ public class LRUMemberCachePolicy implements MemberCachePolicy {
             if (removed == null && oldestActiveKey == null) {
                 break;
             }
-            if (removed == null || (oldestActiveKey != null && oldestActiveVal < removed.insertionTime())) {
+            if (removed == null
+                    || (oldestActiveKey != null
+                            && (oldestActiveVal < removed.insertionTime() || newest.equals(removed.member())))) {
                 this.activeMemberCache.removeFirstInt();
                 unloadable = oldestActiveKey;
                 if (removed != null) {
@@ -204,10 +256,14 @@ public class LRUMemberCachePolicy implements MemberCachePolicy {
                 }
             }
 
-            if (unloadable != null && !this.subPolicy.cacheMember(unloadable)) {
-                unloadable.getGuild().unloadMember(unloadable.getIdLong());
+            if (unloadable != null) {
+                if (evicted == null) {
+                    evicted = new ArrayList<>(1);
+                }
+                evicted.add(unloadable);
             }
         }
+        return evicted;
     }
 
     /**

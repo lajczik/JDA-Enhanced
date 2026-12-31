@@ -111,25 +111,25 @@ public class MemberChunkManager {
     }
 
     public boolean handleChunk(long guildId, DataObject response) {
-        return MiscUtil.locked(lock, () -> {
-            String nonce = response.getString("nonce", null);
-            if (nonce == null || nonce.isEmpty()) {
-                return false;
-            }
-            long key = Long.parseLong(nonce);
-            ChunkRequest request = requests.get(key);
-            if (request == null) {
-                return false;
-            }
+        String nonce = response.getString("nonce", null);
+        if (nonce == null || nonce.isEmpty()) {
+            return false;
+        }
+        long key = Long.parseLong(nonce);
+        ChunkRequest request = MiscUtil.locked(lock, () -> requests.get(key));
+        if (request == null) {
+            return false;
+        }
 
-            boolean lastChunk = isLastChunk(response);
-            request.handleChunk(lastChunk, response);
-            if (lastChunk || request.isCancelled()) {
-                requests.remove(key);
-                request.complete(null);
-            }
-            return true;
-        });
+        // The lock only guards the request map, it must not be held while we call the handler or complete the future.
+        // The order of chunks is preserved because only the gateway thread calls this method.
+        boolean lastChunk = isLastChunk(response);
+        request.handleChunk(lastChunk, response);
+        if (lastChunk || request.isCancelled()) {
+            cancelRequest(request);
+            request.complete(null);
+        }
+        return true;
     }
 
     public void cancelRequest(ChunkRequest request) {
@@ -141,8 +141,8 @@ public class MemberChunkManager {
     private void makeRequest(ChunkRequest request) {
         MiscUtil.locked(lock, () -> {
             requests.put(request.nonce, request);
-            sendChunkRequest(request.getRequest());
         });
+        sendChunkRequest(request.getRequest());
     }
 
     private void sendChunkRequest(DataObject request) {
@@ -154,7 +154,7 @@ public class MemberChunkManager {
         private final GuildImpl guild;
         private final DataObject request;
         private final long nonce;
-        private long startTime;
+        private volatile long startTime;
         private long timeout = MAX_CHUNK_AGE;
 
         public ChunkRequest(BiConsumer<Boolean, List<Member>> handler, GuildImpl guild, DataObject request) {
@@ -251,14 +251,23 @@ public class MemberChunkManager {
     private class TimeoutHandler implements Runnable {
         @Override
         public void run() {
+            List<ChunkRequest> expired = new ArrayList<>();
             MiscUtil.locked(lock, () -> {
-                requests.values().forEach(request -> {
-                    if (request.isExpired()) {
-                        request.completeExceptionally(new TimeoutException());
+                requests.values().removeIf(request -> {
+                    if (request.isDone()) {
+                        return true;
                     }
+                    if (request.isExpired()) {
+                        expired.add(request);
+                        return true;
+                    }
+                    return false;
                 });
-                requests.values().removeIf(ChunkRequest::isDone);
             });
+            // Callbacks can make new requests, so the lock must not be held here
+            for (ChunkRequest request : expired) {
+                request.completeExceptionally(new TimeoutException());
+            }
         }
     }
 }
