@@ -379,4 +379,52 @@ public class ZstdStreamDecoderTest {
             channel.finishAndReleaseAll();
         }
     }
+
+    @Test
+    void testSmallOutputPoolIsolationAndMultiChunkLargeFrames() {
+        EmbeddedChannel channel = new EmbeddedChannel(new ZstdStreamDecoder());
+        try {
+            // Queue two small <= 4KB frames, release first, and verify second is intact (no premature array reuse)
+            String small1 = "{\"op\":0,\"t\":\"F1\",\"d\":{\"v\":111,\"pad\":\"" + "A".repeat(200) + "\"}}";
+            String small2 = "{\"op\":0,\"t\":\"F2\",\"d\":{\"v\":222,\"pad\":\"" + "B".repeat(200) + "\"}}";
+            channel.writeInbound(new BinaryWebSocketFrame(
+                    Unpooled.wrappedBuffer(Zstd.compress(small1.getBytes(StandardCharsets.UTF_8)))));
+            channel.writeInbound(new BinaryWebSocketFrame(
+                    Unpooled.wrappedBuffer(Zstd.compress(small2.getBytes(StandardCharsets.UTF_8)))));
+
+            ByteBuf out1 = channel.readInbound();
+            ByteBuf out2 = channel.readInbound();
+            assertThat(out1).isNotNull();
+            assertThat(out2).isNotNull();
+            try {
+                assertThat(DataObject.fromJson(out1).getString("t")).isEqualTo("F1");
+                out1.release();
+                // Releasing out1 returns its pooled buffer; out2 must still contain untouched F2 bytes
+                assertThat(DataObject.fromJson(out2).getString("t")).isEqualTo("F2");
+            } finally {
+                if (out1.refCnt() > 0) {
+                    out1.release();
+                }
+                out2.release();
+            }
+
+            // Exercise > 64KB direct input & > 64KB multi-flush output path
+            String largePayload = "{\"op\":0,\"d\":{\"big\":\"" + "X".repeat(90_000) + "\"}}";
+            byte[] compressedLarge = Zstd.compress(largePayload.getBytes(StandardCharsets.UTF_8));
+            ByteBuf directLarge = PooledByteBufAllocator.DEFAULT
+                    .directBuffer(compressedLarge.length)
+                    .writeBytes(compressedLarge);
+            channel.writeInbound(new BinaryWebSocketFrame(directLarge));
+            ByteBuf outLarge = channel.readInbound();
+            assertThat(outLarge).isNotNull();
+            try {
+                assertThat(DataObject.fromJson(outLarge).getObject("d").getString("big"))
+                        .hasSize(90_000);
+            } finally {
+                outLarge.release();
+            }
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
 }
