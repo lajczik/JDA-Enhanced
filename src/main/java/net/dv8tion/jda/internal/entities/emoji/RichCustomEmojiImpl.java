@@ -37,7 +37,7 @@ import net.dv8tion.jda.internal.requests.RestActionImpl;
 import net.dv8tion.jda.internal.requests.restaction.AuditableRestActionImpl;
 import net.dv8tion.jda.internal.utils.EntityString;
 
-import java.util.Collections;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -49,7 +49,8 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
     private static final byte FLAG_ANIMATED = 1 << 2;
 
     private final long id;
-    private volatile Set<Role> roles;
+    // Immutable, replaced on every change
+    private volatile Set<Role> roles = Set.of();
 
     private GuildImpl guild;
     private byte flags = FLAG_AVAILABLE;
@@ -85,7 +86,12 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
     @Nonnull
     @Override
     public GuildImpl getGuild() {
-        GuildImpl realGuild = (GuildImpl) guild.getJDA().getGuildById(guild.getIdLong());
+        // The held instance stays the cached one until the guild is detached, this avoids a global lookup
+        GuildImpl current = guild;
+        if (!current.isDetached()) {
+            return current;
+        }
+        GuildImpl realGuild = (GuildImpl) current.getJDA().getGuildById(current.getIdLong());
         if (realGuild != null) {
             guild = realGuild;
         }
@@ -95,13 +101,7 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
     @Nonnull
     @Override
     public Set<Role> getRoles() {
-        Set<Role> set = this.roles;
-        if (set == null || set.isEmpty()) {
-            return Set.of();
-        }
-        synchronized (set) {
-            return Set.copyOf(set);
-        }
+        return roles;
     }
 
     @Nonnull
@@ -247,39 +247,24 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
     // -- Set Getter --
 
     public boolean hasRoles() {
-        Set<Role> set = this.roles;
-        return set != null && !set.isEmpty();
+        return !roles.isEmpty();
     }
 
-    public Set<Role> getRoleSet() {
-        Set<Role> set = this.roles;
-        if (set == null) {
-            synchronized (this) {
-                set = this.roles;
-                if (set == null) {
-                    this.roles = set = Collections.synchronizedSet(HashSet.newHashSet(4));
-                }
-            }
-        }
-        return set;
+    public synchronized RichCustomEmojiImpl setRoles(Collection<Role> roles) {
+        this.roles = Set.copyOf(roles);
+        return this;
     }
 
-    public synchronized void clearRoles() {
-        Set<Role> set = this.roles;
-        if (set != null) {
-            synchronized (set) {
-                if (!set.isEmpty()) {
-                    set.clear();
-                }
-            }
-            this.roles = null;
-        }
+    public void clearRoles() {
+        setRoles(Set.of());
     }
 
-    public void removeRole(Role role) {
-        Set<Role> set = this.roles;
-        if (set != null) {
-            set.remove(role);
+    public synchronized void removeRole(Role role) {
+        Set<Role> current = this.roles;
+        if (current.contains(role)) {
+            Set<Role> remaining = new HashSet<>(current);
+            remaining.remove(role);
+            this.roles = Set.copyOf(remaining);
         }
     }
 
@@ -307,21 +292,13 @@ public class RichCustomEmojiImpl implements RichCustomEmoji, EmojiUnion {
     }
 
     public RichCustomEmojiImpl copy() {
-        RichCustomEmojiImpl copy = new RichCustomEmojiImpl(id, getGuild())
+        return new RichCustomEmojiImpl(id, getGuild())
                 .setOwner(owner)
                 .setManaged(isManaged())
                 .setAnimated(isAnimated())
                 .setAvailable(isAvailable())
-                .setName(name);
-        Set<Role> set = this.roles;
-        if (set != null && !set.isEmpty()) {
-            synchronized (set) {
-                if (!set.isEmpty()) {
-                    copy.getRoleSet().addAll(set);
-                }
-            }
-        }
-        return copy;
+                .setName(name)
+                .setRoles(roles);
     }
 
     @Nonnull

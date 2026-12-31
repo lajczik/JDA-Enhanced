@@ -32,6 +32,7 @@ import net.dv8tion.jda.api.requests.restaction.AuditableRestAction;
 import net.dv8tion.jda.api.requests.restaction.CacheRestAction;
 import net.dv8tion.jda.api.utils.data.DataObject;
 import net.dv8tion.jda.internal.JDAImpl;
+import net.dv8tion.jda.internal.entities.GuildImpl;
 import net.dv8tion.jda.internal.managers.GuildStickerManagerImpl;
 import net.dv8tion.jda.internal.requests.DeferredRestAction;
 import net.dv8tion.jda.internal.requests.RestActionImpl;
@@ -125,6 +126,10 @@ public class GuildStickerImpl extends RichStickerImpl implements GuildSticker {
     @Nullable
     @Override
     public Guild getGuild() {
+        // The held instance stays the cached one until the guild is detached, this avoids a global lookup
+        if (guild instanceof GuildImpl impl && !impl.isDetached()) {
+            return impl;
+        }
         Guild realGuild = jda.getGuildById(guildId);
         if (realGuild != null) {
             guild = realGuild;

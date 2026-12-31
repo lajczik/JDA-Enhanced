@@ -27,6 +27,7 @@ import net.dv8tion.jda.api.entities.automod.AutoModTriggerType;
 import net.dv8tion.jda.api.entities.channel.middleman.GuildChannel;
 import net.dv8tion.jda.api.utils.data.DataArray;
 import net.dv8tion.jda.api.utils.data.DataObject;
+import net.dv8tion.jda.internal.entities.GuildImpl;
 import net.dv8tion.jda.internal.utils.EntityString;
 import net.dv8tion.jda.internal.utils.Helpers;
 
@@ -112,6 +113,10 @@ public class AutoModRuleImpl implements AutoModRule {
     @Nonnull
     @Override
     public Guild getGuild() {
+        // The held instance stays the cached one until the guild is detached, this avoids a global lookup
+        if (guild instanceof GuildImpl impl && !impl.isDetached()) {
+            return impl;
+        }
         Guild realGuild = guild.getJDA().getGuildById(guild.getIdLong());
         if (realGuild != null) {
             guild = realGuild;

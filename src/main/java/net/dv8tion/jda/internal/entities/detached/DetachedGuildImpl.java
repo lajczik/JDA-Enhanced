@@ -636,13 +636,13 @@ public class DetachedGuildImpl implements Guild, IDetachableEntityMixin {
 
     @Nonnull
     @Override
-    public synchronized Task<Void> requestToSpeak() {
+    public Task<Void> requestToSpeak() {
         throw detachedException();
     }
 
     @Nonnull
     @Override
-    public synchronized Task<Void> cancelRequestToSpeak() {
+    public Task<Void> cancelRequestToSpeak() {
         throw detachedException();
     }
 

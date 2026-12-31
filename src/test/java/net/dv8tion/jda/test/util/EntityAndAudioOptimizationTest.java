@@ -206,8 +206,7 @@ class EntityAndAudioOptimizationTest {
         assertThat(emptyCopy.isAvailable()).isFalse();
         assertThat(emptyCopy.isAnimated()).isTrue();
 
-        emoji.getRoleSet().add(roleA);
-        emoji.getRoleSet().add(roleB);
+        emoji.setRoles(List.of(roleA, roleB));
         assertThat(emoji.hasRoles()).isTrue();
         assertThat(emoji.getRoles()).containsExactlyInAnyOrder(roleA, roleB);
 
@@ -219,7 +218,7 @@ class EntityAndAudioOptimizationTest {
         assertThat(emoji.hasRoles()).isFalse();
         assertThat(emoji.getRoles()).isEmpty();
 
-        emoji.getRoleSet().add(roleA);
+        emoji.setRoles(List.of(roleA));
         RichCustomEmojiImpl populatedCopy = emoji.copy();
         assertThat(populatedCopy.getRoles()).containsExactly(roleA);
 

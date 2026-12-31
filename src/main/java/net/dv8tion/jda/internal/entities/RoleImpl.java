@@ -295,6 +295,10 @@ public class RoleImpl implements Role, RoleMixin<RoleImpl> {
     @Nonnull
     @Override
     public Guild getGuild() {
+        // The held instance stays the cached one until the guild is detached, this avoids a global lookup
+        if (guild instanceof GuildImpl impl && !impl.isDetached()) {
+            return impl;
+        }
         Guild realGuild = api.getGuildById(guild.getIdLong());
         if (realGuild != null) {
             guild = realGuild;
@@ -426,7 +430,7 @@ public class RoleImpl implements Role, RoleMixin<RoleImpl> {
         SortedSnowflakeCacheViewImpl<Role> roleCache =
                 (SortedSnowflakeCacheViewImpl<Role>) getGuild().getRoleCache();
         this.rawPosition = rawPosition;
-        roleCache.clearCachedLists();
+        roleCache.refreshCachedLists();
         if (getGuild() instanceof GuildImpl guildImpl) {
             guildImpl.bumpRolePositionVersion();
         }

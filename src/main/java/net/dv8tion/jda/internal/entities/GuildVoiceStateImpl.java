@@ -224,6 +224,10 @@ public class GuildVoiceStateImpl implements GuildVoiceState {
     @Nonnull
     @Override
     public Guild getGuild() {
+        // The held instance stays the cached one until the guild is detached, this avoids a global lookup
+        if (guild instanceof GuildImpl impl && !impl.isDetached()) {
+            return impl;
+        }
         Guild realGuild = guild.getJDA().getGuildById(guild.getIdLong());
         if (realGuild != null) {
             guild = realGuild;
