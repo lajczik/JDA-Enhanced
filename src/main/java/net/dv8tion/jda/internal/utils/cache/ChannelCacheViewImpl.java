@@ -17,7 +17,6 @@
 package net.dv8tion.jda.internal.utils.cache;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.dv8tion.jda.api.entities.channel.Channel;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.entities.channel.middleman.GuildChannel;
@@ -46,7 +45,7 @@ public class ChannelCacheViewImpl<T extends Channel> extends ReadWriteLockCache<
             createMatchingTypesCache(GuildChannel.class);
     protected final Class<T> type;
     protected volatile ConcurrentHashMap<Class<?>, FilteredCacheView<?>> filteredViews;
-    protected final EnumMap<ChannelType, Long2ObjectMap<T>> caches = new EnumMap<>(ChannelType.class);
+    protected final EnumMap<ChannelType, OptimisticLong2ObjectMap<T>> caches = new EnumMap<>(ChannelType.class);
 
     public ChannelCacheViewImpl(Class<T> type) {
         this.type = type;
@@ -89,12 +88,12 @@ public class ChannelCacheViewImpl<T extends Channel> extends ReadWriteLockCache<
     @SuppressWarnings("unchecked")
     protected <C extends T> Long2ObjectMap<C> getOrCreateMap(@Nonnull ChannelType channelType) {
         ChannelType key = normalizeKey(channelType);
-        Long2ObjectMap<T> map = caches.get(key);
+        OptimisticLong2ObjectMap<T> map = caches.get(key);
         if (map == null) {
             if (key == ChannelType.UNKNOWN || !this.type.isAssignableFrom(key.getInterface())) {
                 throw new IllegalArgumentException("ChannelType " + channelType + " is not supported by this cache!");
             }
-            map = new Long2ObjectOpenHashMap<>(4);
+            map = new OptimisticLong2ObjectMap<>(4);
             caches.put(key, map);
         }
         return (Long2ObjectMap<C>) map;
@@ -108,11 +107,13 @@ public class ChannelCacheViewImpl<T extends Channel> extends ReadWriteLockCache<
         }
         ReentrantReadWriteLock.WriteLock writeLock = lock.writeLock();
         MiscUtil.tryLock(writeLock);
+        beginWriteLocked();
         try {
             onAcquireWriteLock();
             clearCachedLists();
             return (C) getOrCreateMap(element.getType()).put(element.getIdLong(), element);
         } finally {
+            endWriteLocked();
             writeLock.unlock();
         }
     }
@@ -125,12 +126,17 @@ public class ChannelCacheViewImpl<T extends Channel> extends ReadWriteLockCache<
         }
         ReentrantReadWriteLock.WriteLock writeLock = lock.writeLock();
         MiscUtil.tryLock(writeLock);
+        beginWriteLocked();
         try {
             onAcquireWriteLock();
-            clearCachedLists();
             Long2ObjectMap<T> map = getMap(type);
-            return map == null ? null : (C) map.remove(id);
+            T removed = map == null ? null : map.remove(id);
+            if (removed != null) {
+                clearCachedLists();
+            }
+            return (C) removed;
         } finally {
+            endWriteLocked();
             writeLock.unlock();
         }
     }
@@ -278,8 +284,58 @@ public class ChannelCacheViewImpl<T extends Channel> extends ReadWriteLockCache<
         }
     }
 
+    /**
+     * Looks up a channel without acquiring the lock.
+     *
+     * @return The channel, null if there is none, or {@link OptimisticLong2ObjectMap#RETRY} if the read-lock is needed
+     */
+    @SuppressWarnings("ReferenceEquality")
+    private Object tryGetElement(ChannelType[] types, long id) {
+        int stamp = getReadStamp();
+        if (!isReadable(stamp)) {
+            return OptimisticLong2ObjectMap.RETRY;
+        }
+        Object element = null;
+        for (ChannelType channelType : types) {
+            OptimisticLong2ObjectMap<T> map = caches.get(channelType);
+            if (map != null) {
+                element = map.tryGet(id);
+                if (element != null) {
+                    break;
+                }
+            }
+        }
+        return element != OptimisticLong2ObjectMap.RETRY && isUnchanged(stamp)
+                ? element
+                : OptimisticLong2ObjectMap.RETRY;
+    }
+
+    /**
+     * Counts the channels without acquiring the lock.
+     *
+     * @return The amount of channels, or -1 if the read-lock is needed
+     */
+    private long tryGetSize(ChannelType[] types) {
+        int stamp = getReadStamp();
+        if (!isReadable(stamp)) {
+            return -1;
+        }
+        long total = 0;
+        for (ChannelType channelType : types) {
+            Long2ObjectMap<T> map = caches.get(channelType);
+            if (map != null) {
+                total += map.size();
+            }
+        }
+        return isUnchanged(stamp) ? total : -1;
+    }
+
     @Override
     public long size() {
+        long size = tryGetSize(CHANNEL_TYPES);
+        if (size >= 0) {
+            return size;
+        }
         ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
         MiscUtil.tryLock(readLock);
         try {
@@ -295,6 +351,10 @@ public class ChannelCacheViewImpl<T extends Channel> extends ReadWriteLockCache<
 
     @Override
     public boolean isEmpty() {
+        long size = tryGetSize(CHANNEL_TYPES);
+        if (size >= 0) {
+            return size == 0;
+        }
         ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
         MiscUtil.tryLock(readLock);
         try {
@@ -361,7 +421,12 @@ public class ChannelCacheViewImpl<T extends Channel> extends ReadWriteLockCache<
 
     @Nullable
     @Override
+    @SuppressWarnings({"unchecked", "ReferenceEquality"})
     public T getElementById(long id) {
+        Object result = tryGetElement(CHANNEL_TYPES, id);
+        if (result != OptimisticLong2ObjectMap.RETRY) {
+            return (T) result;
+        }
         ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
         MiscUtil.tryLock(readLock);
         try {
@@ -378,8 +443,17 @@ public class ChannelCacheViewImpl<T extends Channel> extends ReadWriteLockCache<
     }
 
     @Override
+    @SuppressWarnings({"unchecked", "ReferenceEquality"})
     public T getElementById(@Nonnull ChannelType type, long id) {
         Checks.notNull(type, "ChannelType");
+        int stamp = getReadStamp();
+        if (isReadable(stamp)) {
+            OptimisticLong2ObjectMap<T> map = caches.get(normalizeKey(type));
+            Object element = map == null ? null : map.tryGet(id);
+            if (element != OptimisticLong2ObjectMap.RETRY && isUnchanged(stamp)) {
+                return (T) element;
+            }
+        }
         ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
         MiscUtil.tryLock(readLock);
         try {
@@ -544,6 +618,10 @@ public class ChannelCacheViewImpl<T extends Channel> extends ReadWriteLockCache<
 
         @Override
         public long size() {
+            long size = tryGetSize(matchingTypes);
+            if (size >= 0) {
+                return size;
+            }
             ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
             MiscUtil.tryLock(readLock);
             try {
@@ -562,6 +640,10 @@ public class ChannelCacheViewImpl<T extends Channel> extends ReadWriteLockCache<
 
         @Override
         public boolean isEmpty() {
+            long size = tryGetSize(matchingTypes);
+            if (size >= 0) {
+                return size == 0;
+            }
             ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
             MiscUtil.tryLock(readLock);
             try {
@@ -643,7 +725,12 @@ public class ChannelCacheViewImpl<T extends Channel> extends ReadWriteLockCache<
 
         @Nullable
         @Override
+        @SuppressWarnings({"unchecked", "ReferenceEquality"})
         public C getElementById(long id) {
+            Object result = tryGetElement(matchingTypes, id);
+            if (result != OptimisticLong2ObjectMap.RETRY) {
+                return (C) result;
+            }
             ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
             MiscUtil.tryLock(readLock);
             try {

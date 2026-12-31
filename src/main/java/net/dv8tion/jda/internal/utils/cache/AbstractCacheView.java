@@ -48,7 +48,7 @@ public abstract class AbstractCacheView<T> extends ReadWriteLockCache<T> impleme
     protected AbstractCacheView(Class<T> type, Function<T, String> nameMapper, int initialCapacity) {
         this.nameMapper = nameMapper;
         this.elements =
-                initialCapacity == 0 ? Long2ObjectMaps.emptyMap() : new Long2ObjectOpenHashMap<>(initialCapacity);
+                initialCapacity == 0 ? Long2ObjectMaps.emptyMap() : new OptimisticLong2ObjectMap<>(initialCapacity);
     }
 
     public void clear() {
@@ -57,6 +57,7 @@ public abstract class AbstractCacheView<T> extends ReadWriteLockCache<T> impleme
             throw new IllegalStateException("Unable to acquire write-lock while holding read-lock!");
         }
         MiscUtil.tryLock(writeLock);
+        beginWriteLocked();
         try {
             onAcquireWriteLock();
             clearCachedLists();
@@ -69,26 +70,14 @@ public abstract class AbstractCacheView<T> extends ReadWriteLockCache<T> impleme
             this.highWaterSize = 0;
             this.cachedSize = 0;
         } finally {
+            endWriteLocked();
             writeLock.unlock();
         }
     }
 
     @Override
-    public UnlockHook writeLock() {
-        if (lock.getReadHoldCount() > 0) {
-            throw new IllegalStateException("Unable to acquire write-lock while holding read-lock!");
-        }
-        ReentrantReadWriteLock.WriteLock writeLock = lock.writeLock();
-        MiscUtil.tryLock(writeLock);
-        onAcquireWriteLock();
-        clearCachedLists();
-        return new UnlockHook(writeLock) {
-            @Override
-            public void close() {
-                updateSizeAndTrimLocked();
-                super.close();
-            }
-        };
+    protected void onReleaseWriteLock() {
+        updateSizeAndTrimLocked();
     }
 
     private void updateSizeAndTrimLocked() {
@@ -118,12 +107,31 @@ public abstract class AbstractCacheView<T> extends ReadWriteLockCache<T> impleme
             throw new IllegalStateException("Cannot access map directly without holding write lock!");
         }
         if (!(elements instanceof Long2ObjectOpenHashMap)) {
-            elements = new Long2ObjectOpenHashMap<>(2);
+            elements = new OptimisticLong2ObjectMap<>(2);
         }
         return elements;
     }
 
+    /**
+     * Looks up an element by id.
+     *
+     * <p>This first tries to read the element without acquiring the lock.
+     * The result is only used if no write happened in the meantime, otherwise this waits for the read-lock.
+     *
+     * @param  id
+     *         The id of the element
+     *
+     * @return The cached element or null
+     */
+    @SuppressWarnings({"unchecked", "ReferenceEquality"})
     public T get(long id) {
+        int stamp = getReadStamp();
+        if (isReadable(stamp) && elements instanceof OptimisticLong2ObjectMap<T> map) {
+            Object element = map.tryGet(id);
+            if (element != OptimisticLong2ObjectMap.RETRY && isUnchanged(stamp)) {
+                return (T) element;
+            }
+        }
         ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
         MiscUtil.tryLock(readLock);
         try {
@@ -140,16 +148,17 @@ public abstract class AbstractCacheView<T> extends ReadWriteLockCache<T> impleme
         }
         ReentrantReadWriteLock.WriteLock writeLock = lock.writeLock();
         MiscUtil.tryLock(writeLock);
+        beginWriteLocked();
         try {
             onAcquireWriteLock();
-            clearCachedLists();
-            if (elements.isEmpty()) {
-                return null;
+            T removed = elements.isEmpty() ? null : elements.remove(id);
+            if (removed != null) {
+                clearCachedLists();
+                updateSizeAndTrimLocked();
             }
-            T removed = elements.remove(id);
-            updateSizeAndTrimLocked();
             return removed;
         } finally {
+            endWriteLocked();
             writeLock.unlock();
         }
     }
@@ -160,6 +169,28 @@ public abstract class AbstractCacheView<T> extends ReadWriteLockCache<T> impleme
         try {
             onAcquireReadLock();
             return new LongOpenHashSet(elements.keySet());
+        } finally {
+            readLock.unlock();
+        }
+    }
+
+    /**
+     * Removes all ids from the provided set, which are cached in this view.
+     *
+     * @param ids
+     *        The ids to filter
+     */
+    public void removeCachedIds(@Nonnull LongSet ids) {
+        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
+        MiscUtil.tryLock(readLock);
+        try {
+            onAcquireReadLock();
+            // Always walk through the smaller side
+            if (ids.size() <= elements.size()) {
+                ids.removeIf((long id) -> elements.containsKey(id));
+            } else {
+                elements.keySet().forEach((long id) -> ids.remove(id));
+            }
         } finally {
             readLock.unlock();
         }
@@ -248,24 +279,12 @@ public abstract class AbstractCacheView<T> extends ReadWriteLockCache<T> impleme
 
     @Override
     public long size() {
-        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
-        MiscUtil.tryLock(readLock);
-        try {
-            return elements.size();
-        } finally {
-            readLock.unlock();
-        }
+        return sizeFast();
     }
 
     @Override
     public boolean isEmpty() {
-        ReentrantReadWriteLock.ReadLock readLock = lock.readLock();
-        MiscUtil.tryLock(readLock);
-        try {
-            return elements.isEmpty();
-        } finally {
-            readLock.unlock();
-        }
+        return isEmptyFast();
     }
 
     @Nonnull

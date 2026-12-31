@@ -17,6 +17,7 @@
 package net.dv8tion.jda.internal.utils.cache;
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntSet;
@@ -28,6 +29,7 @@ import net.dv8tion.jda.api.utils.cache.CacheView;
 import net.dv8tion.jda.api.utils.cache.ShardCacheView;
 import net.dv8tion.jda.internal.utils.ChainedClosableIterator;
 import net.dv8tion.jda.internal.utils.Checks;
+import net.dv8tion.jda.internal.utils.Helpers;
 import net.dv8tion.jda.internal.utils.UnlockHook;
 
 import java.util.*;
@@ -40,8 +42,9 @@ import java.util.stream.StreamSupport;
 import javax.annotation.Nonnull;
 
 public class ShardCacheViewImpl extends ReadWriteLockCache<JDA> implements ShardCacheView {
-    protected static final JDA[] EMPTY_ARRAY = new JDA[0];
+    // Only used while holding the write-lock, everything else reads the snapshot
     protected final Int2ObjectMap<JDA> elements;
+    private volatile Snapshot snapshot = Snapshot.EMPTY;
 
     public ShardCacheViewImpl() {
         this.elements = new Int2ObjectOpenHashMap<>();
@@ -49,6 +52,18 @@ public class ShardCacheViewImpl extends ReadWriteLockCache<JDA> implements Shard
 
     public ShardCacheViewImpl(int initialCapacity) {
         this.elements = new Int2ObjectOpenHashMap<>(initialCapacity);
+    }
+
+    @Override
+    protected void onReleaseWriteLock() {
+        if (lock.getWriteHoldCount() == 1) {
+            this.snapshot = Snapshot.of(elements);
+        }
+    }
+
+    private Snapshot getSnapshot() {
+        // The thread that is currently writing has to see its own changes
+        return lock.isWriteLockedByCurrentThread() ? Snapshot.of(elements) : snapshot;
     }
 
     public void clear() {
@@ -71,49 +86,24 @@ public class ShardCacheViewImpl extends ReadWriteLockCache<JDA> implements Shard
     }
 
     public IntSet keySet() {
-        try (UnlockHook hook = readLock()) {
-            return new IntOpenHashSet(elements.keySet());
-        }
+        return new IntOpenHashSet(getSnapshot().map().keySet());
     }
 
     @Override
     public void forEach(Consumer<? super JDA> action) {
-        Objects.requireNonNull(action);
-        try (UnlockHook hook = readLock()) {
-            for (JDA shard : elements.values()) {
-                action.accept(shard);
-            }
-        }
+        getSnapshot().list().forEach(action);
     }
 
     @Nonnull
     @Override
     public List<JDA> asList() {
-        try (UnlockHook hook = readLock()) {
-            if (elements.isEmpty()) {
-                return List.of();
-            }
-            List<JDA> list = getCachedList();
-            if (list != null) {
-                return list;
-            }
-            return cache(new ArrayList<>(elements.values()));
-        }
+        return getSnapshot().list();
     }
 
     @Nonnull
     @Override
     public Set<JDA> asSet() {
-        try (UnlockHook hook = readLock()) {
-            if (elements.isEmpty()) {
-                return Set.of();
-            }
-            Set<JDA> set = getCachedSet();
-            if (set != null) {
-                return set;
-            }
-            return cache(new HashSet<>(elements.values()));
-        }
+        return getSnapshot().set();
     }
 
     @Nonnull
@@ -132,16 +122,12 @@ public class ShardCacheViewImpl extends ReadWriteLockCache<JDA> implements Shard
 
     @Override
     public long size() {
-        try (UnlockHook hook = readLock()) {
-            return elements.size();
-        }
+        return getSnapshot().list().size();
     }
 
     @Override
     public boolean isEmpty() {
-        try (UnlockHook hook = readLock()) {
-            return elements.isEmpty();
-        }
+        return getSnapshot().list().isEmpty();
     }
 
     @Nonnull
@@ -149,28 +135,14 @@ public class ShardCacheViewImpl extends ReadWriteLockCache<JDA> implements Shard
     public List<JDA> getElementsByName(@Nonnull String name, boolean ignoreCase) {
         Checks.notEmpty(name, "Name");
 
-        try (UnlockHook hook = readLock()) {
-            if (elements.isEmpty()) {
-                return List.of();
+        List<JDA> list = new ArrayList<>();
+        for (JDA elem : asList()) {
+            String elementName = elem.getShardInfo().getShardString();
+            if (elementName != null && Helpers.equals(elementName, name, ignoreCase)) {
+                list.add(elem);
             }
-            List<JDA> list = new ArrayList<>();
-            for (JDA elem : elements.values()) {
-                String elementName = elem.getShardInfo().getShardString();
-                if (elementName != null) {
-                    if (ignoreCase) {
-                        if (elementName.equalsIgnoreCase(name)) {
-                            list.add(elem);
-                        }
-                    } else {
-                        if (elementName.equals(name)) {
-                            list.add(elem);
-                        }
-                    }
-                }
-            }
-
-            return list;
         }
+        return list;
     }
 
     @Override
@@ -193,24 +165,17 @@ public class ShardCacheViewImpl extends ReadWriteLockCache<JDA> implements Shard
     @Nonnull
     @Override
     public Iterator<JDA> iterator() {
-        try (UnlockHook hook = readLock()) {
-            JDA[] arr = elements.values().toArray(EMPTY_ARRAY);
-            return Arrays.asList(arr).iterator();
-        }
+        return asList().iterator();
     }
 
     @Override
     public JDA getElementById(int id) {
-        try (UnlockHook hook = readLock()) {
-            return this.elements.get(id);
-        }
+        return getSnapshot().map().get(id);
     }
 
     @Override
     public int hashCode() {
-        try (UnlockHook hook = readLock()) {
-            return elements.hashCode();
-        }
+        return getSnapshot().map().hashCode();
     }
 
     @Override
@@ -218,19 +183,29 @@ public class ShardCacheViewImpl extends ReadWriteLockCache<JDA> implements Shard
         if (obj == this) {
             return true;
         }
-        if (!(obj instanceof ShardCacheViewImpl)) {
+        if (!(obj instanceof ShardCacheViewImpl view)) {
             return false;
         }
-        ShardCacheViewImpl view = (ShardCacheViewImpl) obj;
-        try (UnlockHook hook = readLock();
-                UnlockHook otherHook = view.readLock()) {
-            return this.elements.equals(view.elements);
-        }
+        return getSnapshot().map().equals(view.getSnapshot().map());
     }
 
     @Override
     public String toString() {
         return asList().toString();
+    }
+
+    private record Snapshot(Int2ObjectMap<JDA> map, List<JDA> list, Set<JDA> set) {
+        private static final Snapshot EMPTY = new Snapshot(Int2ObjectMaps.emptyMap(), List.of(), Set.of());
+
+        private static Snapshot of(Int2ObjectMap<JDA> elements) {
+            if (elements.isEmpty()) {
+                return EMPTY;
+            }
+            return new Snapshot(
+                    new Int2ObjectOpenHashMap<>(elements),
+                    List.copyOf(elements.values()),
+                    Collections.unmodifiableSet(new HashSet<>(elements.values())));
+        }
     }
 
     public static class UnifiedShardCacheViewImpl implements ShardCacheView {
