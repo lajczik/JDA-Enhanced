@@ -26,7 +26,7 @@ public class EntitlementUpdateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         getJDA().handleEvent(new EntitlementUpdateEvent(
                 getJDA(), responseNumber, getJDA().getEntityBuilder().createEntitlement(content)));
         return null;

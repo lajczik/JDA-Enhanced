@@ -29,7 +29,7 @@ public class UserUpdateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         SelfUserImpl self = (SelfUserImpl) getJDA().getSelfUser();
 
         String name = content.getString("username");

@@ -29,7 +29,7 @@ public class GuildDeleteHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long id = content.getLong("id");
         GuildSetupController setupController = getJDA().getGuildSetupController();
         boolean wasInit = setupController.onDelete(id, content);

@@ -27,7 +27,7 @@ public class GuildCreateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long id = content.getLong("id");
         GuildImpl guild = (GuildImpl) getJDA().getGuildById(id);
         if (guild == null) {

@@ -30,7 +30,7 @@ public class ChannelCreateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         ChannelType type = ChannelType.fromId(content.getInt("type"));
 
         long guildId = 0;

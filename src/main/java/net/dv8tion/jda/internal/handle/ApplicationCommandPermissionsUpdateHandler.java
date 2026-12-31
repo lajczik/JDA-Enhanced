@@ -33,7 +33,7 @@ public class ApplicationCommandPermissionsUpdateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         Guild guild;
         if (!content.isNull("guild_id")) {
             long guildId = content.getUnsignedLong("guild_id");

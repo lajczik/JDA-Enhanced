@@ -30,7 +30,7 @@ public class MessageReactionBulkRemoveHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long messageId = content.getLong("message_id");
         long channelId = content.getLong("channel_id");
         JDAImpl jda = getJDA();

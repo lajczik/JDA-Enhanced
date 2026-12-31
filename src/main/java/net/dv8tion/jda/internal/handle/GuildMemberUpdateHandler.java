@@ -34,7 +34,7 @@ public class GuildMemberUpdateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long id = content.getLong("guild_id");
         if (getJDA().getGuildSetupController().isLocked(id)) {
             return id;
@@ -57,7 +57,7 @@ public class GuildMemberUpdateHandler extends SocketHandler {
         if (member == null) {
             member = getJDA().getEntityBuilder().createMember(guild, content);
         } else {
-            List<Role> newRoles = toRolesList(guild, content.getArray("roles"));
+            List<Role> newRoles = toRolesList(guild, content.getArray("roles"), responseNumber, allContent);
             getJDA().getEntityBuilder().updateMember(guild, member, content, newRoles);
         }
 
@@ -66,7 +66,7 @@ public class GuildMemberUpdateHandler extends SocketHandler {
         return null;
     }
 
-    private List<Role> toRolesList(GuildImpl guild, DataArray array) {
+    private List<Role> toRolesList(GuildImpl guild, DataArray array, long responseNumber, DataObject allContent) {
         if (array.isEmpty()) {
             return List.of();
         }

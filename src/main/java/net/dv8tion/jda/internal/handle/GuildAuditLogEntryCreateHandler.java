@@ -28,7 +28,7 @@ public class GuildAuditLogEntryCreateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long id = content.getLong("guild_id");
         if (getJDA().getGuildSetupController().isLocked(id)) {
             return id;

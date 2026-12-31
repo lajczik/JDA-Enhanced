@@ -31,7 +31,7 @@ public class GuildSoundboardSoundDeleteHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         if (!getJDA().isCacheFlagSet(CacheFlag.SOUNDBOARD_SOUNDS)) {
             return null;
         }

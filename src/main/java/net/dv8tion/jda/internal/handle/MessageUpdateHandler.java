@@ -34,7 +34,7 @@ public class MessageUpdateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         Guild guild = null;
         if (!content.isNull("guild_id")) {
             long guildId = content.getLong("guild_id");
@@ -58,7 +58,7 @@ public class MessageUpdateHandler extends SocketHandler {
             if (content.hasKey("type")) {
                 MessageType type = MessageType.fromId(content.getInt("type"));
                 if (!type.isSystem()) {
-                    return handleMessage(content, guild);
+                    return handleMessage(content, guild, responseNumber, allContent);
                 }
                 WebSocketClient.LOG.debug(
                         "JDA received a message update for an unexpected message type. Type: {} JSON: {}",
@@ -70,7 +70,7 @@ public class MessageUpdateHandler extends SocketHandler {
         return null;
     }
 
-    private Long handleMessage(DataObject content, Guild guild) {
+    private Long handleMessage(DataObject content, Guild guild, long responseNumber, DataObject allContent) {
         Message message;
         try {
             message = getJDA().getEntityBuilder().createMessageWithLookup(content, guild, true);

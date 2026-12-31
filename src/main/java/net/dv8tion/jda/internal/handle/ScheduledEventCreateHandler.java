@@ -29,7 +29,7 @@ public class ScheduledEventCreateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         if (!getJDA().isCacheFlagSet(CacheFlag.SCHEDULED_EVENTS)) {
             return null;
         }

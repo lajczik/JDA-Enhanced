@@ -39,7 +39,7 @@ public class ThreadMembersUpdateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long guildId = content.getLong("guild_id");
         if (api.getGuildSetupController().isLocked(guildId)) {
             return guildId;
@@ -56,18 +56,18 @@ public class ThreadMembersUpdateHandler extends SocketHandler {
 
         if (!content.isNull("added_members")) {
             DataArray addedMembersJson = content.getArray("added_members");
-            handleAddedThreadMembers(thread, addedMembersJson);
+            handleAddedThreadMembers(thread, addedMembersJson, responseNumber);
         }
 
         if (!content.isNull("removed_member_ids")) {
             handleRemovedThreadMembers(
-                    thread, content.getArray("removed_member_ids").toLongList());
+                    thread, content.getArray("removed_member_ids").toLongList(), responseNumber);
         }
 
         return null;
     }
 
-    private void handleAddedThreadMembers(ThreadChannelImpl thread, DataArray addedMembersJson) {
+    private void handleAddedThreadMembers(ThreadChannelImpl thread, DataArray addedMembersJson, long responseNumber) {
         EntityBuilder entityBuilder = api.getEntityBuilder();
         CacheView.SimpleCacheView<ThreadMember> view = thread.getThreadMemberView();
 
@@ -97,7 +97,7 @@ public class ThreadMembersUpdateHandler extends SocketHandler {
         }
     }
 
-    private void handleRemovedThreadMembers(ThreadChannelImpl thread, LongList removedMemberIds) {
+    private void handleRemovedThreadMembers(ThreadChannelImpl thread, LongList removedMemberIds, long responseNumber) {
         CacheView.SimpleCacheView<ThreadMember> view = thread.getThreadMemberView();
 
         // Store the removed threads into a map so that we can provide them in the events later.

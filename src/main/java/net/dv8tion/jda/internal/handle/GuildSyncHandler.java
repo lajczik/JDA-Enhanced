@@ -25,7 +25,7 @@ public class GuildSyncHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long guildId = content.getLong("id");
         getJDA().getGuildSetupController().onSync(guildId, content);
         return null;

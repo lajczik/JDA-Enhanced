@@ -40,7 +40,7 @@ public class GuildEmojisUpdateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         if (!getJDA().isCacheFlagSet(CacheFlag.EMOJI)) {
             return null;
         }
@@ -87,27 +87,20 @@ public class GuildEmojisUpdateHandler extends SocketHandler {
                 if (roles.isEmpty()) {
                     emoji.clearRoles();
                 } else {
-                    Set<Role> newRoles = emoji.getRoleSet();
-                    Set<Role> oldRoles = new HashSet<>(newRoles); // snapshot of cached roles
+                    Set<Role> newRoles = new HashSet<>();
                     for (int j = 0; j < roles.length(); j++) {
                         Role role = guild.getRoleById(roles.getString(j));
                         if (role != null) {
                             newRoles.add(role);
-                            oldRoles.remove(role);
                         }
                     }
-
-                    // cleanup old cached roles that were not found in the JSONArray
-                    for (Role r : oldRoles) {
-                        // newRoles directly writes to the set contained in the emoji
-                        newRoles.remove(r);
-                    }
+                    emoji.setRoles(newRoles);
                 }
 
                 // finally, update the emoji
                 emojiMap.put(emoji.getIdLong(), emoji);
                 // record updated fields to fire events outside writeLock
-                collectReplaceEvents(oldEmoji, emoji, updateEvents);
+                collectReplaceEvents(oldEmoji, emoji, responseNumber, updateEvents);
             }
             for (RichCustomEmoji e : oldEmojis) {
                 emojiMap.remove(e.getIdLong());
@@ -129,7 +122,8 @@ public class GuildEmojisUpdateHandler extends SocketHandler {
         return null;
     }
 
-    private void collectReplaceEvents(RichCustomEmoji oldEmoji, RichCustomEmoji newEmoji, List<Runnable> events) {
+    private void collectReplaceEvents(
+            RichCustomEmoji oldEmoji, RichCustomEmoji newEmoji, long responseNumber, List<Runnable> events) {
         if (oldEmoji == null || newEmoji == null) {
             return;
         }

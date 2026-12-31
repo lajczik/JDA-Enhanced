@@ -34,7 +34,7 @@ public class MessagePollVoteHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long answerId = content.getLong("answer_id");
         long userId = content.getUnsignedLong("user_id");
         long messageId = content.getUnsignedLong("message_id");

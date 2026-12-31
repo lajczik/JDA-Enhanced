@@ -48,7 +48,7 @@ public class MessageReactionHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long guildId = content.getUnsignedLong("guild_id", 0L);
         if (guildId != 0L && api.getGuildSetupController().isLocked(guildId)) {
             return guildId;

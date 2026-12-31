@@ -32,7 +32,7 @@ public class ReadyHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         EntityBuilder builder = getJDA().getEntityBuilder();
 
         DataArray guilds = content.getArray("guilds");

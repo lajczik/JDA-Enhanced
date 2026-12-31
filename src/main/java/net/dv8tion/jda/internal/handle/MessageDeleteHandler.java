@@ -32,7 +32,7 @@ public class MessageDeleteHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         Guild guild = null;
         if (!content.isNull("guild_id")) {
             long guildId = content.getLong("guild_id");

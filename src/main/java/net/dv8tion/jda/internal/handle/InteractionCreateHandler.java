@@ -48,7 +48,7 @@ public class InteractionCreateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         int type = content.getInt("type");
         int version = content.getInt("version", 1);
         if (version != 1) {
@@ -74,9 +74,9 @@ public class InteractionCreateHandler extends SocketHandler {
 
         switch (InteractionType.fromKey(type)) {
             case COMMAND -> // slash commands
-                handleCommand(content);
+                handleCommand(content, responseNumber);
             case COMPONENT -> // buttons/components
-                handleAction(content);
+                handleAction(content, responseNumber);
             case COMMAND_AUTOCOMPLETE ->
                 api.handleEvent(new CommandAutoCompleteInteractionEvent(
                         api, responseNumber, new CommandAutoCompleteInteractionImpl(api, content)));
@@ -90,7 +90,7 @@ public class InteractionCreateHandler extends SocketHandler {
         return null;
     }
 
-    private void handleCommand(DataObject content) {
+    private void handleCommand(DataObject content, long responseNumber) {
         int type = content.getObject("data").getInt("type");
         switch (Command.Type.fromId(type)) {
             case SLASH ->
@@ -106,7 +106,7 @@ public class InteractionCreateHandler extends SocketHandler {
         }
     }
 
-    private void handleAction(DataObject content) {
+    private void handleAction(DataObject content, long responseNumber) {
         int type = content.getObject("data").getInt("component_type");
         switch (Component.Type.fromKey(type)) {
             case BUTTON ->

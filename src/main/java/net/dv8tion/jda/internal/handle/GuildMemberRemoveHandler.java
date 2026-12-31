@@ -35,7 +35,7 @@ public class GuildMemberRemoveHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long id = content.getLong("guild_id");
         boolean setup = getJDA().getGuildSetupController().onRemoveMember(id, content);
         if (setup) {
@@ -74,10 +74,15 @@ public class GuildMemberRemoveHandler extends SocketHandler {
             MemberImpl member = (MemberImpl) guild.getMembersView().remove(userId);
 
             SnowflakeCacheViewImpl<User> userView = getJDA().getUsersView();
-            try (UnlockHook hook = userView.writeLock()) {
-                if (!getJDA().hasAnyMutualGuild(userId)) {
-                    userView.remove(userId);
-                    getJDA().getEventCache().clear(EventCache.Type.USER, userId);
+            if (userView.get(userId) == null) {
+                // Most members are not cached in large guilds, there is no need to search all guilds for them
+                getJDA().getEventCache().clear(EventCache.Type.USER, userId);
+            } else {
+                try (UnlockHook hook = userView.writeLock()) {
+                    if (!getJDA().hasAnyMutualGuild(userId)) {
+                        userView.remove(userId);
+                        getJDA().getEventCache().clear(EventCache.Type.USER, userId);
+                    }
                 }
             }
 

@@ -43,7 +43,7 @@ public class ThreadUpdateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long guildId = content.getLong("guild_id");
         if (api.getGuildSetupController().isLocked(guildId)) {
             return guildId;

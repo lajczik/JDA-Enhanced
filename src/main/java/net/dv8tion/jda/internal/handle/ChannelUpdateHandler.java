@@ -75,7 +75,7 @@ public class ChannelUpdateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         ChannelType type = ChannelType.fromId(content.getInt("type"));
         if (type == ChannelType.GROUP) {
             WebSocketClient.LOG.warn("Ignoring CHANNEL_UPDATE for a group which we don't support");
@@ -101,7 +101,7 @@ public class ChannelUpdateHandler extends SocketHandler {
         }
 
         // Detect if we changed the channel type at all and reconstruct the channel entity if needed
-        channel = handleChannelTypeChange(channel, content, type);
+        channel = handleChannelTypeChange(channel, content, type, responseNumber);
         if (channel == null) {
             return null;
         }
@@ -109,7 +109,7 @@ public class ChannelUpdateHandler extends SocketHandler {
         boolean wasObfuscated = channel.isObfuscated();
         boolean becameObfuscated = (content.getInt("flags", 0) & ChannelFlag.OBFUSCATED.getRaw()) != 0;
         boolean obfuscationChange = wasObfuscated != becameObfuscated;
-        ObfuscationAwareUpdater dispatch = new ObfuscationAwareUpdater(obfuscationChange);
+        ObfuscationAwareUpdater dispatch = new ObfuscationAwareUpdater(obfuscationChange, responseNumber);
 
         // Handle shared properties
 
@@ -191,7 +191,7 @@ public class ChannelUpdateHandler extends SocketHandler {
     }
 
     private AbstractGuildChannelImpl<?> handleChannelTypeChange(
-            AbstractGuildChannelImpl<?> channel, DataObject content, ChannelType newChannelType) {
+            AbstractGuildChannelImpl<?> channel, DataObject content, ChannelType newChannelType, long responseNumber) {
         if (channel.getType() == newChannelType) {
             return channel;
         }
@@ -249,9 +249,11 @@ public class ChannelUpdateHandler extends SocketHandler {
 
     private class ObfuscationAwareUpdater {
         private final boolean suppressEvents;
+        private final long responseNumber;
 
-        private ObfuscationAwareUpdater(boolean suppressEvents) {
+        private ObfuscationAwareUpdater(boolean suppressEvents, long responseNumber) {
             this.suppressEvents = suppressEvents;
+            this.responseNumber = responseNumber;
         }
 
         void handleUpdate(GenericEvent event) {

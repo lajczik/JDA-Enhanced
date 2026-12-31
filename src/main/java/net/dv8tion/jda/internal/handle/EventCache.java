@@ -107,10 +107,10 @@ public class EventCache {
         this.empty = false;
     }
 
-    public synchronized void playbackCache(Type type, long triggerId) {
+    private synchronized List<CacheNode> removeSynchronized(Type type, long triggerId) {
         Long2ObjectMap<List<CacheNode>> typeCache = this.eventCache.get(type);
         if (typeCache == null) {
-            return;
+            return null;
         }
 
         List<CacheNode> items = typeCache.remove(triggerId);
@@ -118,6 +118,18 @@ public class EventCache {
             this.eventCache.remove(type);
             this.empty = this.eventCache.isEmpty();
         }
+        return items;
+    }
+
+    public void playbackCache(Type type, long triggerId) {
+        if (empty) {
+            return;
+        }
+
+        // The events must be replayed without holding the lock of this cache.
+        // This is called by the gateway thread as well as rest callbacks,
+        // and the handlers can acquire other locks or cache another event.
+        List<CacheNode> items = removeSynchronized(type, triggerId);
         if (items != null && !items.isEmpty()) {
             EventCache.LOG.debug(
                     "Replaying {} events from the EventCache for type {} with id: {}", items.size(), type, triggerId);
@@ -139,17 +151,11 @@ public class EventCache {
         this.empty = true;
     }
 
-    public synchronized void clear(Type type, long id) {
-        Long2ObjectMap<List<CacheNode>> typeCache = this.eventCache.get(type);
-        if (typeCache == null) {
+    public void clear(Type type, long id) {
+        if (empty) {
             return;
         }
-
-        List<CacheNode> events = typeCache.remove(id);
-        if (typeCache.isEmpty()) {
-            this.eventCache.remove(type);
-            this.empty = this.eventCache.isEmpty();
-        }
+        List<CacheNode> events = removeSynchronized(type, id);
         if (events != null) {
             LOG.debug("Clearing cache for type {} with ID {} (Size: {})", type, id, events.size());
         }

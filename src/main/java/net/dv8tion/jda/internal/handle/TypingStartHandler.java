@@ -37,7 +37,7 @@ public class TypingStartHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         GuildImpl guild = null;
         if (!content.isNull("guild_id")) {
             long guildId = content.getUnsignedLong("guild_id");

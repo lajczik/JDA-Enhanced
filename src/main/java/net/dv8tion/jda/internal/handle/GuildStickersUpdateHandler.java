@@ -47,7 +47,7 @@ public class GuildStickersUpdateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         if (!getJDA().isCacheFlagSet(CacheFlag.STICKER)) {
             return null;
         }
@@ -95,7 +95,7 @@ public class GuildStickersUpdateHandler extends SocketHandler {
                 // finally, update the sticker
                 stickersMap.put(sticker.getIdLong(), sticker);
                 // collect update events to fire outside writeLock
-                collectReplaceEvents(guild, oldSticker, sticker, updateEvents);
+                collectReplaceEvents(guild, oldSticker, sticker, responseNumber, updateEvents);
             }
             for (GuildSticker e : oldStickers) {
                 stickersMap.remove(e.getIdLong());
@@ -118,7 +118,11 @@ public class GuildStickersUpdateHandler extends SocketHandler {
     }
 
     private void collectReplaceEvents(
-            Guild guild, GuildStickerImpl oldSticker, GuildStickerImpl newSticker, List<Runnable> events) {
+            Guild guild,
+            GuildStickerImpl oldSticker,
+            GuildStickerImpl newSticker,
+            long responseNumber,
+            List<Runnable> events) {
         if (oldSticker == null || newSticker == null) {
             return;
         }

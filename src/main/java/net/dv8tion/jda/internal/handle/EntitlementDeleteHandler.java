@@ -26,7 +26,7 @@ public class EntitlementDeleteHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         getJDA().handleEvent(new EntitlementDeleteEvent(
                 getJDA(), responseNumber, getJDA().getEntityBuilder().createEntitlement(content)));
         return null;

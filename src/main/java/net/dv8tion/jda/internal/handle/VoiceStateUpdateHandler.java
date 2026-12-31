@@ -36,7 +36,7 @@ public class VoiceStateUpdateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long guildId = content.getUnsignedLong("guild_id", 0L);
         if (guildId == 0L) {
             return null; // unhandled for calls
@@ -50,11 +50,11 @@ public class VoiceStateUpdateHandler extends SocketHandler {
             return null;
         }
 
-        handleGuildVoiceState(content, guildId);
+        handleGuildVoiceState(content, guildId, responseNumber, allContent);
         return null;
     }
 
-    private void handleGuildVoiceState(DataObject content, long guildId) {
+    private void handleGuildVoiceState(DataObject content, long guildId, long responseNumber, DataObject allContent) {
         long userId = content.getLong("user_id");
         long channelId = content.getUnsignedLong("channel_id", 0L);
         String sessionId = content.getString("session_id", null);

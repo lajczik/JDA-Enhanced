@@ -29,7 +29,7 @@ public class GuildMemberAddHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long id = content.getLong("guild_id");
         boolean setup = getJDA().getGuildSetupController().onAddMember(id, content);
         if (setup) {

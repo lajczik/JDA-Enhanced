@@ -36,7 +36,7 @@ public class MessageCreateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         MessageType type = MessageType.fromId(content.getInt("type"));
         if (type == MessageType.UNKNOWN) {
             WebSocketClient.LOG.debug("JDA received a message of unknown type. Type: {}  JSON: {}", type, content);

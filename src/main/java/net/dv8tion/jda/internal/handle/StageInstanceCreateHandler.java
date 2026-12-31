@@ -28,7 +28,7 @@ public class StageInstanceCreateHandler extends SocketHandler {
     }
 
     @Override
-    protected Long handleInternally(DataObject content) {
+    protected Long handleInternally(DataObject content, long responseNumber, DataObject allContent) {
         long guildId = content.getUnsignedLong("guild_id", 0L);
         if (getJDA().getGuildSetupController().isLocked(guildId)) {
             return guildId;
