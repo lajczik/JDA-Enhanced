@@ -27,7 +27,10 @@ import org.slf4j.Logger;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -54,6 +57,9 @@ import static net.dv8tion.jda.api.utils.data.etf.ExTermTag.*;
  */
 public class ExTermDecoder {
     private static final Logger log = JDALogger.getLog(ExTermDecoder.class);
+    private static final VarHandle LONG_LE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final VarHandle INT_LE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
     private static final ThreadLocal<byte[]> DIRECT_STRING_SCRATCH = ThreadLocal.withInitial(() -> new byte[256]);
     private static final int SMALL_MAP_ARRAY_THRESHOLD = 6;
     private static final int BINARY_DEDUP_MAX_LEN = 64;
@@ -61,10 +67,37 @@ public class ExTermDecoder {
     private static final int ATOM_CACHE_MASK = ATOM_BUCKETS - 1;
     private static final int ATOM_CACHE_MAX_LEN = 48;
     private static final AtomEntry[] ATOM_CACHE = new AtomEntry[ATOM_BUCKETS << 1];
-    private static final int LAZY_BYTEBUF_THRESHOLD = 256;
+    private static final int LAZY_BYTEBUF_THRESHOLD = 4096;
     private static final int MAX_DIRECT_INFLATE_SIZE = 64 * 1024 * 1024;
     private static final int MAX_DEPTH = 1024;
-    private static final int LAZY_SLICE_MIN_BYTES = 32;
+    private static final int LAZY_SLICE_MIN_BYTES = 192;
+
+    private static final int INT_IDLE = 'i' | ('d' << 8) | ('l' << 16) | ('e' << 24);
+    private static final int INT_ZERO4 = '0' | ('0' << 8) | ('0' << 16) | ('0' << 24);
+    private static final int INT_ONLI = 'o' | ('n' << 8) | ('l' << 16) | ('i' << 24);
+    private static final int INT_MOBI = 'm' | ('o' << 8) | ('b' << 16) | ('i' << 24);
+    private static final int INT_CUST = 'c' | ('u' << 8) | ('s' << 16) | ('t' << 24);
+    private static final int INT_OFFL = 'o' | ('f' << 8) | ('f' << 16) | ('l' << 24);
+    private static final int INT_DESK = 'd' | ('e' << 8) | ('s' << 16) | ('k' << 24);
+    private static final int INT_DEFA = 'd' | ('e' << 8) | ('f' << 16) | ('a' << 24);
+    private static final int INT_PLAY = 'p' | ('l' << 8) | ('a' << 16) | ('y' << 24);
+    private static final long LONG_WATCHING = pack8('w', 'a', 't', 'c', 'h', 'i', 'n', 'g');
+    private static final long LONG_INVISIBL = pack8('i', 'n', 'v', 'i', 's', 'i', 'b', 'l');
+    private static final long LONG_LISTENIN = pack8('l', 'i', 's', 't', 'e', 'n', 'i', 'n');
+    private static final long LONG_STREAMIN = pack8('s', 't', 'r', 'e', 'a', 'm', 'i', 'n');
+    private static final long LONG_COMPETIN = pack8('c', 'o', 'm', 'p', 'e', 't', 'i', 'n');
+
+    private static long pack8(char c0, char c1, char c2, char c3, char c4, char c5, char c6, char c7) {
+        return (long) c0
+                | ((long) c1 << 8)
+                | ((long) c2 << 16)
+                | ((long) c3 << 24)
+                | ((long) c4 << 32)
+                | ((long) c5 << 40)
+                | ((long) c6 << 48)
+                | ((long) c7 << 56);
+    }
+
     private static final ThreadLocal<Inflater> INFLATER_CACHE = ThreadLocal.withInitial(Inflater::new);
     private static final LazySliceDecoder LAZY_DECODER = new LazySliceDecoder() {
         @Nonnull
@@ -85,6 +118,78 @@ public class ExTermDecoder {
     };
     private static volatile boolean lazyParsing;
 
+    private static long packWord(byte[] b, int off, int len) {
+        if (off + 8 <= b.length) {
+            long mask = -1L >>> ((8 - len) << 3);
+            return (long) LONG_LE.get(b, off) & mask;
+        }
+        long w = 0L;
+        for (int i = 0; i < len; i++) {
+            w |= (b[off + i] & 0xFFL) << (i << 3);
+        }
+        return w;
+    }
+
+    private static int hashBytesSwar(byte[] b, int off, int len) {
+        long h = 0x9E3779B97F4A7C15L * len;
+        int i = 0;
+        for (; i + 8 <= len; i += 8) {
+            long word = (long) LONG_LE.get(b, off + i);
+            h = (h ^ word) * 0x9E3779B97F4A7C15L;
+        }
+        for (; i < len; i++) {
+            h = (h ^ (b[off + i] & 0xFFL)) * 0xBF58476D1CE4E5B9L;
+        }
+        return (int) (h ^ (h >>> 32));
+    }
+
+    @Nullable
+    private static String matchCommonBinary(byte[] b, int off, int len) {
+        return switch (len) {
+            case 1 -> b[off] == '0' ? "0" : null;
+            case 3 -> {
+                byte b0 = b[off], b1 = b[off + 1], b2 = b[off + 2];
+                if (b0 == 'd' && b1 == 'n' && b2 == 'd') yield "dnd";
+                if (b0 == 'w' && b1 == 'e' && b2 == 'b') yield "web";
+                yield null;
+            }
+            case 4 -> {
+                int w = (int) INT_LE.get(b, off);
+                if (w == INT_IDLE) yield "idle";
+                if (w == INT_ZERO4) yield "0000";
+                yield null;
+            }
+            case 6 -> {
+                int w = (int) INT_LE.get(b, off);
+                byte b4 = b[off + 4], b5 = b[off + 5];
+                if (w == INT_ONLI && b4 == 'n' && b5 == 'e') yield "online";
+                if (w == INT_MOBI && b4 == 'l' && b5 == 'e') yield "mobile";
+                if (w == INT_CUST && b4 == 'o' && b5 == 'm') yield "custom";
+                yield null;
+            }
+            case 7 -> {
+                int w = (int) INT_LE.get(b, off);
+                byte b4 = b[off + 4], b5 = b[off + 5], b6 = b[off + 6];
+                if (w == INT_OFFL && b4 == 'i' && b5 == 'n' && b6 == 'e') yield "offline";
+                if (w == INT_DESK && b4 == 't' && b5 == 'o' && b6 == 'p') yield "desktop";
+                if (w == INT_DEFA && b4 == 'u' && b5 == 'l' && b6 == 't') yield "default";
+                if (w == INT_PLAY && b4 == 'i' && b5 == 'n' && b6 == 'g') yield "playing";
+                yield null;
+            }
+            case 8 -> (long) LONG_LE.get(b, off) == LONG_WATCHING ? "watching" : null;
+            case 9 -> {
+                long w = (long) LONG_LE.get(b, off);
+                byte last = b[off + 8];
+                if (w == LONG_INVISIBL && last == 'e') yield "invisible";
+                if (w == LONG_LISTENIN && last == 'g') yield "listening";
+                if (w == LONG_STREAMIN && last == 'g') yield "streaming";
+                if (w == LONG_COMPETIN && last == 'g') yield "competing";
+                yield null;
+            }
+            default -> null;
+        };
+    }
+
     private static String lookupOrCacheAtom(byte[] b, int off, int len, Charset charset, boolean canonical) {
         if (len == 0) {
             return "";
@@ -101,24 +206,47 @@ public class ExTermDecoder {
         } else {
             return new String(b, off, len, charset);
         }
-        int hash = 1;
-        for (int i = 0; i < len; i++) {
-            hash = 31 * hash + b[off + i];
+        if (len <= 16) {
+            long w0 = len <= 8 ? packWord(b, off, len) : (long) LONG_LE.get(b, off);
+            long w1 = len <= 8 ? 0L : packWord(b, off + 8, len - 8);
+            long mix = (w0 * 0x9E3779B97F4A7C15L) ^ ((w1 ^ len) * 0xBF58476D1CE4E5B9L);
+            int hash = (int) (mix ^ (mix >>> 32));
+            int idx = ((hash ^ (hash >>> 16)) & ATOM_CACHE_MASK) << 1;
+            AtomEntry slot0 = ATOM_CACHE[idx];
+            if (slot0 != null && slot0.len == len && slot0.iso88591 == iso88591 && slot0.w0 == w0 && slot0.w1 == w1) {
+                return slot0.value;
+            }
+            AtomEntry slot1 = ATOM_CACHE[idx + 1];
+            if (slot1 != null && slot1.len == len && slot1.iso88591 == iso88591 && slot1.w0 == w0 && slot1.w1 == w1) {
+                ATOM_CACHE[idx + 1] = slot0;
+                ATOM_CACHE[idx] = slot1;
+                return slot1.value;
+            }
+            String value = new String(b, off, len, charset);
+            if (canonical) {
+                value = value.intern();
+            }
+            ATOM_CACHE[idx + 1] = slot0;
+            ATOM_CACHE[idx] = new AtomEntry(w0, w1, len, hash, iso88591, null, value);
+            return value;
         }
+        int hash = hashBytesSwar(b, off, len);
         int idx = ((hash ^ (hash >>> 16)) & ATOM_CACHE_MASK) << 1;
         AtomEntry slot0 = ATOM_CACHE[idx];
         if (slot0 != null
                 && slot0.hash == hash
+                && slot0.len == len
                 && slot0.iso88591 == iso88591
-                && slot0.bytes.length == len
+                && slot0.bytes != null
                 && Arrays.equals(b, off, off + len, slot0.bytes, 0, len)) {
             return slot0.value;
         }
         AtomEntry slot1 = ATOM_CACHE[idx + 1];
         if (slot1 != null
                 && slot1.hash == hash
+                && slot1.len == len
                 && slot1.iso88591 == iso88591
-                && slot1.bytes.length == len
+                && slot1.bytes != null
                 && Arrays.equals(b, off, off + len, slot1.bytes, 0, len)) {
             ATOM_CACHE[idx + 1] = slot0;
             ATOM_CACHE[idx] = slot1;
@@ -129,7 +257,7 @@ public class ExTermDecoder {
             value = value.intern();
         }
         ATOM_CACHE[idx + 1] = slot0;
-        ATOM_CACHE[idx] = new AtomEntry(Arrays.copyOfRange(b, off, off + len), value, hash, iso88591);
+        ATOM_CACHE[idx] = new AtomEntry(0L, 0L, len, hash, iso88591, Arrays.copyOfRange(b, off, off + len), value);
         return value;
     }
 
@@ -720,6 +848,9 @@ public class ExTermDecoder {
 
     private static String unpackBinary(@Nonnull ByteBuf buffer, boolean deduplicateStrings) {
         int length = buffer.readInt();
+        if (length == 0) {
+            return "";
+        }
         int readerIndex = buffer.readerIndex();
         if (deduplicateStrings && length <= BINARY_DEDUP_MAX_LEN) {
             String str = StringDeduplicator.intern(
@@ -908,16 +1039,22 @@ public class ExTermDecoder {
     }
 
     private static final class AtomEntry {
-        final byte[] bytes;
-        final String value;
+        final long w0;
+        final long w1;
+        final int len;
         final int hash;
         final boolean iso88591;
+        final byte[] bytes;
+        final String value;
 
-        AtomEntry(byte[] bytes, String value, int hash, boolean iso88591) {
-            this.bytes = bytes;
-            this.value = value;
+        AtomEntry(long w0, long w1, int len, int hash, boolean iso88591, byte[] bytes, String value) {
+            this.w0 = w0;
+            this.w1 = w1;
+            this.len = len;
             this.hash = hash;
             this.iso88591 = iso88591;
+            this.bytes = bytes;
+            this.value = value;
         }
     }
 
@@ -1010,18 +1147,95 @@ public class ExTermDecoder {
             };
         }
 
+        private String unpackMapKey(boolean deduplicateStrings, int depth) {
+            require(1);
+            byte tag = b[pos];
+            return switch (tag) {
+                case SMALL_ATOM_UTF8 -> {
+                    pos++;
+                    Object v = unpackAtom(StandardCharsets.UTF_8, readUnsignedByte(), deduplicateStrings);
+                    yield v instanceof String s ? s : String.valueOf(v);
+                }
+                case ATOM_UTF8 -> {
+                    pos++;
+                    Object v = unpackAtom(StandardCharsets.UTF_8, readUnsignedShort(), deduplicateStrings);
+                    yield v instanceof String s ? s : String.valueOf(v);
+                }
+                case SMALL_ATOM -> {
+                    pos++;
+                    Object v = unpackAtom(StandardCharsets.ISO_8859_1, readUnsignedByte(), deduplicateStrings);
+                    yield v instanceof String s ? s : String.valueOf(v);
+                }
+                case ATOM -> {
+                    pos++;
+                    Object v = unpackAtom(StandardCharsets.ISO_8859_1, readUnsignedShort(), deduplicateStrings);
+                    yield v instanceof String s ? s : String.valueOf(v);
+                }
+                case BINARY -> {
+                    pos++;
+                    int length = readIntBE();
+                    if (length == 0) {
+                        yield "";
+                    }
+                    require(length);
+                    String k;
+                    if (length <= ATOM_CACHE_MAX_LEN) {
+                        k = lookupOrCacheAtom(b, pos, length, StandardCharsets.UTF_8, deduplicateStrings);
+                    } else if (deduplicateStrings && length <= BINARY_DEDUP_MAX_LEN) {
+                        k = StringDeduplicator.intern(b, pos, length, StandardCharsets.UTF_8, BINARY_DEDUP_MAX_LEN);
+                    } else {
+                        k = new String(b, pos, length, StandardCharsets.UTF_8);
+                    }
+                    pos += length;
+                    yield k;
+                }
+                default -> {
+                    Object rawKey = unpack0(deduplicateStrings, false, depth + 1);
+                    String key = rawKey instanceof String s ? s : String.valueOf(rawKey);
+                    if (deduplicateStrings && !(rawKey instanceof String)) {
+                        key = StringDeduplicator.intern(key);
+                    }
+                    yield key;
+                }
+            };
+        }
+
+        @SuppressWarnings("ReferenceEquality")
         Map<String, Object> unpackMap(boolean deduplicateStrings, boolean lazyChildren, int depth) {
             int arity = readIntBE();
             if (arity < 0 || arity > (end - pos) / 2) {
                 throw new IllegalArgumentException("Invalid map arity " + arity);
             }
-            Map<String, Object> map = newDecodedMap(arity);
-            while (arity-- > 0) {
-                Object rawKey = unpack0(deduplicateStrings, false, depth + 1);
-                String key = rawKey instanceof String s ? s : String.valueOf(rawKey);
-                if (deduplicateStrings && !(rawKey instanceof String)) {
-                    key = StringDeduplicator.intern(key);
+            if (arity == 0) {
+                return new Object2ObjectArrayMap<>();
+            }
+            if (arity <= SMALL_MAP_ARRAY_THRESHOLD) {
+                Object[] keys = new Object[arity];
+                Object[] vals = new Object[arity];
+                int size = 0;
+                for (int i = 0; i < arity; i++) {
+                    String key = unpackMapKey(deduplicateStrings, depth);
+                    Object value = unpackValue(deduplicateStrings, lazyChildren, depth + 1);
+                    int existing = -1;
+                    for (int j = 0; j < size; j++) {
+                        if (key == keys[j] || key.equals(keys[j])) {
+                            existing = j;
+                            break;
+                        }
+                    }
+                    if (existing >= 0) {
+                        vals[existing] = value;
+                    } else {
+                        keys[size] = key;
+                        vals[size] = value;
+                        size++;
+                    }
                 }
+                return new Object2ObjectArrayMap<>(keys, vals, size);
+            }
+            Map<String, Object> map = new Object2ObjectOpenHashMap<>(arity);
+            while (arity-- > 0) {
+                String key = unpackMapKey(deduplicateStrings, depth);
                 Object value = unpackValue(deduplicateStrings, lazyChildren, depth + 1);
                 map.put(key, value);
             }
@@ -1309,12 +1523,17 @@ public class ExTermDecoder {
 
         private String unpackBinary(boolean deduplicateStrings) {
             int length = readIntBE();
+            if (length == 0) {
+                return "";
+            }
             require(length);
-            String str;
-            if (deduplicateStrings && length <= BINARY_DEDUP_MAX_LEN) {
-                str = StringDeduplicator.intern(b, pos, length, StandardCharsets.UTF_8, BINARY_DEDUP_MAX_LEN);
-            } else {
-                str = new String(b, pos, length, StandardCharsets.UTF_8);
+            String str = matchCommonBinary(b, pos, length);
+            if (str == null) {
+                if (deduplicateStrings && length <= BINARY_DEDUP_MAX_LEN) {
+                    str = StringDeduplicator.intern(b, pos, length, StandardCharsets.UTF_8, BINARY_DEDUP_MAX_LEN);
+                } else {
+                    str = new String(b, pos, length, StandardCharsets.UTF_8);
+                }
             }
             pos += length;
             return str;
