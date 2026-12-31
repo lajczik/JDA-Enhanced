@@ -59,10 +59,10 @@ plugins {
 val exampleJavaVersion = JavaLanguageVersion.of(25)
 val libraryJavaVersion = JavaLanguageVersion.of(21)
 group = "io.github.lajczik"
-version = "6.7.1"
+version = "6.8.0"
 
 projectEnvironment {
-    version = Version(major = "6", minor = "7", revision = "1", classifier = null)
+    version = Version(major = "6", minor = "8", revision = "0", classifier = null)
 }
 
 artifactFilters {
@@ -78,7 +78,6 @@ artifactFilters {
         // Reactor Netty transitive modules unused by JDA
         "io.netty:netty-handler-proxy",
         "io.netty:netty-codec-socks",
-        "io.netty:netty-codec-http2",
     )
 }
 
@@ -504,7 +503,9 @@ tasks.register<Test>("updateTestSnapshots") {
     systemProperty("updateSnapshots", "true")
 }
 
-tasks.test {
+val allocationTests = "net.dv8tion.jda.test.perf.*"
+
+fun Test.configureUnitTests() {
     useJUnitPlatform()
     failFast = false
 
@@ -522,6 +523,25 @@ tasks.test {
         junitXml.required = projectEnvironment.isGithubAction
         html.required = true
     }
+}
+
+// Mocking a class makes mockito instrument its bytecode for the remaining lifetime of the JVM.
+// The instrumented methods allocate memory on every call, even on instances that are not mocked.
+// Allocations can therefore only be measured in a JVM that is not shared with the other tests.
+val allocationTest = tasks.register<Test>("allocationTest") {
+    group = "verification"
+    description = "Runs the allocation regression tests in a separate JVM."
+    configureUnitTests()
+
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    filter.includeTestsMatching(allocationTests)
+}
+
+tasks.test {
+    configureUnitTests()
+    filter.excludeTestsMatching(allocationTests)
+    finalizedBy(allocationTest)
 }
 
 val verifyBytecodeVersion = tasks.register<VerifyBytecodeVersion>("verifyBytecodeVersion") {

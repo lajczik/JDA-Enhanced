@@ -77,10 +77,8 @@ dependencies {
         // exclude(module = "netty-transport-classes-epoll")  // Linux epoll transport classes (not needed on Windows/macOS)
 
         // === Reactor Netty Transitive Modules (safe to exclude to minimize jar size) ===
-        // exclude(module = "netty-codec-http2")              // HTTP/2 codec (Discord REST/WS APIs use HTTP/1.1)
         // exclude(module = "netty-handler-proxy")            // SOCKS/HTTP proxy handler (only needed if behind a proxy)
         // exclude(module = "netty-codec-socks")              // SOCKS protocol codec
-        // exclude(module = "netty-codec-compression")        // HTTP client compression (safe to exclude if setHttpCompression(false))
     }
 }
 ```
@@ -109,10 +107,8 @@ dependencies {
         // exclude module: 'netty-transport-classes-epoll'  // Linux epoll transport classes (not needed on Windows/macOS)
 
         // === Reactor Netty Transitive Modules (safe to exclude to minimize jar size) ===
-        // exclude module: 'netty-codec-http2'              // HTTP/2 codec (Discord REST/WS APIs use HTTP/1.1)
         // exclude module: 'netty-handler-proxy'            // SOCKS/HTTP proxy handler (only needed if behind a proxy)
         // exclude module: 'netty-codec-socks'              // SOCKS protocol codec
-        // exclude module: 'netty-codec-compression'        // HTTP client compression (safe to exclude if setHttpCompression(false))
     }
 }
 ```
@@ -167,13 +163,6 @@ dependencies {
         -->
 
         <!-- === Reactor Netty Transitive Modules (safe to exclude to minimize jar size) === -->
-        <!-- HTTP/2 protocol codec (Discord API uses HTTP/1.1) -->
-        <!--
-        <exclusion>
-            <groupId>io.netty</groupId>
-            <artifactId>netty-codec-http2</artifactId>
-        </exclusion>
-        -->
         <!-- SOCKS/HTTP proxy handler (only needed if connecting through a proxy) -->
         <!--
         <exclusion>
@@ -183,13 +172,6 @@ dependencies {
         <exclusion>
             <groupId>io.netty</groupId>
             <artifactId>netty-codec-socks</artifactId>
-        </exclusion>
-        -->
-        <!-- HTTP client compression (safe to exclude if setHttpCompression(false)) -->
-        <!--
-        <exclusion>
-            <groupId>io.netty</groupId>
-            <artifactId>netty-codec-compression</artifactId>
         </exclusion>
         -->
     </exclusions>
