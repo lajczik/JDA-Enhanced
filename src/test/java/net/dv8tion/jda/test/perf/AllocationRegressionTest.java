@@ -34,6 +34,7 @@ import io.netty.handler.codec.http.websocketx.WebSocket08FrameEncoder;
 import io.netty.util.concurrent.FastThreadLocal;
 import io.netty.util.concurrent.FastThreadLocalThread;
 import net.dv8tion.jda.api.EmbedBuilder;
+import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.audio.SpeakingMode;
 import net.dv8tion.jda.api.audit.ThreadLocalReason;
@@ -44,6 +45,10 @@ import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
 import net.dv8tion.jda.api.entities.channel.middleman.GuildChannel;
 import net.dv8tion.jda.api.events.GenericEvent;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
+import net.dv8tion.jda.api.events.session.ReadyEvent;
+import net.dv8tion.jda.api.events.session.ShutdownEvent;
+import net.dv8tion.jda.api.hooks.InterfacedEventManager;
+import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import net.dv8tion.jda.api.utils.MarkdownSanitizer;
 import net.dv8tion.jda.api.utils.MediaType;
 import net.dv8tion.jda.api.utils.NettyConfig;
@@ -64,6 +69,7 @@ import net.dv8tion.jda.internal.utils.json.BuiltinJsonEngine;
 import net.dv8tion.jda.internal.utils.requestbody.MultipartBody;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 import reactor.netty.http.client.HttpClient;
 
 import java.lang.management.ManagementFactory;
@@ -71,6 +77,9 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.OffsetDateTime;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.Deflater;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -114,6 +123,54 @@ class AllocationRegressionTest {
             }
         }
         return minBytesPerOp;
+    }
+
+    private static double measureTotalBytesPerOpOnVirtualThread(int warmup, int iters, Runnable task) {
+        java.lang.management.ThreadMXBean raw = ManagementFactory.getThreadMXBean();
+        Assumptions.assumeTrue(raw instanceof ThreadMXBean);
+        ThreadMXBean mx = (ThreadMXBean) raw;
+        Assumptions.assumeTrue(mx.isThreadAllocatedMemorySupported());
+        if (!mx.isThreadAllocatedMemoryEnabled()) {
+            mx.setThreadAllocatedMemoryEnabled(true);
+        }
+        double[] result = new double[] {Double.POSITIVE_INFINITY};
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        Thread.ofVirtual().name("jda-alloc-vt").start(() -> {
+            try {
+                int effectiveWarmup = Math.max(warmup, 6000);
+                for (int i = 0; i < effectiveWarmup; i++) {
+                    task.run();
+                }
+                double minBytesPerOp = Double.POSITIVE_INFINITY;
+                for (int round = 0; round < 3; round++) {
+                    long before = mx.getTotalThreadAllocatedBytes();
+                    for (int i = 0; i < iters; i++) {
+                        task.run();
+                    }
+                    long after = mx.getTotalThreadAllocatedBytes();
+                    double sample = (double) (after - before) / iters;
+                    if (sample < minBytesPerOp) {
+                        minBytesPerOp = sample;
+                    }
+                }
+                result[0] = minBytesPerOp;
+            } catch (Throwable t) {
+                error.set(t);
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+        if (error.get() != null) {
+            throw new RuntimeException(error.get());
+        }
+        return result[0];
     }
 
     private static void logMetric(String label, double bytesPerOp, double limit) {
@@ -166,10 +223,17 @@ class AllocationRegressionTest {
                 directBuf.readerIndex(0);
                 blackhole = fastJson.fromJsonMap(directBuf);
             });
-            logMetric("BuiltinJsonEngine.fromJsonMap(ByteBuf)", fastReadBytes, 4_300.0);
+            logMetric("BuiltinJsonEngine.fromJsonMap(ByteBuf)", fastReadBytes, 3_100.0);
             assertThat(fastReadBytes)
                     .as("BuiltinJsonEngine.fromJsonMap(ByteBuf) B/op")
-                    .isLessThanOrEqualTo(4_300.0);
+                    .isLessThanOrEqualTo(3_100.0);
+
+            double vtReadBytes = measureTotalBytesPerOpOnVirtualThread(3000, 10000, () -> {
+                directBuf.readerIndex(0);
+                blackhole = fastJson.fromJsonMap(directBuf);
+            });
+            logMetric("VT BuiltinJsonEngine.fromJsonMap", vtReadBytes, 3_600.0);
+            assertThat(vtReadBytes).as("VT BuiltinJsonEngine.fromJsonMap B/op").isLessThanOrEqualTo(3_600.0);
 
             double fastWriteBytes = measureBytesPerOp(3000, 10000, () -> {
                 outBuf.clear();
@@ -283,12 +347,33 @@ class AllocationRegressionTest {
                 blackhole = DataObject.fromJson(out, true);
                 out.release();
             });
-            logMetric("ZstdStreamDecoder -> DataObject.fromJson", zstdBytes, 4_800.0);
+            logMetric("ZstdStreamDecoder -> DataObject.fromJson", zstdBytes, 2_700.0);
             assertThat(zstdBytes)
                     .as("ZstdStreamDecoder -> DataObject.fromJson B/op")
-                    .isLessThanOrEqualTo(4_800.0);
+                    .isLessThanOrEqualTo(2_700.0);
         } finally {
             zstdChannel.finishAndReleaseAll();
+        }
+
+        byte[] sampleEtf = sampleObj.toETF();
+        byte[] zstdEtfCompressed = Zstd.compress(sampleEtf);
+        EmbeddedChannel zstdEtfChannel = new EmbeddedChannel(new ZstdStreamDecoder());
+        try {
+            double zstdEtfBytes = measureBytesPerOp(3000, 5000, () -> {
+                ByteBuf in = PooledByteBufAllocator.DEFAULT
+                        .directBuffer(zstdEtfCompressed.length)
+                        .writeBytes(zstdEtfCompressed);
+                zstdEtfChannel.writeInbound(new BinaryWebSocketFrame(in));
+                ByteBuf out = zstdEtfChannel.readInbound();
+                blackhole = DataObject.fromETF(out, false, true);
+                out.release();
+            });
+            logMetric("ZstdStreamDecoder -> DataObject.fromETF", zstdEtfBytes, 2_900.0);
+            assertThat(zstdEtfBytes)
+                    .as("ZstdStreamDecoder -> DataObject.fromETF B/op")
+                    .isLessThanOrEqualTo(2_900.0);
+        } finally {
+            zstdEtfChannel.finishAndReleaseAll();
         }
 
         final int zlibCount = 24000;
@@ -497,5 +582,27 @@ class AllocationRegressionTest {
         assertThat(lazyEtfPartialBytes)
                 .as("DataObject.fromETF(byte[]) lazy partial B/op")
                 .isLessThanOrEqualTo(1_500.0);
+
+        InterfacedEventManager eventManager = new InterfacedEventManager();
+        eventManager.register(new ListenerAdapter() {
+            @Override
+            public void onShutdown(ShutdownEvent event) {
+                blackhole = event;
+            }
+        });
+        for (int i = 0; i < 3; i++) {
+            eventManager.register(new ListenerAdapter() {
+                @Override
+                public void onReady(ReadyEvent event) {
+                    blackhole = event;
+                }
+            });
+        }
+        GenericEvent dispatchEvent = new ShutdownEvent(Mockito.mock(JDA.class), OffsetDateTime.MIN, 1000);
+        double eventDispatchBytes = measureBytesPerOp(10000, 20000, () -> eventManager.handle(dispatchEvent));
+        logMetric("EventManager + 4 ListenerAdapters", eventDispatchBytes, 8.0);
+        assertThat(eventDispatchBytes)
+                .as("EventManager + 4 ListenerAdapters B/op")
+                .isLessThanOrEqualTo(8.0);
     }
 }
