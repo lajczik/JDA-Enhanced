@@ -27,9 +27,10 @@ import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.internal.PlatformDependent;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
-import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import net.dv8tion.jda.api.GatewayEncoding;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDAInfo;
@@ -55,7 +56,6 @@ import net.dv8tion.jda.api.utils.data.etf.ExTermEncoder;
 import net.dv8tion.jda.internal.JDAImpl;
 import net.dv8tion.jda.internal.audio.ConnectionRequest;
 import net.dv8tion.jda.internal.audio.ConnectionStage;
-import net.dv8tion.jda.internal.entities.GuildImpl;
 import net.dv8tion.jda.internal.handle.*;
 import net.dv8tion.jda.internal.managers.AudioManagerImpl;
 import net.dv8tion.jda.internal.managers.PresenceImpl;
@@ -63,11 +63,11 @@ import net.dv8tion.jda.internal.utils.*;
 import net.dv8tion.jda.internal.utils.cache.AbstractCacheView;
 import net.dv8tion.jda.internal.utils.compress.ZlibStreamDecoder;
 import net.dv8tion.jda.internal.utils.compress.ZstdStreamDecoder;
-import net.dv8tion.jda.internal.utils.concurrent.CountingThreadFactory;
 import org.slf4j.Logger;
 import org.slf4j.MDC;
 
 import java.io.IOException;
+import java.lang.invoke.VarHandle;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.channels.ClosedChannelException;
@@ -77,8 +77,8 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nonnull;
@@ -98,17 +98,16 @@ public class WebSocketClient {
     protected final int gatewayIntents;
     protected final MemberChunkManager chunkManager;
     protected final GatewayEncoding encoding;
-    protected final ReentrantLock queueLock = new ReentrantLock();
     protected final ScheduledExecutorService executor;
     protected final ReentrantLock reconnectLock = new ReentrantLock();
     protected final ReentrantLock connectLock = new ReentrantLock();
     protected final Condition reconnectCondvar = reconnectLock.newCondition();
-    protected final Queue<Object> payloadQueue = new ConcurrentLinkedQueue<>();
-    protected final ExecutorService payloadProcessor;
+    protected final Queue<Object> payloadQueue = PlatformDependent.newMpscQueue();
+    private final GatewayPayloadWorker payloadWorker = new GatewayPayloadWorker();
     private final AtomicInteger pendingPayloadCount = new AtomicInteger();
-    private final AtomicBoolean payloadDraining = new AtomicBoolean(false);
-    private final Runnable drainTask = this::drainPayloads;
-    protected final Long2ObjectMap<ConnectionRequest> queuedAudioConnections = MiscUtil.newLongMap();
+    // Guarded by its own monitor, this includes the state of the requests.
+    // Never look up entities or call listeners while holding it.
+    protected final Long2ObjectMap<ConnectionRequest> queuedAudioConnections = new Long2ObjectOpenHashMap<>();
     protected final Queue<DataObject> chunkSyncQueue = new ConcurrentLinkedQueue<>();
     protected final Queue<DataObject> ratelimitQueue = new ConcurrentLinkedQueue<>();
     protected final AtomicInteger messagesSent = new AtomicInteger(0);
@@ -150,13 +149,6 @@ public class WebSocketClient {
         this.encoding = encoding;
         this.shouldReconnect = api.isAutoReconnect();
         this.connectNode = new StartingNode();
-        this.payloadProcessor = new ThreadPoolExecutor(
-                1,
-                1,
-                0L,
-                TimeUnit.MILLISECONDS,
-                new LinkedBlockingQueue<>(4),
-                new CountingThreadFactory(() -> api.getIdentifierString(), "Gateway-Processor", true));
         setupHandlers();
         try {
             api.getSessionController().appendSession(connectNode);
@@ -382,8 +374,7 @@ public class WebSocketClient {
         if (sendingThread != null) {
             sendingThread.shutdown();
         }
-        payloadProcessor.shutdownNow();
-        clearPendingPayloads();
+        payloadWorker.shutdownNow();
 
         if (callOnShutdown) {
             onShutdown(1000);
@@ -824,7 +815,7 @@ public class WebSocketClient {
         sessionId = null;
         sentAuthInfo = false;
 
-        locked("Interrupted while trying to invalidate chunk/sync queue", chunkSyncQueue::clear);
+        chunkSyncQueue.clear();
 
         clearPendingPayloads();
 
@@ -875,29 +866,21 @@ public class WebSocketClient {
     protected void updateAudioManagerReferences() {
         api.getGuildSetupController().clearReloadCandidates();
         AbstractCacheView<AudioManager> managerView = api.getAudioManagersView();
-        try (UnlockHook hook = managerView.writeLock()) {
-            Long2ObjectMap<AudioManager> managerMap = managerView.getMap();
-            if (!managerMap.isEmpty()) {
-                LOG.trace("Updating AudioManager references");
-            }
+        // Iterate a snapshot, closing a connection acquires other locks and calls the user's listener
+        List<AudioManager> managers = managerView.asList();
+        if (!managers.isEmpty()) {
+            LOG.trace("Updating AudioManager references");
+        }
 
-            ObjectIterator<Long2ObjectMap.Entry<AudioManager>> it =
-                    managerMap.long2ObjectEntrySet().iterator();
-            while (it.hasNext()) {
-                Long2ObjectMap.Entry<AudioManager> entry = it.next();
-                long guildId = entry.getLongKey();
-                AudioManagerImpl mng = (AudioManagerImpl) entry.getValue();
-
-                GuildImpl guild = (GuildImpl) api.getGuildById(guildId);
-                if (guild == null) {
-                    // We no longer have access to the guild that this audio manager was for. Set
-                    // the value to null.
-                    synchronized (queuedAudioConnections) {
-                        queuedAudioConnections.remove(guildId);
-                    }
-                    mng.closeAudioConnection(ConnectionStatus.DISCONNECTED_REMOVED_DURING_RECONNECT);
-                    it.remove();
-                }
+        for (AudioManager manager : managers) {
+            long guildId = manager.getGuild().getIdLong();
+            if (api.getGuildById(guildId) == null) {
+                // We no longer have access to the guild that this audio manager was for. Set
+                // the value to null.
+                removeAudioConnection(guildId);
+                ((AudioManagerImpl) manager)
+                        .closeAudioConnection(ConnectionStatus.DISCONNECTED_REMOVED_DURING_RECONNECT);
+                managerView.remove(guildId);
             }
         }
     }
@@ -1086,77 +1069,82 @@ public class WebSocketClient {
         }
 
         long now = System.currentTimeMillis();
-        ConnectionRequest request = null;
+        List<ConnectionRequest> dueRequests = null;
         synchronized (queuedAudioConnections) {
-            for (ObjectIterator<Long2ObjectMap.Entry<ConnectionRequest>> it =
-                            queuedAudioConnections.long2ObjectEntrySet().iterator();
-                    it.hasNext(); ) {
-                Long2ObjectMap.Entry<ConnectionRequest> entry = it.next();
-                long guildId = entry.getLongKey();
-                ConnectionRequest audioRequest = entry.getValue();
+            for (ConnectionRequest audioRequest : queuedAudioConnections.values()) {
                 if (audioRequest.getNextAttemptEpoch() < now) {
-                    // Check if the guild is ready
-                    Guild guild = api.getGuildById(guildId);
-                    if (guild == null) {
-                        // Not yet ready, check if the guild is known to this shard
-                        GuildSetupController controller = api.getGuildSetupController();
-                        if (!controller.isKnown(guildId)) {
-                            // The guild is not tracked anymore
-                            // -> we can't connect the audio channel
-                            LOG.debug(
-                                    "Removing audio connection request because the guild has been removed. {}",
-                                    audioRequest);
-                            it.remove();
-                            continue;
-                        }
-                        continue;
+                    if (dueRequests == null) {
+                        dueRequests = new ArrayList<>(queuedAudioConnections.size());
                     }
+                    dueRequests.add(audioRequest);
+                }
+            }
+        }
+        if (dueRequests == null) {
+            return null;
+        }
 
-                    ConnectionListener listener = guild.getAudioManager().getConnectionListener();
-                    if (audioRequest.getStage() != ConnectionStage.DISCONNECT) {
-                        // Check if we can connect to the target channel
-                        AudioChannel channel = (AudioChannel) guild.getGuildChannelById(audioRequest.getChannelId());
-                        if (channel == null) {
-                            if (listener != null) {
-                                listener.onStatusChange(ConnectionStatus.DISCONNECTED_CHANNEL_DELETED);
-                            }
-                            it.remove();
-                            continue;
-                        }
-
-                        if (!guild.getSelfMember().hasPermission(channel, Permission.VOICE_CONNECT)) {
-                            if (listener != null) {
-                                listener.onStatusChange(ConnectionStatus.DISCONNECTED_LOST_PERMISSION);
-                            }
-                            it.remove();
-                            continue;
-                        }
-                    }
-                    // This will take the first result
-                    if (request == null) {
-                        request = audioRequest;
+        // The checks look up entities and call the user's listener, so they must not hold the monitor
+        ConnectionRequest request = null;
+        for (ConnectionRequest audioRequest : dueRequests) {
+            long guildId = audioRequest.getGuildIdLong();
+            // Check if the guild is ready
+            Guild guild = api.getGuildById(guildId);
+            if (guild == null) {
+                // Not yet ready, check if the guild is known to this shard
+                GuildSetupController controller = api.getGuildSetupController();
+                if (!controller.isKnown(guildId)) {
+                    // The guild is not tracked anymore
+                    // -> we can't connect the audio channel
+                    LOG.debug("Removing audio connection request because the guild has been removed. {}", audioRequest);
+                    synchronized (queuedAudioConnections) {
+                        queuedAudioConnections.remove(guildId, audioRequest);
                     }
                 }
+                continue;
+            }
+
+            ConnectionStage stage;
+            long channelId;
+            synchronized (queuedAudioConnections) {
+                stage = audioRequest.getStage();
+                channelId = audioRequest.getChannelId();
+            }
+            if (stage != ConnectionStage.DISCONNECT) {
+                // Check if we can connect to the target channel
+                AudioChannel channel = (AudioChannel) guild.getGuildChannelById(channelId);
+                ConnectionStatus failure = null;
+                if (channel == null) {
+                    failure = ConnectionStatus.DISCONNECTED_CHANNEL_DELETED;
+                } else if (!guild.getSelfMember().hasPermission(channel, Permission.VOICE_CONNECT)) {
+                    failure = ConnectionStatus.DISCONNECTED_LOST_PERMISSION;
+                }
+
+                if (failure != null) {
+                    if (removeFailedAudioRequest(audioRequest, channelId)) {
+                        ConnectionListener listener = guild.getAudioManager().getConnectionListener();
+                        if (listener != null) {
+                            listener.onStatusChange(failure);
+                        }
+                    }
+                    continue;
+                }
+            }
+            // This will take the first result
+            if (request == null) {
+                request = audioRequest;
             }
         }
 
         return request;
     }
 
-    protected void locked(String comment, Runnable task) {
-        try {
-            MiscUtil.locked(queueLock, task);
-        } catch (Exception e) {
-            LOG.error(comment, e);
-        }
-    }
-
-    protected <T> T locked(String comment, Supplier<T> task) {
-        try {
-            return MiscUtil.locked(queueLock, task);
-        } catch (Exception e) {
-            LOG.error(comment, e);
-            return null;
+    // Returns false if the request was replaced or changed since the target channel was checked
+    private boolean removeFailedAudioRequest(ConnectionRequest request, long channelId) {
+        synchronized (queuedAudioConnections) {
+            return request.getStage() != ConnectionStage.DISCONNECT
+                    && request.getChannelId() == channelId
+                    && queuedAudioConnections.remove(request.getGuildIdLong(), request);
         }
     }
 
@@ -1171,80 +1159,70 @@ public class WebSocketClient {
     }
 
     public void queueAudioReconnect(AudioChannel channel) {
-        locked("There was an error queueing the audio reconnect", () -> {
-            long guildId = channel.getGuild().getIdLong();
-            synchronized (queuedAudioConnections) {
-                ConnectionRequest request = queuedAudioConnections.get(guildId);
+        long guildId = channel.getGuild().getIdLong();
+        synchronized (queuedAudioConnections) {
+            ConnectionRequest request = queuedAudioConnections.get(guildId);
 
-                if (request == null) {
-                    // If no request, then just reconnect
-                    request = new ConnectionRequest(channel, ConnectionStage.RECONNECT);
-                    queuedAudioConnections.put(guildId, request);
-                } else {
-                    // If there is a request we change it to reconnect, no matter what it is
-                    request.setStage(ConnectionStage.RECONNECT);
-                }
-                // in all cases, update to this channel
-                request.setChannel(channel);
+            if (request == null) {
+                // If no request, then just reconnect
+                request = new ConnectionRequest(channel, ConnectionStage.RECONNECT);
+                queuedAudioConnections.put(guildId, request);
+            } else {
+                // If there is a request we change it to reconnect, no matter what it is
+                request.setStage(ConnectionStage.RECONNECT);
             }
-        });
+            // in all cases, update to this channel
+            request.setChannel(channel);
+        }
         signalSendingThread();
     }
 
     public void queueAudioConnect(AudioChannel channel) {
-        locked("There was an error queueing the audio connect", () -> {
-            long guildId = channel.getGuild().getIdLong();
-            synchronized (queuedAudioConnections) {
-                ConnectionRequest request = queuedAudioConnections.get(guildId);
+        long guildId = channel.getGuild().getIdLong();
+        synchronized (queuedAudioConnections) {
+            ConnectionRequest request = queuedAudioConnections.get(guildId);
 
-                if (request == null) {
-                    // starting a whole new connection
-                    request = new ConnectionRequest(channel, ConnectionStage.CONNECT);
-                    queuedAudioConnections.put(guildId, request);
-                } else if (request.getStage() == ConnectionStage.DISCONNECT) {
-                    // if planned to disconnect, we want to reconnect
-                    request.setStage(ConnectionStage.RECONNECT);
-                }
-
-                // in all cases, update to this channel
-                request.setChannel(channel);
+            if (request == null) {
+                // starting a whole new connection
+                request = new ConnectionRequest(channel, ConnectionStage.CONNECT);
+                queuedAudioConnections.put(guildId, request);
+            } else if (request.getStage() == ConnectionStage.DISCONNECT) {
+                // if planned to disconnect, we want to reconnect
+                request.setStage(ConnectionStage.RECONNECT);
             }
-        });
+
+            // in all cases, update to this channel
+            request.setChannel(channel);
+        }
         signalSendingThread();
     }
 
     public void queueAudioDisconnect(Guild guild) {
-        locked("There was an error queueing the audio disconnect", () -> {
-            long guildId = guild.getIdLong();
-            synchronized (queuedAudioConnections) {
-                ConnectionRequest request = queuedAudioConnections.get(guildId);
+        long guildId = guild.getIdLong();
+        synchronized (queuedAudioConnections) {
+            ConnectionRequest request = queuedAudioConnections.get(guildId);
 
-                if (request == null) {
-                    // If we do not have a request
-                    queuedAudioConnections.put(guildId, new ConnectionRequest(guild));
-                } else {
-                    // If we have a request, change to DISCONNECT
-                    request.setStage(ConnectionStage.DISCONNECT);
-                }
+            if (request == null) {
+                // If we do not have a request
+                queuedAudioConnections.put(guildId, new ConnectionRequest(guild));
+            } else {
+                // If we have a request, change to DISCONNECT
+                request.setStage(ConnectionStage.DISCONNECT);
             }
-        });
+        }
         signalSendingThread();
     }
 
     public ConnectionRequest updateAudioConnection(long guildId, AudioChannel connectedChannel) {
-        return locked(
-                "There was an error updating the audio connection",
-                () -> updateAudioConnection0(guildId, connectedChannel));
+        return updateAudioConnection0(guildId, connectedChannel);
     }
 
     public ConnectionRequest removeAudioConnection(long guildId) {
         // This will only be used by GuildDeleteHandler to ensure that
         // no further voice state updates are sent for this Guild
-        return locked("There was an error cleaning up audio connections for deleted guild", () -> {
-            synchronized (queuedAudioConnections) {
-                return queuedAudioConnections.remove(guildId);
-            }
-        });
+        synchronized (queuedAudioConnections) {
+            return queuedAudioConnections.remove(guildId);
+        }
     }
 
     @SuppressWarnings("fallthrough")
@@ -1379,27 +1357,26 @@ public class WebSocketClient {
     }
 
     protected void queuePayload(ByteBuf buf, boolean isBinary) {
+        if (enqueuePayload(buf, isBinary) > 0) {
+            payloadWorker.signal();
+        }
+    }
+
+    private int enqueuePayload(ByteBuf buf, boolean isBinary) {
+        if (payloadWorker.isShutdown()) {
+            return -1;
+        }
         buf.retain();
         Object item = isBinary ? buf : new TextPayload(buf);
-        if (payloadProcessor.isShutdown()) {
-            releasePayload(item);
-            return;
-        }
         int queued = pendingPayloadCount.incrementAndGet();
         if (!payloadQueue.offer(item)) {
             pendingPayloadCount.decrementAndGet();
             releasePayload(item);
-            return;
+            return -1;
         }
-        if (!payloadDraining.get() && payloadDraining.compareAndSet(false, true)) {
-            try {
-                payloadProcessor.execute(drainTask);
-            } catch (RejectedExecutionException ex) {
-                payloadDraining.set(false);
-                if (payloadProcessor.isShutdown()) {
-                    clearPendingPayloads();
-                }
-            }
+        if (payloadWorker.isShutdown()) {
+            payloadWorker.drainAfterShutdown();
+            return -1;
         }
         Channel ch = this.channel;
         if (ch != null && ch.isActive() && queued >= PAYLOAD_HIGH_WATERMARK && readPaused.compareAndSet(false, true)) {
@@ -1409,6 +1386,7 @@ public class WebSocketClient {
                 ch.config().setAutoRead(false);
             }
         }
+        return queued;
     }
 
     private void clearPendingPayloads() {
@@ -1416,48 +1394,6 @@ public class WebSocketClient {
         while ((item = payloadQueue.poll()) != null) {
             pendingPayloadCount.decrementAndGet();
             releasePayload(item);
-        }
-    }
-
-    private void drainPayloads() {
-        boolean holdingDrainFlag = true;
-        try {
-            api.setContext();
-            if (!Boolean.TRUE.equals(WS_THREAD.get())) {
-                WS_THREAD.set(Boolean.TRUE);
-            }
-            while (!payloadProcessor.isShutdown()) {
-                Object item;
-                while ((item = payloadQueue.poll()) != null) {
-                    processPayloadItem(item);
-                }
-                resumeReadIfNeeded();
-                holdingDrainFlag = false;
-                payloadDraining.set(false);
-                if (!payloadQueue.isEmpty() && payloadDraining.compareAndSet(false, true)) {
-                    holdingDrainFlag = true;
-                    continue;
-                }
-                break;
-            }
-        } finally {
-            if (holdingDrainFlag) {
-                payloadDraining.set(false);
-            }
-            if (payloadProcessor.isShutdown()) {
-                clearPendingPayloads();
-                resumeReadIfNeeded();
-            } else if (!payloadQueue.isEmpty() && payloadDraining.compareAndSet(false, true)) {
-                try {
-                    payloadProcessor.execute(drainTask);
-                } catch (RejectedExecutionException ex) {
-                    payloadDraining.set(false);
-                    clearPendingPayloads();
-                    resumeReadIfNeeded();
-                }
-            } else {
-                resumeReadIfNeeded();
-            }
         }
     }
 
@@ -1501,6 +1437,120 @@ public class WebSocketClient {
         }
     }
 
+    private final class GatewayPayloadWorker implements Runnable {
+        private static final int STATE_IDLE = 0;
+        private static final int STATE_RUNNING = 1;
+        private static final int STATE_PARKED = 2;
+        private static final int STATE_SHUTDOWN = 3;
+
+        private final Object shutdownDrainLock = new Object();
+        private final AtomicInteger state = new AtomicInteger(STATE_IDLE);
+        private volatile Thread workerThread;
+        private boolean workerExited = false;
+
+        boolean isShutdown() {
+            return state.get() == STATE_SHUTDOWN;
+        }
+
+        void signal() {
+            // Ensure JCTools MPSC lazySet producer stores are visible before checking worker state on weak CPUs (ARM64)
+            VarHandle.fullFence();
+            int s = state.get();
+            if (s == STATE_SHUTDOWN) {
+                return;
+            }
+            Thread t = workerThread;
+            if (t == null) {
+                t = startWorker();
+                if (t == null) {
+                    return;
+                }
+            }
+            if (state.get() == STATE_PARKED && state.compareAndSet(STATE_PARKED, STATE_RUNNING)) {
+                LockSupport.unpark(t);
+            }
+        }
+
+        private Thread startWorker() {
+            synchronized (shutdownDrainLock) {
+                if (state.get() == STATE_SHUTDOWN) {
+                    return null;
+                }
+                Thread t = this.workerThread;
+                if (t == null && state.compareAndSet(STATE_IDLE, STATE_RUNNING)) {
+                    t = new Thread(this, api.getIdentifierString() + " Gateway-Processor-Worker 1");
+                    t.setDaemon(true);
+                    this.workerThread = t;
+                    t.start();
+                }
+                return t;
+            }
+        }
+
+        void shutdownNow() {
+            state.set(STATE_SHUTDOWN);
+            Thread t = workerThread;
+            if (t != null) {
+                LockSupport.unpark(t);
+                t.interrupt();
+            }
+            drainAfterShutdown();
+            resumeReadIfNeeded();
+        }
+
+        void drainAfterShutdown() {
+            synchronized (shutdownDrainLock) {
+                if (workerThread == null || workerExited) {
+                    clearPendingPayloads();
+                }
+            }
+        }
+
+        @Override
+        public void run() {
+            try {
+                api.setContext();
+                if (!Boolean.TRUE.equals(WS_THREAD.get())) {
+                    WS_THREAD.set(Boolean.TRUE);
+                }
+                while (state.get() != STATE_SHUTDOWN) {
+                    Object item;
+                    while ((item = payloadQueue.poll()) != null) {
+                        processPayloadItem(item);
+                    }
+                    resumeReadIfNeeded();
+
+                    boolean hasMore = false;
+                    for (int i = 0; i < 64; i++) {
+                        if (!payloadQueue.isEmpty() || state.get() == STATE_SHUTDOWN) {
+                            hasMore = true;
+                            break;
+                        }
+                        Thread.onSpinWait();
+                    }
+                    if (hasMore) {
+                        continue;
+                    }
+
+                    if (state.compareAndSet(STATE_RUNNING, STATE_PARKED)) {
+                        if (!payloadQueue.isEmpty() || state.get() == STATE_SHUTDOWN) {
+                            state.compareAndSet(STATE_PARKED, STATE_RUNNING);
+                            continue;
+                        }
+                        LockSupport.park(this);
+                        state.compareAndSet(STATE_PARKED, STATE_RUNNING);
+                    }
+                }
+            } finally {
+                synchronized (shutdownDrainLock) {
+                    clearPendingPayloads();
+                    workerExited = true;
+                }
+                resumeReadIfNeeded();
+            }
+        }
+    }
+
     private static final class TextPayload {
         final ByteBuf buffer;
 
@@ -1513,10 +1563,28 @@ public class WebSocketClient {
         private final WebSocketClientHandshaker handshaker;
         private final CompletableFuture<Void> handshakeFuture;
         private boolean disconnectedHandled = false;
+        private boolean pendingPayloadWakeup = false;
 
         public GatewayWebSocketHandler(WebSocketClientHandshaker handshaker, CompletableFuture<Void> handshakeFuture) {
             this.handshaker = handshaker;
             this.handshakeFuture = handshakeFuture;
+        }
+
+        private void flushPendingWakeup() {
+            if (pendingPayloadWakeup) {
+                pendingPayloadWakeup = false;
+                payloadWorker.signal();
+            }
+        }
+
+        private void queueCoalesced(ByteBuf buf, boolean isBinary) {
+            int queued = enqueuePayload(buf, isBinary);
+            if (queued >= 16) {
+                pendingPayloadWakeup = false;
+                payloadWorker.signal();
+            } else if (queued > 0) {
+                pendingPayloadWakeup = true;
+            }
         }
 
         @Override
@@ -1527,6 +1595,7 @@ public class WebSocketClient {
 
         @Override
         public void channelInactive(ChannelHandlerContext ctx) {
+            flushPendingWakeup();
             api.setContext();
             if (!handshakeFuture.isDone()) {
                 handshakeFuture.completeExceptionally(new ClosedChannelException());
@@ -1565,11 +1634,11 @@ public class WebSocketClient {
                 }
             }
             if (msg instanceof ByteBuf buf) {
-                queuePayload(buf, true);
+                queueCoalesced(buf, true);
             } else if (msg instanceof WebSocketFrame frame) {
                 switch (frame) {
-                    case TextWebSocketFrame textFrame -> queuePayload(textFrame.content(), false);
-                    case BinaryWebSocketFrame binaryFrame -> queuePayload(binaryFrame.content(), true);
+                    case TextWebSocketFrame textFrame -> queueCoalesced(textFrame.content(), false);
+                    case BinaryWebSocketFrame binaryFrame -> queueCoalesced(binaryFrame.content(), true);
                     case CloseWebSocketFrame closeFrame -> {
                         api.setContext();
                         int rawCode = closeFrame.statusCode();
@@ -1596,6 +1665,12 @@ public class WebSocketClient {
         }
 
         @Override
+        public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+            flushPendingWakeup();
+            super.channelReadComplete(ctx);
+        }
+
+        @Override
         public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
             if (evt instanceof IdleStateEvent idle && idle.state() == IdleState.READER_IDLE) {
                 if (NettyUtils.isSameChannel(ctx.channel(), WebSocketClient.this.channel)) {
@@ -1611,6 +1686,7 @@ public class WebSocketClient {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            flushPendingWakeup();
             api.setContext();
             if (!handshakeFuture.isDone()) {
                 handshakeFuture.completeExceptionally(cause);
