@@ -45,6 +45,7 @@ import net.dv8tion.jda.test.TestHelper;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
@@ -53,6 +54,7 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.Deflater;
 
@@ -1162,5 +1164,211 @@ class DataObjectOptimizationTest {
         } finally {
             SerializationUtil.setEngine(previous);
         }
+    }
+
+    @Test
+    @SuppressWarnings("ReferenceEquality")
+    void etfSwarAtomCacheCommonBinariesAndSmallMapDuplicates() throws Exception {
+        // Build ETF map with lengths 0, 1, 7, 8, 9, 15, 16, 17, 48, 60 (both ATOM and BINARY keys),
+        // placing an 8-byte atom value at the exact end of the byte[] to test packWord boundary safety.
+        String[] keys = {
+            "",
+            "a",
+            "k123456",
+            "k1234567",
+            "k12345678",
+            "k12345678901234",
+            "k123456789012345",
+            "k1234567890123456",
+            "k".repeat(48),
+            "l".repeat(60)
+        };
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        DataOutputStream dos = new DataOutputStream(baos);
+        dos.writeByte(131);
+        dos.writeByte(116); // MAP
+        dos.writeInt(keys.length);
+        for (int i = 0; i < keys.length; i++) {
+            byte[] kb = keys[i].getBytes(StandardCharsets.UTF_8);
+            if (i % 2 == 0) {
+                dos.writeByte(119); // SMALL_ATOM_UTF8
+                dos.writeByte(kb.length);
+            } else {
+                dos.writeByte(109); // BINARY
+                dos.writeInt(kb.length);
+            }
+            dos.write(kb);
+            // Put 8-byte binary at tail on last element
+            byte[] vb = (i == keys.length - 1 ? "watching" : "val_" + i).getBytes(StandardCharsets.UTF_8);
+            dos.writeByte(109);
+            dos.writeInt(vb.length);
+            dos.write(vb);
+        }
+        byte[] encoded = baos.toByteArray();
+        Map<String, Object> first = ExTermDecoder.unpackMap(Unpooled.wrappedBuffer(encoded), false, false);
+        Map<String, Object> second = ExTermDecoder.unpackMap(Unpooled.wrappedBuffer(encoded), false, false);
+        for (String k : keys) {
+            assertThat(second).containsKey(k);
+        }
+        assertThat(second.get("l".repeat(60))).isSameAs("watching");
+
+        // Verify canonical identity for key <= 48 bytes from SWAR cache
+        String k8First =
+                first.keySet().stream().filter(k -> k.length() == 8).findFirst().orElseThrow();
+        String k8Second = second.keySet().stream()
+                .filter(k -> k.length() == 8)
+                .findFirst()
+                .orElseThrow();
+        assertThat(k8Second == k8First).isTrue();
+        String k16First = first.keySet().stream()
+                .filter(k -> k.length() == 16)
+                .findFirst()
+                .orElseThrow();
+        String k16Second = second.keySet().stream()
+                .filter(k -> k.length() == 16)
+                .findFirst()
+                .orElseThrow();
+        assertThat(k16Second == k16First).isTrue();
+        String k48First = first.keySet().stream()
+                .filter(k -> k.length() == 48)
+                .findFirst()
+                .orElseThrow();
+        String k48Second = second.keySet().stream()
+                .filter(k -> k.length() == 48)
+                .findFirst()
+                .orElseThrow();
+        assertThat(k48Second == k48First).isTrue();
+
+        // Common Discord binary literals return canonical interns without allocation
+        String[] common = {
+            "",
+            "0",
+            "dnd",
+            "web",
+            "idle",
+            "0000",
+            "online",
+            "mobile",
+            "custom",
+            "offline",
+            "desktop",
+            "default",
+            "playing",
+            "watching",
+            "invisible",
+            "listening",
+            "streaming",
+            "competing"
+        };
+        DataObject commonObj = DataObject.empty();
+        for (int i = 0; i < common.length; i++) {
+            commonObj.put("f" + i, common[i]);
+        }
+        byte[] commonEtf = commonObj.toETF();
+        Map<String, Object> decodedCommon =
+                DataObject.fromETF(commonEtf, false, false).toMap();
+        for (int i = 0; i < common.length; i++) {
+            assertThat((String) decodedCommon.get("f" + i)).isSameAs(common[i]);
+        }
+
+        // Duplicate key in small ETF map (arity <= 6): last write wins cleanly
+        ByteArrayOutputStream dupOut = new ByteArrayOutputStream();
+        DataOutputStream dupDos = new DataOutputStream(dupOut);
+        dupDos.writeByte(131);
+        dupDos.writeByte(116);
+        dupDos.writeInt(3);
+        dupDos.writeByte(119);
+        dupDos.writeByte(1);
+        dupDos.writeBytes("a");
+        dupDos.writeByte(97);
+        dupDos.writeByte(1);
+        dupDos.writeByte(119);
+        dupDos.writeByte(1);
+        dupDos.writeBytes("b");
+        dupDos.writeByte(97);
+        dupDos.writeByte(2);
+        dupDos.writeByte(119);
+        dupDos.writeByte(1);
+        dupDos.writeBytes("a");
+        dupDos.writeByte(97);
+        dupDos.writeByte(9);
+        Map<String, Object> dupMap =
+                ExTermDecoder.unpackMap(Unpooled.wrappedBuffer(dupOut.toByteArray()), false, false);
+        assertThat(dupMap).isInstanceOf(Object2ObjectArrayMap.class);
+        assertThat(dupMap).containsEntry("a", 9).containsEntry("b", 2).hasSize(2);
+    }
+
+    @Test
+    @SuppressWarnings("ReferenceEquality")
+    void jsonVirtualThreadSharedKeysAndCompactSmallObjects() throws Exception {
+        // Recursive nested objects spanning empty, small (1..6), and promoted (>6) sizes + duplicates
+        String json = "{\"empty\":{},"
+                + "\"small\":{\"a\":1,\"b\":\"two\",\"a\":9,\"nested\":{\"k7_1234\":true,\"k15_56789012345\":false}},"
+                + "\"promoted\":{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k1\":11,\"long_ascii_key_name_1234567890\":42}}";
+        byte[] jsonBytes = json.getBytes(StandardCharsets.UTF_8);
+
+        for (Map<String, Object> parsed : List.of(
+                DataObject.fromJson(json, false, false).toMap(),
+                DataObject.fromJson(Unpooled.wrappedBuffer(jsonBytes), false, false)
+                        .toMap())) {
+            assertThat(parsed.get("empty")).isInstanceOf(Object2ObjectArrayMap.class);
+            assertThat(parsed.get("small")).isInstanceOf(Object2ObjectArrayMap.class);
+            assertThat(parsed.get("promoted")).isInstanceOf(Object2ObjectOpenHashMap.class);
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object> small = (Map<String, Object>) parsed.get("small");
+            assertThat(small).containsEntry("a", 9).containsEntry("b", "two").hasSize(3);
+            assertThat(small.get("nested")).isInstanceOf(Object2ObjectArrayMap.class);
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object> promoted = (Map<String, Object>) parsed.get("promoted");
+            assertThat(promoted)
+                    .containsEntry("k1", 11)
+                    .containsEntry("long_ascii_key_name_1234567890", 42)
+                    .hasSize(8);
+        }
+
+        // Virtual threads hit SharedKeyTable on both ByteArrayParser and StringParser
+        AtomicReference<Throwable> vtErr = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        Thread.ofVirtual().start(() -> {
+            try {
+                Map<String, Object> b1 = DataObject.fromJson(Unpooled.wrappedBuffer(jsonBytes), false, false)
+                        .toMap();
+                Map<String, Object> b2 = DataObject.fromJson(Unpooled.wrappedBuffer(jsonBytes), false, false)
+                        .toMap();
+                Map<String, Object> s1 = DataObject.fromJson(json, false, false).toMap();
+                Map<String, Object> s2 = DataObject.fromJson(json, false, false).toMap();
+
+                assertThat(b1.get("promoted")).isInstanceOf(Object2ObjectOpenHashMap.class);
+                assertThat(s1.get("small")).isInstanceOf(Object2ObjectArrayMap.class);
+
+                String bKey1 = b1.keySet().stream()
+                        .filter("promoted"::equals)
+                        .findFirst()
+                        .orElseThrow();
+                String bKey2 = b2.keySet().stream()
+                        .filter("promoted"::equals)
+                        .findFirst()
+                        .orElseThrow();
+                assertThat(bKey1 == bKey2).isTrue();
+
+                String sKey1 = s1.keySet().stream()
+                        .filter("promoted"::equals)
+                        .findFirst()
+                        .orElseThrow();
+                String sKey2 = s2.keySet().stream()
+                        .filter("promoted"::equals)
+                        .findFirst()
+                        .orElseThrow();
+                assertThat(sKey1 == sKey2).isTrue();
+            } catch (Throwable t) {
+                vtErr.set(t);
+            } finally {
+                latch.countDown();
+            }
+        });
+        latch.await();
+        assertThat(vtErr.get()).isNull();
     }
 }

@@ -46,8 +46,9 @@ import java.util.function.BiConsumer;
  */
 final class BuiltinJsonCodec {
     private static final int MAX_DEPTH = 1024;
-    private static final int LAZY_BYTEBUF_THRESHOLD = 256;
-    private static final int LAZY_SLICE_MIN_BYTES = 32;
+    private static final int LAZY_BYTEBUF_THRESHOLD = 4096;
+    private static final int LAZY_SLICE_MIN_BYTES = 192;
+    private static final int SMALL_MAP_ARRAY_THRESHOLD = 6;
 
     private static final int KEY_CACHE_BITS = 11;
     private static final int KEY_CACHE_SIZE = 1 << KEY_CACHE_BITS;
@@ -90,7 +91,125 @@ final class BuiltinJsonCodec {
 
     private static final ThreadLocal<ReadScratch> READ_SCRATCH = ThreadLocal.withInitial(ReadScratch::new);
     private static final ThreadLocal<ByteJsonWriter> WRITE_SCRATCH = ThreadLocal.withInitial(ByteJsonWriter::new);
-    private static final ThreadLocal<KeyTable> KEY_TABLE = ThreadLocal.withInitial(KeyTable::new);
+    private static final long KEY_TAG_SHORT2 = 0x8000_0000_0000_0000L;
+    private static final long KEY_TAG_LONG = 0xC000_0000_0000_0000L;
+    private static final SharedKeyEntry[] SHARED_KEY_CACHE = new SharedKeyEntry[KEY_CACHE_SIZE];
+
+    private static final class SharedKeyEntry {
+        final long km;
+        final long extra;
+        final byte[] longBytes;
+        final String value;
+
+        SharedKeyEntry(long km, long extra, byte[] longBytes, String value) {
+            this.km = km;
+            this.extra = extra;
+            this.longBytes = longBytes;
+            this.value = value;
+        }
+    }
+
+    private static String sharedLookupAscii(byte[] b, int off, int len) {
+        if (len == 0) {
+            return "";
+        }
+        if (len <= 7) {
+            long w0 = packWord(b, off, len);
+            long km = ((long) len << 56) | w0;
+            int slot = (int) ((km * 0x9E3779B97F4A7C15L) >>> (64 - KEY_CACHE_BITS)) & KEY_CACHE_MASK;
+            SharedKeyEntry entry = SHARED_KEY_CACHE[slot];
+            if (entry != null && entry.km == km) {
+                return entry.value;
+            }
+            String value = new String(b, off, len, StandardCharsets.ISO_8859_1);
+            SHARED_KEY_CACHE[slot] = new SharedKeyEntry(km, 0L, null, value);
+            return value;
+        }
+        if (len <= 15) {
+            long w0 = (long) LONG_LE.get(b, off);
+            long w1 = len == 8 ? 0L : packWord(b, off + 8, len - 8);
+            long km = KEY_TAG_SHORT2 | ((long) (len - 8) << 56) | w1;
+            long h = (w0 * 0x9E3779B97F4A7C15L) ^ (km * 0xBF58476D1CE4E5B9L);
+            int slot = (int) ((h ^ (h >>> 32)) >>> (32 - KEY_CACHE_BITS)) & KEY_CACHE_MASK;
+            SharedKeyEntry entry = SHARED_KEY_CACHE[slot];
+            if (entry != null && entry.km == km && entry.extra == w0) {
+                return entry.value;
+            }
+            String value = new String(b, off, len, StandardCharsets.ISO_8859_1);
+            SHARED_KEY_CACHE[slot] = new SharedKeyEntry(km, w0, null, value);
+            return value;
+        }
+        return sharedLookupLong(b, off, len, true);
+    }
+
+    private static String sharedLookupLong(byte[] b, int off, int len, boolean ascii) {
+        if (len > KEY_CACHE_MAX_LEN) {
+            return new String(b, off, len, ascii ? StandardCharsets.ISO_8859_1 : StandardCharsets.UTF_8);
+        }
+        int hash = hashBytesWord(b, off, len);
+        long km = KEY_TAG_LONG | (((long) len) << 32) | (hash & 0xFFFF_FFFFL);
+        int slot = (hash ^ (hash >>> 16)) & KEY_CACHE_MASK;
+        SharedKeyEntry entry = SHARED_KEY_CACHE[slot];
+        if (entry != null
+                && entry.km == km
+                && entry.longBytes != null
+                && entry.longBytes.length == len
+                && Arrays.equals(b, off, off + len, entry.longBytes, 0, len)) {
+            return entry.value;
+        }
+        String value = new String(b, off, len, ascii ? StandardCharsets.ISO_8859_1 : StandardCharsets.UTF_8);
+        SHARED_KEY_CACHE[slot] = new SharedKeyEntry(km, 0L, Arrays.copyOfRange(b, off, off + len), value);
+        return value;
+    }
+
+    private static String sharedLookupShort1(String s, int start, int len, long w0) {
+        long km = ((long) len << 56) | w0;
+        int slot = (int) ((km * 0x9E3779B97F4A7C15L) >>> (64 - KEY_CACHE_BITS)) & KEY_CACHE_MASK;
+        SharedKeyEntry entry = SHARED_KEY_CACHE[slot];
+        if (entry != null && entry.km == km) {
+            return entry.value;
+        }
+        String value = s.substring(start, start + len);
+        SHARED_KEY_CACHE[slot] = new SharedKeyEntry(km, 0L, null, value);
+        return value;
+    }
+
+    private static String sharedLookupShort2(String s, int start, int len, long w0, long w1) {
+        long km = KEY_TAG_SHORT2 | ((long) (len - 8) << 56) | w1;
+        long h = (w0 * 0x9E3779B97F4A7C15L) ^ (km * 0xBF58476D1CE4E5B9L);
+        int slot = (int) ((h ^ (h >>> 32)) >>> (32 - KEY_CACHE_BITS)) & KEY_CACHE_MASK;
+        SharedKeyEntry entry = SHARED_KEY_CACHE[slot];
+        if (entry != null && entry.km == km && entry.extra == w0) {
+            return entry.value;
+        }
+        String value = s.substring(start, start + len);
+        SHARED_KEY_CACHE[slot] = new SharedKeyEntry(km, w0, null, value);
+        return value;
+    }
+
+    private static String sharedLookupAsciiLong(String s, int start, int len) {
+        if (len > KEY_CACHE_MAX_LEN) {
+            return s.substring(start, start + len);
+        }
+        byte[] keyBytes = new byte[len];
+        for (int i = 0; i < len; i++) {
+            keyBytes[i] = (byte) s.charAt(start + i);
+        }
+        int hash = hashBytesWord(keyBytes, 0, len);
+        long km = KEY_TAG_LONG | (((long) len) << 32) | (hash & 0xFFFF_FFFFL);
+        int slot = (hash ^ (hash >>> 16)) & KEY_CACHE_MASK;
+        SharedKeyEntry entry = SHARED_KEY_CACHE[slot];
+        if (entry != null
+                && entry.km == km
+                && entry.longBytes != null
+                && entry.longBytes.length == len
+                && Arrays.equals(keyBytes, entry.longBytes)) {
+            return entry.value;
+        }
+        String value = s.substring(start, start + len);
+        SHARED_KEY_CACHE[slot] = new SharedKeyEntry(km, 0L, keyBytes, value);
+        return value;
+    }
 
     private static final class ReadScratch {
         byte[] buf = new byte[4096];
@@ -108,122 +227,6 @@ final class BuiltinJsonCodec {
                 buf = new byte[4096];
             }
             inUse = false;
-        }
-    }
-
-    private static final class KeyTable {
-        private static final long TAG_SHORT2 = 0x8000_0000_0000_0000L;
-        private static final long TAG_LONG = 0xC000_0000_0000_0000L;
-
-        final long[] meta = new long[KEY_CACHE_SIZE];
-        final long[] extra = new long[KEY_CACHE_SIZE];
-        final byte[][] longBytes = new byte[KEY_CACHE_SIZE][];
-        final String[] values = new String[KEY_CACHE_SIZE];
-
-        String lookupAscii(byte[] b, int off, int len) {
-            if (len == 0) {
-                return "";
-            }
-            if (len <= 7) {
-                long w0 = packWord(b, off, len);
-                long km = ((long) len << 56) | w0;
-                int slot = (int) ((km * 0x9E3779B97F4A7C15L) >>> (64 - KEY_CACHE_BITS)) & KEY_CACHE_MASK;
-                if (meta[slot] == km) {
-                    return values[slot];
-                }
-                String value = new String(b, off, len, StandardCharsets.ISO_8859_1);
-                meta[slot] = km;
-                values[slot] = value;
-                return value;
-            }
-            if (len <= 15) {
-                long w0 = (long) LONG_LE.get(b, off);
-                long w1 = len == 8 ? 0L : packWord(b, off + 8, len - 8);
-                long km = TAG_SHORT2 | ((long) (len - 8) << 56) | w1;
-                long h = (w0 * 0x9E3779B97F4A7C15L) ^ (km * 0xBF58476D1CE4E5B9L);
-                int slot = (int) ((h ^ (h >>> 32)) >>> (32 - KEY_CACHE_BITS)) & KEY_CACHE_MASK;
-                if (meta[slot] == km && extra[slot] == w0) {
-                    return values[slot];
-                }
-                String value = new String(b, off, len, StandardCharsets.ISO_8859_1);
-                meta[slot] = km;
-                extra[slot] = w0;
-                values[slot] = value;
-                return value;
-            }
-            return lookupLong(b, off, len, true);
-        }
-
-        String lookupLong(byte[] b, int off, int len, boolean ascii) {
-            if (len > KEY_CACHE_MAX_LEN) {
-                return new String(b, off, len, ascii ? StandardCharsets.ISO_8859_1 : StandardCharsets.UTF_8);
-            }
-            int hash = hashBytesWord(b, off, len);
-            long km = TAG_LONG | (((long) len) << 32) | (hash & 0xFFFF_FFFFL);
-            int slot = (hash ^ (hash >>> 16)) & KEY_CACHE_MASK;
-            byte[] cached;
-            if (meta[slot] == km
-                    && (cached = longBytes[slot]) != null
-                    && cached.length == len
-                    && Arrays.equals(b, off, off + len, cached, 0, len)) {
-                return values[slot];
-            }
-            String value = new String(b, off, len, ascii ? StandardCharsets.ISO_8859_1 : StandardCharsets.UTF_8);
-            meta[slot] = km;
-            longBytes[slot] = Arrays.copyOfRange(b, off, off + len);
-            values[slot] = value;
-            return value;
-        }
-
-        String lookupShort1(String s, int start, int len, long w0) {
-            long km = ((long) len << 56) | w0;
-            int slot = (int) ((km * 0x9E3779B97F4A7C15L) >>> (64 - KEY_CACHE_BITS)) & KEY_CACHE_MASK;
-            if (meta[slot] == km) {
-                return values[slot];
-            }
-            String value = s.substring(start, start + len);
-            meta[slot] = km;
-            values[slot] = value;
-            return value;
-        }
-
-        String lookupShort2(String s, int start, int len, long w0, long w1) {
-            long km = TAG_SHORT2 | ((long) (len - 8) << 56) | w1;
-            long h = (w0 * 0x9E3779B97F4A7C15L) ^ (km * 0xBF58476D1CE4E5B9L);
-            int slot = (int) ((h ^ (h >>> 32)) >>> (32 - KEY_CACHE_BITS)) & KEY_CACHE_MASK;
-            if (meta[slot] == km && extra[slot] == w0) {
-                return values[slot];
-            }
-            String value = s.substring(start, start + len);
-            meta[slot] = km;
-            extra[slot] = w0;
-            values[slot] = value;
-            return value;
-        }
-
-        String lookupAsciiLong(String s, int start, int len) {
-            if (len > KEY_CACHE_MAX_LEN) {
-                return s.substring(start, start + len);
-            }
-            byte[] keyBytes = new byte[len];
-            for (int i = 0; i < len; i++) {
-                keyBytes[i] = (byte) s.charAt(start + i);
-            }
-            int hash = hashBytesWord(keyBytes, 0, len);
-            long km = TAG_LONG | (((long) len) << 32) | (hash & 0xFFFF_FFFFL);
-            int slot = (hash ^ (hash >>> 16)) & KEY_CACHE_MASK;
-            byte[] cached;
-            if (meta[slot] == km
-                    && (cached = longBytes[slot]) != null
-                    && cached.length == len
-                    && Arrays.equals(keyBytes, cached)) {
-                return values[slot];
-            }
-            String value = s.substring(start, start + len);
-            meta[slot] = km;
-            longBytes[slot] = keyBytes;
-            values[slot] = value;
-            return value;
         }
     }
 
@@ -354,10 +357,6 @@ final class BuiltinJsonCodec {
 
     static Map<String, Object> parseMap(ByteBuf buf) {
         return parseMap(buf, false, false);
-    }
-
-    private static KeyTable acquireKeyTable() {
-        return Thread.currentThread().isVirtual() ? null : KEY_TABLE.get();
     }
 
     private static ByteBufRead leaseByteBufBytes(ByteBuf buf, int start, int readable) {
@@ -1530,6 +1529,27 @@ final class BuiltinJsonCodec {
         protected double lastDouble;
         protected Number lastOtherNumber;
 
+        @SuppressWarnings("ReferenceEquality")
+        protected static int indexOfKey(Object[] ks, int count, String key) {
+            for (int i = 0; i < count; i++) {
+                Object existing = ks[i];
+                if (key == existing || key.equals(existing)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        protected static Map<String, Object> promoteToHashMap(
+                Object[] ks, Object[] vs, int count, String key, Object val) {
+            Map<String, Object> map = new Object2ObjectOpenHashMap<>(12);
+            for (int i = 0; i < count; i++) {
+                map.put((String) ks[i], vs[i]);
+            }
+            map.put(key, val);
+            return map;
+        }
+
         protected static boolean isNumericStart(int c) {
             return c == '-' || (c >= '0' && c <= '9');
         }
@@ -1715,7 +1735,6 @@ final class BuiltinJsonCodec {
         private final int end;
         private final boolean deduplicateStrings;
         private final boolean lazy;
-        private final KeyTable keys;
         private int pos;
 
         ByteArrayParser(byte[] b, int start, int end, boolean deduplicateStrings, boolean lazy) {
@@ -1724,7 +1743,6 @@ final class BuiltinJsonCodec {
             this.end = end;
             this.deduplicateStrings = deduplicateStrings;
             this.lazy = lazy;
-            this.keys = acquireKeyTable();
         }
 
         private void skipWs() {
@@ -1763,7 +1781,14 @@ final class BuiltinJsonCodec {
                 pos++;
                 return new Object2ObjectArrayMap<>();
             }
-            Map<String, Object> map = new Object2ObjectOpenHashMap<>(8);
+            return parseObjectBody(depth, false);
+        }
+
+        private Map<String, Object> parseObjectBody(int depth, boolean now) {
+            Object[] ks = new Object[4];
+            Object[] vs = new Object[4];
+            int count = 0;
+            Map<String, Object> map = null;
             while (true) {
                 skipWs();
                 String key = parseKey();
@@ -1771,15 +1796,31 @@ final class BuiltinJsonCodec {
                 if (pos >= end || b[pos++] != ':') {
                     throw new SyntaxException("Expected ':'");
                 }
-                Object val = parseValue(depth + 1);
-                map.put(key, val);
+                Object val = now ? parseValueNow(depth + 1) : parseValue(depth + 1);
+                if (map == null) {
+                    int existingIdx = indexOfKey(ks, count, key);
+                    if (existingIdx >= 0) {
+                        vs[existingIdx] = val;
+                    } else if (count < SMALL_MAP_ARRAY_THRESHOLD) {
+                        if (count == ks.length) {
+                            ks = Arrays.copyOf(ks, SMALL_MAP_ARRAY_THRESHOLD);
+                            vs = Arrays.copyOf(vs, SMALL_MAP_ARRAY_THRESHOLD);
+                        }
+                        ks[count] = key;
+                        vs[count++] = val;
+                    } else {
+                        map = promoteToHashMap(ks, vs, count, key, val);
+                    }
+                } else {
+                    map.put(key, val);
+                }
                 skipWs();
                 if (pos >= end) {
                     throw new SyntaxException("Unexpected EOF in object");
                 }
                 byte sep = b[pos++];
                 if (sep == '}') {
-                    return map;
+                    return map != null ? map : new Object2ObjectArrayMap<>(ks, vs, count);
                 }
                 if (sep != ',') {
                     throw new SyntaxException("Expected ',' or '}'");
@@ -1882,28 +1923,7 @@ final class BuiltinJsonCodec {
                 pos++;
                 return new Object2ObjectArrayMap<>();
             }
-            Map<String, Object> map = new Object2ObjectArrayMap<>(4);
-            while (true) {
-                skipWs();
-                String key = parseKey();
-                skipWs();
-                if (pos >= end || b[pos++] != ':') {
-                    throw new SyntaxException("Expected ':'");
-                }
-                Object val = parseValueNow(depth + 1);
-                map.put(key, val);
-                skipWs();
-                if (pos >= end) {
-                    throw new SyntaxException("Unexpected EOF in object");
-                }
-                byte sep = b[pos++];
-                if (sep == '}') {
-                    return map;
-                }
-                if (sep != ',') {
-                    throw new SyntaxException("Expected ',' or '}'");
-                }
-            }
+            return parseObjectBody(depth, true);
         }
 
         private Object parseValueNow(int depth) {
@@ -2166,10 +2186,7 @@ final class BuiltinJsonCodec {
                     p += Long.numberOfTrailingZeros(hit) >>> 3;
                     if (b[p] == '"') {
                         pos = p + 1;
-                        int len = p - start;
-                        return keys != null
-                                ? keys.lookupAscii(b, start, len)
-                                : new String(b, start, len, StandardCharsets.ISO_8859_1);
+                        return sharedLookupAscii(b, start, p - start);
                     }
                     break;
                 }
@@ -2182,10 +2199,7 @@ final class BuiltinJsonCodec {
                 if (ch == '"') {
                     int len = pos - start;
                     pos++;
-                    if (keys != null) {
-                        return ascii ? keys.lookupAscii(b, start, len) : keys.lookupLong(b, start, len, false);
-                    }
-                    return new String(b, start, len, ascii ? StandardCharsets.ISO_8859_1 : StandardCharsets.UTF_8);
+                    return ascii ? sharedLookupAscii(b, start, len) : sharedLookupLong(b, start, len, false);
                 }
                 if (ch < 0) {
                     ascii = false;
@@ -2565,7 +2579,6 @@ final class BuiltinJsonCodec {
         private final int end;
         private final boolean deduplicateStrings;
         private final boolean lazy;
-        private final KeyTable keys;
         private int pos;
 
         StringParser(String s, int start, int end, boolean deduplicateStrings, boolean lazy) {
@@ -2574,7 +2587,6 @@ final class BuiltinJsonCodec {
             this.end = end;
             this.deduplicateStrings = deduplicateStrings;
             this.lazy = lazy;
-            this.keys = acquireKeyTable();
         }
 
         private void skipWs() {
@@ -2613,7 +2625,14 @@ final class BuiltinJsonCodec {
                 pos++;
                 return new Object2ObjectArrayMap<>();
             }
-            Map<String, Object> map = new Object2ObjectOpenHashMap<>(8);
+            return parseObjectBody(depth, false);
+        }
+
+        private Map<String, Object> parseObjectBody(int depth, boolean now) {
+            Object[] ks = new Object[4];
+            Object[] vs = new Object[4];
+            int count = 0;
+            Map<String, Object> map = null;
             while (true) {
                 skipWs();
                 String key = parseKey();
@@ -2621,15 +2640,31 @@ final class BuiltinJsonCodec {
                 if (pos >= end || s.charAt(pos++) != ':') {
                     throw new SyntaxException("Expected ':'");
                 }
-                Object val = parseValue(depth + 1);
-                map.put(key, val);
+                Object val = now ? parseValueNow(depth + 1) : parseValue(depth + 1);
+                if (map == null) {
+                    int existingIdx = indexOfKey(ks, count, key);
+                    if (existingIdx >= 0) {
+                        vs[existingIdx] = val;
+                    } else if (count < SMALL_MAP_ARRAY_THRESHOLD) {
+                        if (count == ks.length) {
+                            ks = Arrays.copyOf(ks, SMALL_MAP_ARRAY_THRESHOLD);
+                            vs = Arrays.copyOf(vs, SMALL_MAP_ARRAY_THRESHOLD);
+                        }
+                        ks[count] = key;
+                        vs[count++] = val;
+                    } else {
+                        map = promoteToHashMap(ks, vs, count, key, val);
+                    }
+                } else {
+                    map.put(key, val);
+                }
                 skipWs();
                 if (pos >= end) {
                     throw new SyntaxException("Unexpected EOF in object");
                 }
                 char sep = s.charAt(pos++);
                 if (sep == '}') {
-                    return map;
+                    return map != null ? map : new Object2ObjectArrayMap<>(ks, vs, count);
                 }
                 if (sep != ',') {
                     throw new SyntaxException("Expected ',' or '}'");
@@ -2732,28 +2767,7 @@ final class BuiltinJsonCodec {
                 pos++;
                 return new Object2ObjectArrayMap<>();
             }
-            Map<String, Object> map = new Object2ObjectArrayMap<>(4);
-            while (true) {
-                skipWs();
-                String key = parseKey();
-                skipWs();
-                if (pos >= end || s.charAt(pos++) != ':') {
-                    throw new SyntaxException("Expected ':'");
-                }
-                Object val = parseValueNow(depth + 1);
-                map.put(key, val);
-                skipWs();
-                if (pos >= end) {
-                    throw new SyntaxException("Unexpected EOF in object");
-                }
-                char sep = s.charAt(pos++);
-                if (sep == '}') {
-                    return map;
-                }
-                if (sep != ',') {
-                    throw new SyntaxException("Expected ',' or '}'");
-                }
-            }
+            return parseObjectBody(depth, true);
         }
 
         private Object parseValueNow(int depth) {
@@ -3001,16 +3015,16 @@ final class BuiltinJsonCodec {
                     if (idx == 0) {
                         return "";
                     }
-                    if (nonAscii || keys == null) {
+                    if (nonAscii) {
                         return s.substring(start, start + idx);
                     }
                     if (idx <= 7) {
-                        return keys.lookupShort1(s, start, idx, w0);
+                        return sharedLookupShort1(s, start, idx, w0);
                     }
                     if (idx <= 15) {
-                        return keys.lookupShort2(s, start, idx, w0, w1);
+                        return sharedLookupShort2(s, start, idx, w0, w1);
                     }
-                    return keys.lookupAsciiLong(s, start, idx);
+                    return sharedLookupAsciiLong(s, start, idx);
                 }
                 if (ch == '\\' || ch < 0x20) {
                     if (ch < 0x20) {
