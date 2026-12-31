@@ -414,8 +414,11 @@ public class AudioConnection {
             }
 
             boolean canReceiveEncoded = handler.canReceiveEncoded();
-            short[] decodedAudio;
+            short[] decodedAudio = null;
+            OpusPacket opusPacket = null;
             User user = null;
+            // This guards the crypto and the decrypt buffer. It must not be held while calling the handler,
+            // otherwise a slow handler would block closing or reconnecting the connection.
             synchronized (receiveLock) {
                 if (shutdown || webSocket.crypto == null) {
                     return;
@@ -427,18 +430,8 @@ public class AudioConnection {
                     if (decryptedPacket == null) {
                         return;
                     }
-                    OpusPacket opusPacket = new OpusPacket(decryptedPacket, userId, decoder);
-                    handler.handleEncodedAudio(opusPacket);
-                    if (!shouldDecode || !opusPacket.canDecode()) {
-                        return;
-                    }
-                    user = getJDA().getUserById(userId);
-                    if (user == null) {
-                        LOG.warn("Received audio data with a known SSRC, but the userId associate with the SSRC"
-                                + " is unknown to JDA! You likely need to cache members.");
-                        return;
-                    }
-                    decodedAudio = opusPacket.decode();
+                    // This copies the audio out of the decrypt buffer
+                    opusPacket = new OpusPacket(decryptedPacket, userId, decoder);
                 } else {
                     char seq = AudioPacket.readSequence(buffer);
                     if (!shouldDecode || decoder == null || !decoder.isInOrder(seq)) {
@@ -457,6 +450,19 @@ public class AudioConnection {
                     int timestamp = AudioPacket.readTimestamp(buffer);
                     decodedAudio = decoder.decodeFromOpus(seq, timestamp, decrypted);
                 }
+            }
+            if (opusPacket != null) {
+                handler.handleEncodedAudio(opusPacket);
+                if (!shouldDecode || !opusPacket.canDecode()) {
+                    return;
+                }
+                user = getJDA().getUserById(userId);
+                if (user == null) {
+                    LOG.warn("Received audio data with a known SSRC, but the userId associate with the SSRC"
+                            + " is unknown to JDA! You likely need to cache members.");
+                    return;
+                }
+                decodedAudio = opusPacket.decode();
             }
             if (decodedAudio == null) {
                 return;

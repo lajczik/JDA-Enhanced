@@ -19,6 +19,7 @@ package net.dv8tion.jda.api.audio;
 import net.dv8tion.jda.internal.audio.AudioPacket;
 import net.dv8tion.jda.internal.audio.Decoder;
 
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Objects;
 
@@ -50,11 +51,14 @@ public final class OpusPacket implements Comparable<OpusPacket> {
     private boolean triedDecode;
 
     public OpusPacket(@Nonnull AudioPacket packet, long userId, @Nullable Decoder decoder) {
-        this.rawPacket = packet;
         this.userId = userId;
         this.decoder = decoder;
         this.opusAudio = new byte[packet.getEncodedAudio().remaining()];
         packet.getEncodedAudio().slice().get(this.opusAudio);
+        // The provided packet can be backed by a buffer that is reused for the next packet,
+        // this would make it unsafe to call decode() at a later time
+        this.rawPacket = new AudioPacket(
+                packet.getSequence(), packet.getTimestamp(), packet.getSSRC(), ByteBuffer.wrap(this.opusAudio));
     }
 
     /**

@@ -33,7 +33,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.locks.ReentrantLock;
 
 // Helper class delegated to WebSocketClient
 class WebSocketSendingThread implements Runnable {
@@ -44,7 +43,6 @@ class WebSocketSendingThread implements Runnable {
 
     private final WebSocketClient client;
     private final JDAImpl api;
-    private final ReentrantLock queueLock;
     private final Queue<DataObject> chunkQueue;
     private final Queue<DataObject> ratelimitQueue;
     private final Long2ObjectMap<ConnectionRequest> queuedAudioConnections;
@@ -61,7 +59,6 @@ class WebSocketSendingThread implements Runnable {
     WebSocketSendingThread(WebSocketClient client) {
         this.client = client;
         this.api = client.api;
-        this.queueLock = client.queueLock;
         this.chunkQueue = client.chunkSyncQueue;
         this.ratelimitQueue = client.ratelimitQueue;
         this.queuedAudioConnections = client.queuedAudioConnections;
@@ -179,21 +176,11 @@ class WebSocketSendingThread implements Runnable {
         ConnectionRequest audioRequest = null;
         DataObject chunkRequest = null;
 
-        boolean hasLock = false;
-
         try {
             api.setContext();
             attemptedToSend = false;
             needRateLimit = false;
-            // We do this outside of the lock because otherwise we could potentially
-            // deadlock here
             audioRequest = client.hasQueuedAudioConnections() ? client.getNextAudioConnectRequest() : null;
-
-            hasLock = queueLock.tryLock() || queueLock.tryLock(10, TimeUnit.SECONDS);
-            if (!hasLock) {
-                scheduleNext();
-                return;
-            }
 
             chunkRequest = chunkQueue.peek();
             if (chunkRequest != null) {
@@ -203,10 +190,6 @@ class WebSocketSendingThread implements Runnable {
             } else {
                 handleNormalRequest();
             }
-        } catch (InterruptedException ignored) {
-            LOG.debug("Main WS send thread interrupted. Most likely JDA is disconnecting the websocket.");
-            state.set(STATE_IDLE);
-            return;
         } catch (Throwable ex) {
             // Log error
             LOG.error("Encountered error in gateway worker", ex);
@@ -224,10 +207,6 @@ class WebSocketSendingThread implements Runnable {
             if (ex instanceof Error) {
                 state.set(STATE_IDLE);
                 throw (Error) ex;
-            }
-        } finally {
-            if (hasLock) {
-                queueLock.unlock();
             }
         }
 
@@ -282,16 +261,20 @@ class WebSocketSendingThread implements Runnable {
     }
 
     private void handleAudioRequest(ConnectionRequest audioRequest) {
-        long channelId = audioRequest.getChannelId();
         long guildId = audioRequest.getGuildIdLong();
         Guild guild = api.getGuildById(guildId);
         if (guild == null) {
             LOG.debug("Discarding voice request due to null guild {}", guildId);
             // race condition on guild delete, avoid NPE on DISCONNECT requests
-            queuedAudioConnections.remove(guildId);
+            client.removeAudioConnection(guildId);
             return;
         }
-        ConnectionStage stage = audioRequest.getStage();
+        ConnectionStage stage;
+        long channelId;
+        synchronized (queuedAudioConnections) {
+            stage = audioRequest.getStage();
+            channelId = audioRequest.getChannelId();
+        }
         AudioManager audioManager = guild.getAudioManager();
         DataObject packet;
         switch (stage) {
@@ -310,7 +293,13 @@ class WebSocketSendingThread implements Runnable {
             // we remove it in VoiceStateUpdateHandler once we hear that it has updated our
             // status
             // in 10 seconds we will attempt again in case we did not receive an update
-            audioRequest.setNextAttemptEpoch(System.currentTimeMillis() + 10000);
+            synchronized (queuedAudioConnections) {
+                if (audioRequest.getStage() != stage || audioRequest.getChannelId() != channelId) {
+                    // The request was changed while we sent the packet, so the new state still has to be sent
+                    return;
+                }
+                audioRequest.setNextAttemptEpoch(System.currentTimeMillis() + 10000);
+            }
             // If we are already in the correct state according to voice state
             // we will not receive a VOICE_STATE_UPDATE that would remove it
             // thus we update it here

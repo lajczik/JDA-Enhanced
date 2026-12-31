@@ -47,7 +47,7 @@ public class AudioManagerImpl implements AudioManager {
 
     protected final ListenerProxy connectionListener = new ListenerProxy();
     protected final GuildImpl guild;
-    protected AudioConnection audioConnection = null;
+    protected volatile AudioConnection audioConnection = null;
     protected EnumSet<SpeakingMode> speakingModes = EnumSet.of(SpeakingMode.VOICE);
 
     protected AudioSendHandler sendHandler;
@@ -100,16 +100,15 @@ public class AudioManagerImpl implements AudioManager {
         // throw new InsufficientPermissionException(Permission.VOICE_CONNECT);
 
         // If we are already connected to this AudioChannel, then do nothing.
-        if (audioConnection != null && channel.equals(audioConnection.getChannel())) {
+        AudioConnection connection = this.audioConnection;
+        if (connection != null && channel.equals(connection.getChannel())) {
             return;
         }
 
         checkChannel(channel, self);
 
         getJDA().getDirectAudioController().connect(channel);
-        if (audioConnection != null) {
-            audioConnection.setChannel(channel);
-        }
+        setConnectedChannel(channel);
     }
 
     private void checkChannel(AudioChannel channel, Member self) {
@@ -166,8 +165,9 @@ public class AudioManagerImpl implements AudioManager {
     public void setSpeakingMode(@Nonnull Collection<SpeakingMode> mode) {
         Checks.notEmpty(mode, "Speaking Mode");
         this.speakingModes = EnumSet.copyOf(mode);
-        if (audioConnection != null) {
-            audioConnection.setSpeakingMode(this.speakingModes);
+        AudioConnection connection = this.audioConnection;
+        if (connection != null) {
+            connection.setSpeakingMode(this.speakingModes);
         }
     }
 
@@ -185,12 +185,14 @@ public class AudioManagerImpl implements AudioManager {
 
     @Override
     public AudioChannelUnion getConnectedChannel() {
-        return audioConnection == null ? null : (AudioChannelUnion) audioConnection.getChannel();
+        AudioConnection connection = this.audioConnection;
+        return connection == null ? null : (AudioChannelUnion) connection.getChannel();
     }
 
     public void setConnectedChannel(AudioChannel channel) {
-        if (audioConnection != null) {
-            audioConnection.setChannel(channel);
+        AudioConnection connection = this.audioConnection;
+        if (connection != null) {
+            connection.setChannel(channel);
         }
     }
 
@@ -217,8 +219,9 @@ public class AudioManagerImpl implements AudioManager {
     @Override
     public void setSendingHandler(AudioSendHandler handler) {
         sendHandler = handler;
-        if (audioConnection != null) {
-            audioConnection.setSendingHandler(handler);
+        AudioConnection connection = this.audioConnection;
+        if (connection != null) {
+            connection.setSendingHandler(handler);
         }
     }
 
@@ -230,8 +233,9 @@ public class AudioManagerImpl implements AudioManager {
     @Override
     public void setReceivingHandler(AudioReceiveHandler handler) {
         receiveHandler = handler;
-        if (audioConnection != null) {
-            audioConnection.setReceivingHandler(handler);
+        AudioConnection connection = this.audioConnection;
+        if (connection != null) {
+            connection.setReceivingHandler(handler);
         }
     }
 
