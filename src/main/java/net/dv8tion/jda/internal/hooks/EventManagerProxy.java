@@ -17,6 +17,7 @@
 package net.dv8tion.jda.internal.hooks;
 
 import net.dv8tion.jda.api.events.GenericEvent;
+import net.dv8tion.jda.api.hooks.AnnotatedEventManager;
 import net.dv8tion.jda.api.hooks.IEventManager;
 import net.dv8tion.jda.api.hooks.InterfacedEventManager;
 import net.dv8tion.jda.internal.JDAImpl;
@@ -58,7 +59,9 @@ public class EventManagerProxy implements IEventManager {
     public void handle(@Nonnull GenericEvent event) {
         try {
             if (executor != null && !executor.isShutdown()) {
-                executor.execute(() -> handleInternally(event));
+                if (hasInterest(event)) {
+                    executor.execute(() -> handleInternally(event));
+                }
             } else {
                 handleInternally(event);
             }
@@ -68,6 +71,18 @@ public class EventManagerProxy implements IEventManager {
         } catch (Exception ex) {
             JDAImpl.LOG.error("Encountered exception trying to schedule event", ex);
         }
+    }
+
+    // Only the built-in managers are checked, a subclass or custom implementation could handle any event
+    private boolean hasInterest(@Nonnull GenericEvent event) {
+        IEventManager manager = this.subject;
+        if (manager.getClass() == InterfacedEventManager.class) {
+            return ((InterfacedEventManager) manager).isInterested(event.getClass());
+        }
+        if (manager.getClass() == AnnotatedEventManager.class) {
+            return ((AnnotatedEventManager) manager).isInterested(event.getClass());
+        }
+        return true;
     }
 
     private void handleInternally(@Nonnull GenericEvent event) {

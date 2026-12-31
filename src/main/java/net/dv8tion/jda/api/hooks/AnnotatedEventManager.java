@@ -110,13 +110,29 @@ public class AnnotatedEventManager implements IEventManager {
         }
     }
 
-    @Override
-    public void handle(@Nonnull GenericEvent event) {
+    /**
+     * Whether any registered listener would currently receive an event of the provided type.
+     * <br>This is used to avoid scheduling work for events that nobody listens to.
+     *
+     * @param  eventClass
+     *         The concrete event class
+     *
+     * @return False, if handling an event of this type has no effect
+     */
+    public boolean isInterested(@Nonnull Class<? extends GenericEvent> eventClass) {
+        return getInvokers(eventClass).length != 0;
+    }
+
+    private MethodHandle[] getInvokers(Class<?> eventType) {
         Map<Class<?>, List<MethodHandle>> methodsSnapshot = this.methods;
         if (methodsSnapshot.isEmpty()) {
-            return;
+            return EMPTY_INVOKERS;
         }
-        MethodHandle[] invokers = this.dispatchCache.computeIfAbsent(event.getClass(), ec -> {
+        MethodHandle[] invokers = this.dispatchCache.get(eventType);
+        if (invokers != null) {
+            return invokers;
+        }
+        return this.dispatchCache.computeIfAbsent(eventType, ec -> {
             List<MethodHandle> resolved = new ArrayList<>();
             for (Class<?> eventClass : ClassWalker.getHierarchy(ec, Object.class)) {
                 List<MethodHandle> handlers = methodsSnapshot.get(eventClass);
@@ -126,6 +142,11 @@ public class AnnotatedEventManager implements IEventManager {
             }
             return resolved.isEmpty() ? EMPTY_INVOKERS : resolved.toArray(EMPTY_INVOKERS);
         });
+    }
+
+    @Override
+    public void handle(@Nonnull GenericEvent event) {
+        MethodHandle[] invokers = getInvokers(event.getClass());
         for (int i = 0; i < invokers.length; i++) {
             try {
                 invokers[i].invokeExact(event);

@@ -144,12 +144,13 @@ public abstract class ListenerAdapter implements EventListener {
     private static final MethodHandle[] EMPTY_HANDLES = new MethodHandle[0];
     private static final ConcurrentMap<Class<?>, MethodHandle> methods = new ConcurrentHashMap<>();
     private static final Set<Class<?>> unresolved;
-    private static final ClassValue<ConcurrentMap<Class<?>, MethodHandle[]>> DISPATCH_CACHE = new ClassValue<>() {
+    private static final ClassValue<DispatchTable> DISPATCH_CACHE = new ClassValue<>() {
         @Override
-        protected ConcurrentMap<Class<?>, MethodHandle[]> computeValue(Class<?> type) {
-            return new ConcurrentHashMap<>();
+        protected DispatchTable computeValue(Class<?> type) {
+            return new DispatchTable(type);
         }
     };
+    private final DispatchTable dispatchTable = DISPATCH_CACHE.get(getClass());
 
     static {
         unresolved = ConcurrentHashMap.newKeySet();
@@ -758,12 +759,13 @@ public abstract class ListenerAdapter implements EventListener {
 
     public void onGenericForumTagUpdate(@Nonnull GenericForumTagUpdateEvent<?> event) {}
 
+    final boolean isInterested(@Nonnull Class<?> eventClass) {
+        return dispatchTable.get(eventClass).length != 0;
+    }
+
     @Override
     public final void onEvent(@Nonnull GenericEvent event) {
-        Class<?> listenerClass = getClass();
-        MethodHandle[] handles = DISPATCH_CACHE
-                .get(listenerClass)
-                .computeIfAbsent(event.getClass(), ec -> resolveHandles(listenerClass, ec));
+        MethodHandle[] handles = dispatchTable.get(event.getClass());
         for (int i = 0; i < handles.length; i++) {
             try {
                 handles[i].invokeExact(this, event);
@@ -775,6 +777,106 @@ public abstract class ListenerAdapter implements EventListener {
                     throw (Error) throwable;
                 }
                 throw new IllegalStateException(throwable);
+            }
+        }
+    }
+
+    private static final class DispatchTable {
+        private static final Table EMPTY = new Table(new Class<?>[0], new MethodHandle[0][]);
+
+        private final Class<?> listenerClass;
+        private volatile Table table = EMPTY;
+
+        DispatchTable(Class<?> listenerClass) {
+            this.listenerClass = listenerClass;
+        }
+
+        @SuppressWarnings("ReferenceEquality")
+        MethodHandle[] get(Class<?> eventClass) {
+            Table t = this.table;
+            int mask = t.mask;
+            if (mask >= 0) {
+                int idx = mixHash(System.identityHashCode(eventClass)) & mask;
+                Class<?>[] keys = t.keys;
+                while (true) {
+                    Class<?> k = keys[idx];
+                    if (k == eventClass) {
+                        return t.values[idx];
+                    }
+                    if (k == null) {
+                        break;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+            }
+            return resolveAndInsert(eventClass);
+        }
+
+        @SuppressWarnings("ReferenceEquality")
+        private synchronized MethodHandle[] resolveAndInsert(Class<?> eventClass) {
+            Table cur = this.table;
+            int mask = cur.mask;
+            if (mask >= 0) {
+                int idx = mixHash(System.identityHashCode(eventClass)) & mask;
+                while (true) {
+                    Class<?> k = cur.keys[idx];
+                    if (k == eventClass) {
+                        return cur.values[idx];
+                    }
+                    if (k == null) {
+                        break;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+            }
+            MethodHandle[] resolved = resolveHandles(listenerClass, eventClass);
+            int nextCap = cur.keys.length == 0
+                    ? 8
+                    : (cur.size + 1 > (cur.keys.length >>> 1) ? cur.keys.length << 1 : cur.keys.length);
+            int nextMask = nextCap - 1;
+            Class<?>[] nextKeys = new Class<?>[nextCap];
+            MethodHandle[][] nextValues = new MethodHandle[nextCap][];
+            for (int i = 0; i < cur.keys.length; i++) {
+                Class<?> k = cur.keys[i];
+                if (k != null) {
+                    insert(nextKeys, nextValues, nextMask, k, cur.values[i]);
+                }
+            }
+            insert(nextKeys, nextValues, nextMask, eventClass, resolved);
+            this.table = new Table(nextKeys, nextValues, cur.size + 1);
+            return resolved;
+        }
+
+        private static void insert(
+                Class<?>[] keys, MethodHandle[][] values, int mask, Class<?> key, MethodHandle[] value) {
+            int idx = mixHash(System.identityHashCode(key)) & mask;
+            while (keys[idx] != null) {
+                idx = (idx + 1) & mask;
+            }
+            keys[idx] = key;
+            values[idx] = value;
+        }
+
+        private static int mixHash(int h) {
+            h ^= h >>> 16;
+            return h * 0x9E3779B9;
+        }
+
+        private static final class Table {
+            final Class<?>[] keys;
+            final MethodHandle[][] values;
+            final int mask;
+            final int size;
+
+            Table(Class<?>[] keys, MethodHandle[][] values) {
+                this(keys, values, 0);
+            }
+
+            Table(Class<?>[] keys, MethodHandle[][] values, int size) {
+                this.keys = keys;
+                this.values = values;
+                this.mask = keys.length - 1;
+                this.size = size;
             }
         }
     }
