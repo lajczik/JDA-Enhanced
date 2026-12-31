@@ -492,9 +492,7 @@ public class DefaultShardManager implements ShardManager {
     protected void enqueueShard(int shardId) {
         synchronized (queue) {
             queue.add(shardId);
-            synchronized (queue) {
-                runQueueWorker();
-            }
+            runQueueWorker();
         }
     }
 
@@ -513,9 +511,7 @@ public class DefaultShardManager implements ShardManager {
             synchronized (queue) {
                 worker = null;
                 if (!shutdown.get() && !queue.isEmpty()) {
-                    synchronized (queue) {
-                        runQueueWorker();
-                    }
+                    runQueueWorker();
                 }
             }
         });

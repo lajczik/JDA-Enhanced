@@ -22,11 +22,11 @@ import net.dv8tion.jda.api.requests.Route;
 import net.dv8tion.jda.api.requests.restaction.pagination.PaginationAction;
 import net.dv8tion.jda.api.utils.Procedure;
 import net.dv8tion.jda.internal.requests.RestActionImpl;
+import net.dv8tion.jda.internal.utils.AppendOnlyList;
 import net.dv8tion.jda.internal.utils.Checks;
 
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
@@ -37,7 +37,7 @@ import javax.annotation.Nonnull;
 
 public abstract class PaginationActionImpl<T, M extends PaginationAction<T, M>> extends RestActionImpl<List<T>>
         implements PaginationAction<T, M> {
-    protected final List<T> cached = new CopyOnWriteArrayList<>();
+    protected final List<T> cached = new AppendOnlyList<>();
     protected final int maxLimit;
     protected final int minLimit;
     protected final AtomicInteger limit;

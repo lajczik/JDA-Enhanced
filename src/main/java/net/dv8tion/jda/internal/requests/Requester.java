@@ -55,6 +55,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import javax.annotation.Nonnull;
@@ -120,7 +121,7 @@ public class Requester {
             Method[] methods = Method.values();
             this.methodSenders = new HttpClient.RequestSender[methods.length];
             for (Method m : methods) {
-                this.methodSenders[m.ordinal()] = this.configuredHttpClient.request(toNettyMethod(m));
+                this.methodSenders[m.ordinal()] = getClient(m).request(toNettyMethod(m));
             }
         } else {
             this.methodSenders = null;
@@ -129,19 +130,46 @@ public class Requester {
 
     private static boolean isRetry(Throwable e) {
         return e instanceof SocketException // Socket couldn't be created or access failed
-                || e instanceof SocketTimeoutException // Connection timed out
-                || e instanceof ConnectTimeoutException
-                || e instanceof ReadTimeoutException
+                || isTimeout(e) // Connection timed out
                 || e instanceof SSLPeerUnverifiedException // SSL Certificate was wrong
                 || e instanceof AbortedException
                 || AbortedException.isConnectionReset(e);
     }
 
+    private static boolean isTimeout(Throwable e) {
+        return e instanceof SocketTimeoutException
+                || e instanceof ConnectTimeoutException
+                || e instanceof ReadTimeoutException;
+    }
+
     private static boolean isConnectionReset(Throwable e, Throwable cause) {
+        return isConnectionReset(e) || isConnectionReset(cause);
+    }
+
+    private static boolean isConnectionReset(Throwable e) {
         return e instanceof AbortedException
-                || cause instanceof AbortedException
                 || AbortedException.isConnectionReset(e)
-                || AbortedException.isConnectionReset(cause);
+                // The NIO transport (always used on Windows) reports "Connection reset",
+                // but reactor-netty only knows the "Connection reset by peer" of the native transports
+                || (e instanceof SocketException && "Connection reset".equals(e.getMessage()));
+    }
+
+    // reactor-netty transparently repeats requests after a connection reset, regardless of the method.
+    // For POST this could, for instance, send the same message twice, so we have to handle these ourselves.
+    private HttpClient getClient(Method method) {
+        return isIdempotent(method) ? configuredHttpClient : configuredHttpClient.disableRetry(true);
+    }
+
+    private static boolean isIdempotent(Method method) {
+        return method != Method.POST;
+    }
+
+    private static boolean isSafeToRepeat(Method method, boolean handedOver, Throwable e, Throwable cause) {
+        return isIdempotent(method) || !handedOver || isAbortedBeforeSend(e) || isAbortedBeforeSend(cause);
+    }
+
+    private static boolean isAbortedBeforeSend(Throwable e) {
+        return e instanceof AbortedException && AbortedException.isConnectionReset(e);
     }
 
     private static boolean shouldRetry(int code) {
@@ -239,6 +267,7 @@ public class Requester {
                     apiRequest.getRawBody());
         }
 
+        boolean mayBeProcessed = false;
         Set<String> rays = Collections.emptySet();
         RawHttpResponse lastRaw = null;
         ByteBuf bodyBuf = null;
@@ -272,12 +301,15 @@ public class Requester {
             final ByteBuf finalBodyBuf = bodyBuf;
             final HttpClient.RequestSender requestSender = methodSenders != null
                     ? methodSenders[method.ordinal()].uri(url)
-                    : configuredHttpClient.request(toNettyMethod(method)).uri(url);
+                    : getClient(method).request(toNettyMethod(method)).uri(url);
+            // Whether the last attempt might have reached discord, only relevant for non-idempotent requests
+            final AtomicBoolean handedOver = new AtomicBoolean();
             final HttpClient.ResponseReceiver<?> receiver;
             if (finalBody == null && apiRequest.getHeaders() == null && customBuilder == null) {
                 receiver = requestSender;
             } else {
                 receiver = requestSender.send((req, out) -> {
+                    handedOver.set(true);
                     if (apiRequest.getHeaders() != null) {
                         for (Entry<String, String> header :
                                 apiRequest.getHeaders().entrySet()) {
@@ -325,6 +357,7 @@ public class Requester {
                     lastRaw = null;
                 }
 
+                handedOver.set(false);
                 try {
                     Mono<RawHttpResponse> requestMono = receiver.responseSingle((httpRes, byteBufMono) -> {
                                 int status = httpRes.status().code();
@@ -342,7 +375,9 @@ public class Requester {
                     lastRaw = requestMono.block();
                 } catch (Exception e) {
                     Throwable cause = e.getCause() != null ? e.getCause() : e;
-                    if (attempt < 3 && isConnectionReset(e, cause)) {
+                    if (attempt < 3
+                            && isConnectionReset(e, cause)
+                            && isSafeToRepeat(method, handedOver.get(), e, cause)) {
                         LOG.debug(
                                 "Connection reset/aborted while requesting {} -> {}... retrying (attempt {})",
                                 apiRequest.getRoute().getMethod(),
@@ -351,6 +386,10 @@ public class Requester {
                                 e);
                         continue;
                     }
+                    // Any failure after sending could mean that discord already handled the request.
+                    // Repeating it after a timeout is up to the user, see setRetryOnTimeout
+                    mayBeProcessed =
+                            !isTimeout(e) && !isTimeout(cause) && !isSafeToRepeat(method, handedOver.get(), e, cause);
                     throw e;
                 }
 
@@ -454,7 +493,7 @@ public class Requester {
                 task.handleResponse((Exception) cause, rays);
                 return null;
             }
-            if (retryOnTimeout && !retried && (isRetry(e) || isRetry(cause))) {
+            if (retryOnTimeout && !retried && !mayBeProcessed && (isRetry(e) || isRetry(cause))) {
                 return execute(task, true, handleOnRatelimit);
             }
             if (cause instanceof IOException || isConnectionReset(e, cause)) {

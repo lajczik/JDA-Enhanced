@@ -329,7 +329,7 @@ public class MessageEditData implements MessageData, AutoCloseable, Serializable
 
     @Nonnull
     @Override
-    public synchronized DataObject toData() {
+    public DataObject toData() {
         DataObject json = DataObject.empty();
         if (isSet(CONTENT)) {
             json.put("content", content);
@@ -361,7 +361,7 @@ public class MessageEditData implements MessageData, AutoCloseable, Serializable
      * @return The list of file uploads
      */
     @Nonnull
-    public synchronized List<FileUpload> getFiles() {
+    public List<FileUpload> getFiles() {
         return files.stream()
                 .filter(FileUpload.class::isInstance)
                 .map(FileUpload.class::cast)
@@ -381,7 +381,7 @@ public class MessageEditData implements MessageData, AutoCloseable, Serializable
     }
 
     @Override
-    public synchronized void close() {
+    public void close() {
         files.forEach(IOUtil::silentClose);
     }
 

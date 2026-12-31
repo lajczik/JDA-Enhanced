@@ -66,7 +66,7 @@ public class WidgetUtil {
                     .maxIdleTime(Duration.ofSeconds(10))
                     .evictInBackground(Duration.ofSeconds(10), Schedulers.single())
                     .build())
-            .protocol(HttpProtocol.HTTP11, HttpProtocol.H2)
+            .protocol(HttpProtocol.HTTP11)
             .responseTimeout(Duration.ofSeconds(20))
             .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, NettyConfig.DEFAULT_CONNECT_TIMEOUT_MILLIS)
             .option(ChannelOption.TCP_NODELAY, true)

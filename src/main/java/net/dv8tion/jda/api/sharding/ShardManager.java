@@ -44,6 +44,7 @@ import net.dv8tion.jda.internal.JDAImpl;
 import net.dv8tion.jda.internal.requests.CompletedRestAction;
 import net.dv8tion.jda.internal.requests.RestActionImpl;
 import net.dv8tion.jda.internal.utils.Checks;
+import net.dv8tion.jda.internal.utils.Helpers;
 import net.dv8tion.jda.internal.utils.cache.UnifiedChannelCacheView;
 import org.jetbrains.annotations.Unmodifiable;
 import reactor.netty.http.client.HttpClient;
@@ -418,8 +419,9 @@ public interface ShardManager extends IGuildChannelContainer<Channel> {
     @Unmodifiable
     default List<Guild> getMutualGuilds(@Nonnull Collection<? extends UserSnowflake> users) {
         Checks.noneNull(users, "users");
+        UserSnowflake[] members = users.toArray(new UserSnowflake[0]);
         return this.getGuildCache().stream()
-                .filter(guild -> users.stream().allMatch(guild::isMember))
+                .filter(guild -> Helpers.areMembers(guild, members))
                 .toList();
     }
 

@@ -26,7 +26,6 @@ import net.dv8tion.jda.api.interactions.response.InteractionCallbackResponse;
 import net.dv8tion.jda.api.requests.Route;
 import net.dv8tion.jda.api.requests.restaction.WebhookMessageDeleteAction;
 import net.dv8tion.jda.api.requests.restaction.WebhookMessageRetrieveAction;
-import net.dv8tion.jda.api.utils.MiscUtil;
 import net.dv8tion.jda.api.utils.data.DataObject;
 import net.dv8tion.jda.internal.JDAImpl;
 import net.dv8tion.jda.internal.entities.AbstractWebhookClient;
@@ -35,32 +34,28 @@ import net.dv8tion.jda.internal.interactions.response.InteractionCallbackRespons
 import net.dv8tion.jda.internal.requests.restaction.*;
 import net.dv8tion.jda.internal.utils.Checks;
 import net.dv8tion.jda.internal.utils.JDALogger;
+import net.dv8tion.jda.internal.utils.ReadyGate;
 
 import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.locks.ReentrantLock;
 
 import javax.annotation.Nonnull;
 
 public class InteractionHookImpl extends AbstractWebhookClient<Message> implements InteractionHook {
     public static final String TIMEOUT_MESSAGE = "Timed out waiting for interaction acknowledgement";
     private final DeferrableInteractionImpl interaction;
-    private final List<TriggerRestAction<?>> readyCallbacks = new ArrayList<>();
     private final Future<?> timeoutHandle;
-    private final ReentrantLock mutex = new ReentrantLock();
-    private Exception exception;
-    private boolean isReady;
+    private final ReadyGate gate;
     private boolean ephemeral;
     private volatile InteractionCallbackResponseImpl callbackResponse;
 
     public InteractionHookImpl(@Nonnull DeferrableInteractionImpl interaction, @Nonnull JDA api) {
         super(api.getSelfUser().getApplicationIdLong(), interaction.getToken(), api);
         this.interaction = interaction;
+        this.gate = new ReadyGate();
         // 10 second timeout for our failure
         this.timeoutHandle = api.getGatewayPool()
                 .schedule(() -> this.fail(new TimeoutException(TIMEOUT_MESSAGE)), 10, TimeUnit.SECONDS);
@@ -71,11 +66,7 @@ public class InteractionHookImpl extends AbstractWebhookClient<Message> implemen
         this.interaction = null;
         this.token = token;
         this.timeoutHandle = null;
-        this.isReady = true;
-    }
-
-    public boolean ack() {
-        return interaction == null || interaction.ack();
+        this.gate = new ReadyGate(true);
     }
 
     public boolean isAck() {
@@ -83,46 +74,33 @@ public class InteractionHookImpl extends AbstractWebhookClient<Message> implemen
     }
 
     public void ready() {
-        MiscUtil.locked(mutex, () -> {
-            if (timeoutHandle != null) {
-                timeoutHandle.cancel(false);
-            }
-            isReady = true;
-            readyCallbacks.forEach(TriggerRestAction::run);
-            readyCallbacks.clear();
-        });
+        if (timeoutHandle != null) {
+            timeoutHandle.cancel(false);
+        }
+        gate.open();
     }
 
     public void fail(Exception exception) {
-        MiscUtil.locked(mutex, () -> {
-            if (!isReady && this.exception == null) {
-                this.exception = exception;
-                // only log this if we even tried any responses
-                if (!readyCallbacks.isEmpty()) {
-                    if (exception instanceof TimeoutException) {
-                        JDALogger.getLog(InteractionHook.class)
-                                .warn(
-                                        "Up to {} Interaction Followup Messages Timed out! Did you forget to acknowledge the interaction?",
-                                        readyCallbacks.size());
-                    }
-                    readyCallbacks.forEach(callback -> callback.fail(exception));
-                }
-                readyCallbacks.clear();
-            }
-        });
+        int failed = gate.fail(exception);
+        // only log this if we even tried any responses
+        if (failed > 0 && exception instanceof TimeoutException) {
+            JDALogger.getLog(InteractionHook.class)
+                    .warn(
+                            "Up to {} Interaction Followup Messages Timed out! Did you forget to acknowledge the interaction?",
+                            failed);
+        }
     }
 
     private <T extends TriggerRestAction<R>, R> T onReady(T runnable) {
-        return MiscUtil.locked(mutex, () -> {
-            if (isReady) {
+        gate.onReady(() -> {
+            Throwable failure = gate.isReady() ? null : gate.getFailure();
+            if (failure == null) {
                 runnable.run();
-            } else if (exception != null) {
-                runnable.fail(exception);
             } else {
-                readyCallbacks.add(runnable);
+                runnable.fail(failure);
             }
-            return runnable;
         });
+        return runnable;
     }
 
     @Nonnull

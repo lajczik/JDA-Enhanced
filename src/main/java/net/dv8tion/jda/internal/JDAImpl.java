@@ -139,7 +139,8 @@ public class JDAImpl implements JDA {
     protected final EventLoopGroup websocketEventLoopGroup;
     protected final EventLoopGroup httpClientEventLoopGroup;
     protected final EventLoopGroup audioEventLoopGroup;
-    protected final AtomicReference<Status> status = new AtomicReference<>(Status.INITIALIZING);
+    // Only modified while holding the statusLock
+    protected volatile Status status = Status.INITIALIZING;
     protected final ReentrantLock statusLock = new ReentrantLock();
     protected final Condition statusCondition = statusLock.newCondition();
     protected final AtomicBoolean requesterShutdown = new AtomicBoolean(false);
@@ -475,12 +476,13 @@ public class JDAImpl implements JDA {
     @Nonnull
     @Override
     public Status getStatus() {
-        return status.get();
+        return status;
     }
 
     public void setStatus(Status status) {
         StatusChangeEvent event = MiscUtil.locked(statusLock, () -> {
-            Status oldStatus = this.status.getAndSet(status);
+            Status oldStatus = this.status;
+            this.status = status;
             this.statusCondition.signalAll();
 
             return new StatusChangeEvent(this, status, oldStatus);
@@ -683,8 +685,9 @@ public class JDAImpl implements JDA {
         for (UserSnowflake u : users) {
             Checks.notNull(u, "All users");
         }
+        UserSnowflake[] members = users.toArray(new UserSnowflake[0]);
         return getGuilds().stream()
-                .filter(guild -> users.stream().allMatch(guild::isMember))
+                .filter(guild -> Helpers.areMembers(guild, members))
                 .toList();
     }
 

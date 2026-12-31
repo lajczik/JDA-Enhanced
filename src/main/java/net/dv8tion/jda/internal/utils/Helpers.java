@@ -19,6 +19,8 @@ package net.dv8tion.jda.internal.utils;
 import com.google.errorprone.annotations.FormatMethod;
 import com.google.errorprone.annotations.FormatString;
 import it.unimi.dsi.fastutil.longs.*;
+import net.dv8tion.jda.api.entities.Guild;
+import net.dv8tion.jda.api.entities.UserSnowflake;
 import net.dv8tion.jda.api.utils.Result;
 import net.dv8tion.jda.api.utils.data.DataArray;
 import net.dv8tion.jda.api.utils.data.DataObject;
@@ -599,13 +601,19 @@ public final class Helpers {
 
     @Nonnull
     public static String getLastPathSegment(@Nonnull String url) {
-        URI uri = URI.create(url);
-        String path = uri.getPath();
-        Checks.check(path != null && !path.isEmpty(), "URL '%s' is invalid", url);
-        if (path.endsWith("/")) {
-            path = path.substring(0, path.length() - 1);
+        String path = URI.create(url).getRawPath();
+        Checks.check(path != null && !path.isEmpty(), "URL '%s' has no path segments", url);
+        String last = path.substring(path.lastIndexOf('/') + 1);
+        Checks.check(!last.isEmpty(), "URL '%s' has no path segments", url);
+        return last;
+    }
+
+    public static boolean areMembers(Guild guild, UserSnowflake[] users) {
+        for (UserSnowflake user : users) {
+            if (!guild.isMember(user)) {
+                return false;
+            }
         }
-        int lastSlash = path.lastIndexOf('/');
-        return lastSlash != -1 ? path.substring(lastSlash + 1) : path;
+        return true;
     }
 }

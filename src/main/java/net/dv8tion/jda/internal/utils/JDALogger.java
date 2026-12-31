@@ -115,9 +115,7 @@ public class JDALogger {
         if (SLF4J_ENABLED || disableFallback) {
             return LoggerFactory.getLogger(name);
         }
-        synchronized (LOGS) {
-            return newFallbackLogger(name);
-        }
+        return newFallbackLogger(name);
     }
 
     /**
@@ -135,9 +133,7 @@ public class JDALogger {
         if (SLF4J_ENABLED || disableFallback) {
             return LoggerFactory.getLogger(clazz);
         }
-        synchronized (LOGS) {
-            return newFallbackLogger(clazz.getSimpleName());
-        }
+        return newFallbackLogger(clazz.getSimpleName());
     }
 
     private static void printFallbackWarning() {

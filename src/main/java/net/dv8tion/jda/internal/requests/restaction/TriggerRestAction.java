@@ -22,25 +22,19 @@ import net.dv8tion.jda.api.requests.Request;
 import net.dv8tion.jda.api.requests.Response;
 import net.dv8tion.jda.api.requests.RestFuture;
 import net.dv8tion.jda.api.requests.Route;
-import net.dv8tion.jda.api.utils.MiscUtil;
 import net.dv8tion.jda.api.utils.data.DataObject;
 import net.dv8tion.jda.internal.requests.RestActionImpl;
+import net.dv8tion.jda.internal.utils.ReadyGate;
 import net.dv8tion.jda.internal.utils.requestbody.RequestBody;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
 import javax.annotation.Nonnull;
 
 public class TriggerRestAction<T> extends RestActionImpl<T> {
-    private final ReentrantLock mutex = new ReentrantLock();
-    private final List<Runnable> callbacks = new ArrayList<>();
-    private volatile boolean isReady;
-    private volatile Throwable exception;
+    private final ReadyGate gate = new ReadyGate();
 
     public TriggerRestAction(JDA api, Route.CompiledRoute route) {
         super(api, route);
@@ -69,41 +63,28 @@ public class TriggerRestAction<T> extends RestActionImpl<T> {
     }
 
     public void run() {
-        MiscUtil.locked(mutex, () -> {
-            isReady = true;
-            callbacks.forEach(Runnable::run);
-            callbacks.clear();
-        });
+        gate.open();
     }
 
     public void fail(Throwable throwable) {
-        MiscUtil.locked(mutex, () -> {
-            exception = throwable;
-            callbacks.forEach(Runnable::run);
-            callbacks.clear();
-        });
+        gate.fail(throwable);
     }
 
     public void onReady(Runnable callback) {
-        MiscUtil.locked(mutex, () -> {
-            if (isReady || exception != null) {
-                callback.run();
-            } else {
-                callbacks.add(callback);
-            }
-        });
+        gate.onReady(callback);
     }
 
     @Override
     public void queue(Consumer<? super T> success, Consumer<? super Throwable> failure) {
-        if (isReady) {
+        if (gate.isReady()) {
             super.queue(success, failure);
             return;
         }
 
         Consumer<? super Throwable> onFailure = wrapContext(failure);
         onReady(() -> {
-            if (this.exception != null) {
+            Throwable exception = gate.getFailure();
+            if (exception != null) {
                 onFailure.accept(exception);
             } else {
                 super.queue(success, onFailure);
@@ -114,7 +95,7 @@ public class TriggerRestAction<T> extends RestActionImpl<T> {
     @Nonnull
     @Override
     public CompletableFuture<T> submit(boolean shouldQueue) {
-        if (isReady) {
+        if (gate.isReady()) {
             return super.submit(shouldQueue);
         }
         CompletableFuture<T> future = new RestFuture<>(api);
@@ -124,6 +105,7 @@ public class TriggerRestAction<T> extends RestActionImpl<T> {
             if (future.isCancelled()) {
                 return;
             }
+            Throwable exception = gate.getFailure();
             if (exception != null) {
                 onFailure.accept(exception);
                 return;

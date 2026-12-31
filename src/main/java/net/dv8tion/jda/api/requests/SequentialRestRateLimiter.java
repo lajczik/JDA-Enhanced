@@ -90,7 +90,8 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
     // Bucket -> Rate-Limit Worker
     private final Map<Bucket, Future<?>> rateLimitQueue = new HashMap<>();
     private int totalBuckets = 0;
-    private boolean isStopped, isShutdown;
+    // Only modified while holding the lock, but also read without it
+    private volatile boolean isStopped, isShutdown;
 
     public SequentialRestRateLimiter(@Nonnull RateLimitConfig config) {
         this.config = config;
@@ -630,6 +631,15 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
 
         @Override
         public void run() {
+            try {
+                processRequests();
+            } finally {
+                // This must always run, otherwise the bucket is considered busy forever and never works again
+                backoff();
+            }
+        }
+
+        private void processRequests() {
             if (log.isTraceEnabled()) {
                 log.trace("Bucket {} is running {} requests", getBucketId(), requests.size());
             }
@@ -655,7 +665,11 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
                     break;
                 }
 
-                Work request = requests.removeFirst();
+                Work request = requests.pollFirst();
+                if (request == null) {
+                    // The cleanup worker can concurrently remove cancelled requests
+                    break;
+                }
                 if (request.isSkipped()) {
                     continue;
                 }
@@ -668,8 +682,6 @@ public final class SequentialRestRateLimiter implements RestRateLimiter {
                     break;
                 }
             }
-
-            backoff();
         }
 
         @Override

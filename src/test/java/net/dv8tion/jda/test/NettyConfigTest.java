@@ -61,7 +61,7 @@ public class NettyConfigTest {
         PooledByteBufAllocator pooled = (PooledByteBufAllocator) NettyConfig.DEFAULT_ALLOCATOR;
         assertThat(pooled.metric().numHeapArenas()).isBetween(1, 2);
         assertThat(pooled.metric().numDirectArenas()).isBetween(2, 4);
-        assertThat(pooled.metric().chunkSize()).isEqualTo(1024 * 1024);
+        assertThat(pooled.metric().chunkSize()).isEqualTo(256 * 1024);
         assertThat(config.getTransport()).isNull();
         assertThat(config.getResolvedTransport()).isNotNull();
         assertThat(config.isTcpNoDelay()).isTrue();

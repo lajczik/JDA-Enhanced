@@ -112,8 +112,15 @@ public class NettyConfig implements AutoCloseable {
      */
     public static final boolean DEFAULT_HTTP_CLIENT_COMPRESSION = true;
 
+    private static final String CACHE_TRIM_PROPERTY = "io.netty.allocator.cacheTrimIntervalMillis";
+    private static final String LEGACY_CACHE_TRIM_PROPERTY = "io.netty.allocation.cacheTrimIntervalMillis";
+    private static final long CACHE_TRIM_INTERVAL_MILLIS = 5000;
+
     /**
      * The default {@link ByteBufAllocator} used across JDA for high throughput and compact memory footprint.
+     *
+     * <p>Idle event loops return their cached buffers every 5 seconds. This can be changed with the system property
+     * {@code io.netty.allocator.cacheTrimIntervalMillis}, where {@code 0} disables it.
      */
     public static final ByteBufAllocator DEFAULT_ALLOCATOR = createDefaultAllocator();
 
@@ -572,11 +579,34 @@ public class NettyConfig implements AutoCloseable {
         this.httpClient = httpClient != null ? httpClient : buildHttpClient(this, this.httpClientLoopGroup);
     }
 
+    /**
+     * Makes event loop threads periodically return cached buffers they no longer use.
+     * <br>Without this, a burst (such as startup) keeps its chunks reserved until the thread reaches
+     * a fixed number of allocations, which can take hours on a quiet event loop.
+     *
+     * <p>Netty only reads this once, when {@link PooledByteBufAllocator} is loaded,
+     * and starts the task lazily for event loops which actually allocate buffers.
+     * An explicit configuration by the user takes precedence.
+     */
+    private static void enableCacheTrimming() {
+        try {
+            if (System.getProperty(CACHE_TRIM_PROPERTY) == null
+                    && System.getProperty(LEGACY_CACHE_TRIM_PROPERTY) == null) {
+                System.setProperty(CACHE_TRIM_PROPERTY, Long.toString(CACHE_TRIM_INTERVAL_MILLIS));
+            }
+        } catch (SecurityException ignored) {
+            // Trimming is optional, the allocator works without it
+        }
+    }
+
     private static ByteBufAllocator createDefaultAllocator() {
+        enableCacheTrimming();
         int cores = Runtime.getRuntime().availableProcessors();
         int nHeapArena = Math.clamp(cores / 4, 1, 2);
         int nDirectArena = Math.clamp(cores / 2, 2, 4);
-        return new PooledByteBufAllocator(true, nHeapArena, nDirectArena, 8192, 7, 128, 32, false);
+        // 8 KiB pages << 5 = 256 KiB chunks. Smaller chunks become empty (and are returned) much sooner,
+        // and heap chunks are no longer humongous objects for the G1 garbage collector.
+        return new PooledByteBufAllocator(true, nHeapArena, nDirectArena, 8192, 5, 32, 8, false);
     }
 
     private static HttpClient buildHttpClient(NettyConfig config, EventLoopGroup loopGroup) {
@@ -593,12 +623,11 @@ public class NettyConfig implements AutoCloseable {
                     .build();
         }
 
-        HttpClient client = HttpClient.create(provider);
-        if (config.httpCompression) {
-            client = client.compress(true);
-        }
-
-        return client.protocol(HttpProtocol.HTTP11, HttpProtocol.H2)
+        return HttpClient.create(provider)
+                .compress(config.httpCompression)
+                // HTTP/2 stream channels ignore the configured allocator and fall back to netty's default one,
+                // which reserves a second set of buffer arenas. Discord fully supports HTTP/1.1.
+                .protocol(HttpProtocol.HTTP11)
                 .responseTimeout(Duration.ofSeconds(20))
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, config.connectTimeoutMillis)
                 .option(ChannelOption.ALLOCATOR, config.allocator)
